@@ -2,27 +2,39 @@
 
 > This document reflects the **implemented** architecture in the repository. Planned future phases are outlined in [PROJECT_PLAN.md](PROJECT_PLAN.md) and are not marked as supported until implemented and verified.
 
-## Current Scope (Phase 0 — Windows Proof of Concept)
+## Implemented System (Phase 0 + Phase 1 MVP on Windows)
 
-Phase 0 validates the three foundational technical risks on Windows 11 (tested environment: Build 26300 / 26H2):
+Musicrobo runs as a lightweight native desktop widget daemon on Windows 10 (Build 20348+) and Windows 11 (24H2+ / 26H2), rendering transparently behind desktop icons and above the user's existing wallpaper.
 
-1. **Desktop Layering (`musicrobo-platform`)**: Placing a transparent, click-through `winit` window inside `Progman` below `SHELLDLL_DefView` (desktop icons) and above the child `WorkerW` (user's existing wallpaper), plus a foreground-window fullscreen occlusion detector.
-2. **Audio Capture & DSP (`musicrobo-audio`)**: Capturing audio exclusively from a target process tree via WASAPI Process Loopback (`ActivateAudioInterfaceAsync` + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) and computing a 64-band smoothed FFT spectrum via `realfft`.
-3. **Media Session & Timeline Sync (`musicrobo-media`)**: Reading active track metadata, app ID, and timeline properties via Windows SMTC (`GlobalSystemMediaTransportControlsSessionManager`) and measuring extrapolated playback timeline drift.
-4. **GPU Renderer (`musicrobo-render`)**: Shared `wgpu` (DX12 `DxgiFromVisual` DirectComposition, `CompositeAlphaMode::PreMultiplied`) rendering a radial 64-band spectrum ring to validate visual transparency and low-GPU operation.
-5. **Phase 0 Runner (`musicrobo-poc`)**: CLI/desktop executable supporting `--mode overlay`, `--mode probe-smtc`, and `--mode probe-audio` to isolate and verify each subsystem independently.
-
-## Workspace Crate Graph
+### Workspace Crate Graph
 
 ```text
-musicrobo-poc (binary)
-├── musicrobo-platform  (Win32 Progman layering, click-through styles, fullscreen check)
+musicrobo-daemon (desktop widget daemon: tray, Edit Mode, media/audio worker, event loop)
+├── musicrobo-core      (WidgetProfile JSON persistence, NormalizedRect, Edit Mode hit-testing & snapping)
+├── musicrobo-platform  (Win32 Progman/SHELLDLL_DefView layering, Edit Mode raise/lower, tray + Ctrl+Shift+E, fullscreen check)
 ├── musicrobo-audio     (WASAPI Process Loopback + Hann-windowed 64-band realfft DSP)
-├── musicrobo-media     (Windows SMTC session reader + timeline extrapolator)
-└── musicrobo-render    (wgpu DX12 DxgiFromVisual transparent radial visualizer)
+├── musicrobo-media     (Windows SMTC session reader, thumbnail bytes, transport commands, timeline extrapolator)
+└── musicrobo-render    (Single-device wgpu DX12 DxgiFromVisual renderer, album palette extractor, cosmic-text UI labels)
+
+musicrobo-poc (diagnostic CLI & Phase 0 validation runner: inspect, probe-smtc, probe-audio, overlay)
 ```
+
+### Key Runtime Data Flows
+
+1. **Desktop Layering & Edit Mode (`musicrobo-platform`):**
+   - On startup, `musicrobo-daemon` attaches its single transparent `wgpu` window inside `Progman` immediately below `SHELLDLL_DefView` and above the child `WorkerW`, with `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`.
+   - Pressing `Ctrl+Shift+E` or choosing **Toggle Edit Mode** from the Win32 system tray temporarily removes `WS_EX_TRANSPARENT` and lifts the canvas above `SHELLDLL_DefView` so widgets can be dragged, resized, snapped to a 16 px grid / center axes, and saved to `%APPDATA%\Musicrobo\profile.json`. Pressing `Esc` or `Ctrl+Shift+E` locks the canvas back behind desktop icons.
+2. **Media Tracking & Per-Process Audio (`musicrobo-media`, `musicrobo-audio`):**
+   - A background worker polls Windows SMTC every 250 ms, extrapolating playback position locally via `Position + (UtcNow - LastUpdatedTime) * PlaybackRate`.
+   - When the active track changes, encoded album art is read from SMTC `Thumbnail`, decoded (`image`), and quantized into primary/secondary accent colors (`palette.rs`).
+   - When the active playing `SourceAppUserModelId` changes, WASAPI Process Loopback (`ActivateAudioInterfaceAsync` + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) rebinds to the player's process tree (with `SystemDefaultRender` fallback).
+3. **Single-Surface GPU Widgets & Low-GPU Pacing (`musicrobo-render`):**
+   - **Visualizer Widget:** 64-band radial spectrum + analytic SDF glow + circular spinning album art core tinted dynamically by the album palette.
+   - **Playback Controls Widget:** Frosted-glass card with `cosmic-text` track title/timer, progress/seek bar, and SDF Play/Pause/Next/Prev buttons.
+   - **Clock Widget:** Minimal `HH:MM` local clock (`GetLocalTime`).
+   - **Low-GPU Guards:** Pauses rendering when a foreground app covers the monitor (`is_foreground_fullscreen`), and drops to 1 FPS clock-only wakeups when paused/silent.
 
 ## Platform Support Status
 
-- **Windows 10 (Build 20348+) / Windows 11 (24H2+ / 26H2):** Active Phase 0 target.
+- **Windows 10 (Build 20348+) / Windows 11 (24H2+ / 26H2):** Implemented (Phase 1 MVP pending visual verification of Edit Mode and widgets).
 - **Linux / macOS / Android:** Not yet implemented or tested (planned in Phases 4–5).
