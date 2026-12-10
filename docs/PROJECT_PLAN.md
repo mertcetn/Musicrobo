@@ -168,10 +168,11 @@ To unlock full visual freedom without heavy WebView/DOM overhead, both **Kinetic
 1. **Built-in & User-Defined Shapes:**
    - **Parametric Presets:** Radial Circle (album art core + radial spectrum), Dual Mirror Line, Polygon/Star, Waveform Ribbon.
    - **Freehand & SVG Import:** Users draw Bezier curves or drop `.svg` files in **Shape Studio**.
-2. **Arc-Length FFT Mapping (`kurbo`) & Bar Customization:**
-   - `usvg` normalizes imported SVGs into `kurbo::BezPath` (filtering invisible spacer paths and supporting live scale adjustment).
-   - `ParamCurveArclen` (`arclen` / `inv_arclen`) samples `N` equidistant points (customizable bar count `16..128`) along the path; `eval(t)` and `deriv(t).normalize()` precompute positions and normal vectors once into a GPU buffer whenever the shape changes.
-   - The WGSL vertex shader reads `fft_bins[i]` each frame and extrudes customizable geometry along each point's normal vector: configurable `bar_width`, `bar_spacing`/corner roundness, `bar_shape` (`capsule`, `sharp`, `dots`, `needle`, `ribbon`), `bar_direction` (`outward`, `inward`, `mirror`), plus custom rule expressions via the shared Style Script engine (`color`, height scale, opacity, glow per `bar_idx` / `freq` / `rms`).
+2. **Arc-Length FFT Mapping (`kurbo`), Flexible SVG Styling & Bar Customization:**
+   - `usvg` normalizes imported SVGs into `kurbo::BezPath` (applying `abs_transform`, filtering invisible spacer paths, and supporting live scale, `rotation`, `aspect_mode` fit vs. stretch, `contour_thickness`, `pulse_strength`, optional SVG palette/fill rendering, and expanded contour budgets).
+   - **Pre-Flight GPU Complexity Analyzer & Warning:** Whenever a user imports or edits an `.svg`, Studio inspects subpath count, total Bezier segments, bar/contour counts, and fill/overdraw complexity; if an SVG risks pushing integrated GPU utilization past ~10%, Studio displays a non-blocking warning banner with complexity telemetry and a quick auto-simplify / cap option.
+   - `ParamCurveArclen` (`arclen` / `inv_arclen`) samples `N` equidistant points (customizable bar count `16..128`) along each subpath independently; `eval(t)` and `deriv(t).normalize()` precompute positions and outward normal vectors once whenever the shape changes.
+   - The WGSL vertex/fragment shader reads `fft_bins[i]` each frame and extrudes customizable geometry along each point's normal vector: configurable `bar_width`, `bar_spacing`/corner roundness, `bar_shape` (`capsule`, `sharp`, `dots`, `needle`, `ribbon`), `bar_direction` (`outward`, `inward`, `mirror`), plus custom rule expressions via the shared Style Script engine (`color`, height scale, opacity, glow per `bar_idx` / `freq` / `rms`).
 3. **Custom Masks & SDF Glow:**
    - `kurbo::ParamCurveNearest` bakes a one-time SDF mask texture for custom album-art cutouts and single-pass analytic SDF glow.
 
@@ -296,9 +297,10 @@ Musicrobo/
 - [x] **Shape Studio:** `.svg` import + interactive Bezier curve editor -> live `usvg`/`kurbo` preview with live SVG scale control.
 - [x] **Audio Source Manager:** Automatic active SMTC session tracking plus manual process/master-output override.
 
-### Phase 3b: Scriptable Lyrics & Custom Bar Styling Engine (Planned Next)
+### Phase 3b: Scriptable Lyrics, Flexible SVG & Custom Bar Styling Engine (Planned Next)
 - [ ] **Lyrics Style Script Engine:** Zero-allocation CSS-like parser & evaluator supporting deterministic `randint`/`randfloat`, audio/tier conditionals (`connector`, `emphasis`, `normal`, `active`, `rms`, `beat`), `hollow`/`neon`/`gradient` MSDF modes, RTL `direction`, `rotation`, `mirrored`, `text-decoration`, `shadow`, `blur`, and box `background`/`border` styling.
-- [ ] **Visualizer Bar Customization:** Variable bar count (`16..128`), bar width/shape (`capsule`, `sharp`, `dots`, `needle`, `ribbon`), growth direction (`outward`, `inward`, `mirror`), and custom per-bar Style Script overrides.
+- [ ] **Flexible SVG & Visualizer Bar Customization:** Configurable `contour_thickness`, `rotation`, `aspect_mode` (fit/stretch), `pulse_strength`, optional SVG `fill`/color retention, variable bar count (`16..128`), bar width/shape (`capsule`, `sharp`, `dots`, `needle`, `ribbon`), growth direction (`outward`, `inward`, `mirror`), and custom per-bar Style Script overrides.
+- [ ] **SVG GPU Impact Warning:** Pre-flight complexity analyzer in Shape Studio inspecting subpaths, segment counts, and overdraw to warn users before heavy SVGs degrade GPU efficiency.
 - [ ] **User Presets Manager & Studio Editor:** Save/rename/delete custom user presets plus live syntax-checked Style Script editor tab in Studio UI.
 
 ### Phase 4: Cross-Platform Desktop Expansion (3–4 Weeks)
