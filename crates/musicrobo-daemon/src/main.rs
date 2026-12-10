@@ -178,16 +178,20 @@ fn lyrics_worker(
             continue;
         }
 
-        let fetched = fetch_lyrics_for_track(
+        let fetched = match fetch_lyrics_for_track(
             &job.artist,
             &job.title,
             &job.album,
             job.duration_ms,
             &cache_dir,
             Some(&aligner),
-        )
-        .ok()
-        .flatten();
+        ) {
+            Ok(track) => track,
+            Err(e) => {
+                eprintln!("Lyrics fetch error for '{} - {}': {e}", job.artist, job.title);
+                None
+            }
+        };
 
         if let Ok(mut guard) = shared.lock() {
             let still_current = guard

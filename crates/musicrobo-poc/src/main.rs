@@ -1,5 +1,8 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource};
 use musicrobo_core::{SnapGuides, WidgetProfile};
+use musicrobo_lyrics::{
+    default_lyrics_cache_dir, fetch_lyrics_for_track, normalize_track_query,
+};
 use musicrobo_media::query_smtc_sessions;
 use musicrobo_platform::{
     apply_click_through_topmost_test, attach_behind_desktop_icons, find_pids_by_name,
@@ -19,6 +22,7 @@ enum Mode {
     Inspect,
     ProbeSmtc,
     ProbeAudio,
+    ProbeLyrics,
     Overlay,
 }
 
@@ -50,6 +54,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     "inspect" => Mode::Inspect,
                     "probe-smtc" => Mode::ProbeSmtc,
                     "probe-audio" => Mode::ProbeAudio,
+                    "probe-lyrics" => Mode::ProbeLyrics,
                     "overlay" => Mode::Overlay,
                     other => return Err(format!("Unknown mode: {other}")),
                 };
@@ -104,6 +109,7 @@ fn main() {
         Mode::Inspect => run_inspect(),
         Mode::ProbeSmtc => run_probe_smtc(cli.duration_secs),
         Mode::ProbeAudio => run_probe_audio(&cli),
+        Mode::ProbeLyrics => run_probe_lyrics(),
         Mode::Overlay => run_overlay(&cli),
     };
 
@@ -160,6 +166,54 @@ fn run_inspect() -> Result<(), String> {
         Err(e) => println!("SMTC error: {e}"),
     }
 
+    Ok(())
+}
+
+fn run_probe_lyrics() -> Result<(), String> {
+    let sessions = query_smtc_sessions()?;
+    let active = sessions
+        .iter()
+        .find(|s| s.is_playing)
+        .or(sessions.first())
+        .ok_or("No active SMTC session found")?;
+
+    println!(
+        "SMTC Session: app={} | artist='{}' | title='{}' | album='{}' | duration_ms={}",
+        active.app_id, active.artist, active.title, active.album, active.duration_ms
+    );
+    let q = normalize_track_query(&active.artist, &active.title, &active.album, active.duration_ms);
+    println!("Normalized Query: {q:?}");
+
+    let cache_dir = default_lyrics_cache_dir();
+    println!("Cache dir: {}", cache_dir.display());
+    match fetch_lyrics_for_track(
+        &active.artist,
+        &active.title,
+        &active.album,
+        active.duration_ms,
+        &cache_dir,
+        None,
+    ) {
+        Ok(Some(track)) => {
+            println!(
+                "SUCCESS: source={:?}, synced={}, lines={}",
+                track.source,
+                track.is_synced,
+                track.lines.len()
+            );
+            for line in track.lines.iter().take(5) {
+                println!(
+                    "  [{}..{}] {} (words={})",
+                    line.start_ms,
+                    line.end_ms,
+                    line.text,
+                    line.words.len()
+                );
+            }
+        }
+        Ok(None) => println!("NOT FOUND: LRCLIB returned no matching lyrics."),
+        Err(e) => println!("FETCH ERROR: {e}"),
+    }
     Ok(())
 }
 
