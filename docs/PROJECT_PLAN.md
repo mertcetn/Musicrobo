@@ -148,6 +148,18 @@ Inspired by expressive editorial lyric overlays (varying word scale, weight, and
    - `cosmic-text` computes glyph layout coordinates; glyphs are drawn from an **MSDF glyph atlas** as instanced quads using `fwidth` + `smoothstep` in WGSL.
    - **Built-in Motion Presets:** *Pop & Spring Scale*, *Word-by-Word Stagger Reveal*, and *Beat-Reactive SDF Glow*.
 
+### 5.3. Lyrics & Bar Style Script Engine (CSS-like Rule Syntax)
+To unlock full visual freedom without heavy WebView/DOM overhead, both **Kinetic Lyrics** and **Visualizer Bars** will support a lightweight, zero-overhead CSS-like expression language compiled on rule/line changes and evaluated via `wgpu` uniforms/instances:
+- **Syntax & Deterministic Logic:**
+  - `property = expr if condition; expr if condition; fallback else` (newline-separated rules, no trailing `;` ambiguity).
+  - Deterministic PRNG functions `randint(min, max)` and `randfloat(min, max)` seeded cleanly by `(line_idx, word_idx)` or `(bar_idx)` so per-element variation never flickers across frames.
+  - Built-in states & audio variables: `connector`, `emphasis`, `normal`, `active`, `past`, `upcoming`, `first`, `last`, `bar_idx`, `freq`, `rms`, `bass`, `mid`, `high`, `beat`, `time`, `album_primary`, `album_secondary`.
+- **Lyrics Customization Properties:**
+  - Rendering style: `type` (`solid`, `hollow`, `neon`, `gradient`), `color`, `outline-color`, `outline-width`, `transparency`, `glow`, `glow-color`, `shadow`, `blur` (MSDF edge softness).
+  - Transform & Box: `rotation`, `skew`, `mirrored` (`x`/`y`/`xy`), `position`/`offset`, `background-color`, `background-transparency`, `border`, `border-radius`, `padding`, `text-decoration` (`underline`, `overline`, `strike`, combinations).
+  - Typography & BiDi: `size`, `font-family`, `weight`, `italic`, `letter-spacing`, `text-case`, `direction` (`ltr`, `rtl`, `auto` for Arabic/Hebrew/Persian via `cosmic-text`/`harfrust`), and `anim` (`spring`, `fade`, `slide-up`, `typewriter`, `bounce`).
+- **Studio Dual UX:** One-click visual preset cards & sliders for everyday users, plus an inline **Style Script Editor** with live syntax diagnostics and ~300 ms desktop hot-reload.
+
 ---
 
 ## 6. Custom Shape Visualizer & Modular Widget System
@@ -156,10 +168,10 @@ Inspired by expressive editorial lyric overlays (varying word scale, weight, and
 1. **Built-in & User-Defined Shapes:**
    - **Parametric Presets:** Radial Circle (album art core + radial spectrum), Dual Mirror Line, Polygon/Star, Waveform Ribbon.
    - **Freehand & SVG Import:** Users draw Bezier curves or drop `.svg` files in **Shape Studio**.
-2. **Arc-Length FFT Mapping (`kurbo`):**
-   - `usvg` normalizes imported SVGs into `kurbo::BezPath`.
-   - `ParamCurveArclen` (`arclen` / `inv_arclen`) samples `N` equidistant points (e.g., 64, 128, or 256 FFT bins) along the path; `eval(t)` and `deriv(t).normalize()` precompute positions and normal vectors once into a GPU buffer whenever the shape changes.
-   - The WGSL vertex shader reads `fft_bins[i]` each frame and extrudes bars, dots, or ribbons along each point's normal vector.
+2. **Arc-Length FFT Mapping (`kurbo`) & Bar Customization:**
+   - `usvg` normalizes imported SVGs into `kurbo::BezPath` (filtering invisible spacer paths and supporting live scale adjustment).
+   - `ParamCurveArclen` (`arclen` / `inv_arclen`) samples `N` equidistant points (customizable bar count `16..128`) along the path; `eval(t)` and `deriv(t).normalize()` precompute positions and normal vectors once into a GPU buffer whenever the shape changes.
+   - The WGSL vertex shader reads `fft_bins[i]` each frame and extrudes customizable geometry along each point's normal vector: configurable `bar_width`, `bar_spacing`/corner roundness, `bar_shape` (`capsule`, `sharp`, `dots`, `needle`, `ribbon`), `bar_direction` (`outward`, `inward`, `mirror`), plus custom rule expressions via the shared Style Script engine (`color`, height scale, opacity, glow per `bar_idx` / `freq` / `rms`).
 3. **Custom Masks & SDF Glow:**
    - `kurbo::ParamCurveNearest` bakes a one-time SDF mask texture for custom album-art cutouts and single-pass analytic SDF glow.
 
@@ -279,10 +291,15 @@ Musicrobo/
 - [x] **Editorial Emphasis Layout Planner** (multi-scale word hierarchy + staggered kinetic reveals).
 - [x] Optional CTC Forced Aligner sidecar hook (`%APPDATA%\Musicrobo\aligner\musicrobo-aligner.exe`) for plain-only lyrics.
 
-### Phase 3: Custom Shape Studio & Tauri v2 Control Center (3–4 Weeks)
-- [ ] On-demand **Tauri v2 (React/TS)** app: System tray menu, preset browser, font/color/sensitivity controls.
-- [ ] **Shape Studio:** `.svg` import + interactive Bezier curve editor -> live `usvg`/`kurbo` preview.
-- [ ] **Audio Source Manager:** Automatic active SMTC session tracking plus manual process/master-output override.
+### Phase 3: Custom Shape Studio & Tauri v2 Control Center (In Progress on Windows 11)
+- [x] On-demand **Tauri v2 (React/TS)** app: System tray menu, preset browser, font/color/sensitivity controls, multi-monitor selector, and FPS GPU budget selector.
+- [x] **Shape Studio:** `.svg` import + interactive Bezier curve editor -> live `usvg`/`kurbo` preview with live SVG scale control.
+- [x] **Audio Source Manager:** Automatic active SMTC session tracking plus manual process/master-output override.
+
+### Phase 3b: Scriptable Lyrics & Custom Bar Styling Engine (Planned Next)
+- [ ] **Lyrics Style Script Engine:** Zero-allocation CSS-like parser & evaluator supporting deterministic `randint`/`randfloat`, audio/tier conditionals (`connector`, `emphasis`, `normal`, `active`, `rms`, `beat`), `hollow`/`neon`/`gradient` MSDF modes, RTL `direction`, `rotation`, `mirrored`, `text-decoration`, `shadow`, `blur`, and box `background`/`border` styling.
+- [ ] **Visualizer Bar Customization:** Variable bar count (`16..128`), bar width/shape (`capsule`, `sharp`, `dots`, `needle`, `ribbon`), growth direction (`outward`, `inward`, `mirror`), and custom per-bar Style Script overrides.
+- [ ] **User Presets Manager & Studio Editor:** Save/rename/delete custom user presets plus live syntax-checked Style Script editor tab in Studio UI.
 
 ### Phase 4: Cross-Platform Desktop Expansion (3–4 Weeks)
 - [ ] **Linux:** `pipewire-rs` capture, `zbus` MPRIS2, `zwlr_layer_shell_v1` (KDE/wlroots) + X11 support + GNOME Shell companion extension evaluation.

@@ -31,6 +31,10 @@ pub enum ShapeMode {
     CustomSvg,
 }
 
+fn default_shape_scale() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomShapeDef {
@@ -41,6 +45,8 @@ pub struct CustomShapeDef {
     pub control_points: Vec<[f32; 2]>,
     pub closed: bool,
     pub show_contour: bool,
+    #[serde(default = "default_shape_scale")]
+    pub scale: f32,
 }
 
 impl Default for CustomShapeDef {
@@ -59,6 +65,7 @@ impl Default for CustomShapeDef {
             ],
             closed: false,
             show_contour: true,
+            scale: default_shape_scale(),
         }
     }
 }

@@ -114,11 +114,18 @@ fn heart_bezpath() -> Result<BezPath, String> {
 }
 
 fn parse_custom_bezpath(custom: &CustomShapeDef) -> Result<(BezPath, bool), String> {
+    let scale_factor = if custom.scale.is_finite() && custom.scale > 0.0 {
+        (custom.scale as f64).clamp(0.35, 2.5)
+    } else {
+        1.0
+    };
+    let target_extent = 0.80 * scale_factor;
+
     let trimmed = custom.svg_path_or_doc.trim();
     if trimmed.is_empty() {
         if custom.control_points.len() >= 2 {
             let path = catmull_rom_bezpath(&custom.control_points, custom.closed);
-            let norm = normalize_bezpath(&path, 0.72)?;
+            let norm = normalize_bezpath(&path, target_extent)?;
             return Ok((norm, custom.closed));
         }
         return Err("Custom shape has neither SVG path data nor control points".to_string());
@@ -137,7 +144,7 @@ fn parse_custom_bezpath(custom: &CustomShapeDef) -> Result<(BezPath, bool), Stri
     if custom.closed && !has_close {
         path.close_path();
     }
-    let norm = normalize_bezpath(&path, 0.72)?;
+    let norm = normalize_bezpath(&path, target_extent)?;
     Ok((norm, custom.closed || has_close))
 }
 
@@ -151,7 +158,12 @@ fn extract_bezpath_from_svg_doc(svg_doc: &str) -> Result<(BezPath, bool), String
 
     let mut combined = BezPath::new();
     let mut has_close = false;
-    collect_usvg_group(tree.root(), &mut combined, &mut has_close);
+    collect_usvg_group(tree.root(), &mut combined, &mut has_close, true);
+
+    if combined.segments().next().is_none() {
+        // Fallback: include unpainted paths if the SVG had explicit fill="none" stroke="none".
+        collect_usvg_group(tree.root(), &mut combined, &mut has_close, false);
+    }
 
     if combined.segments().next().is_none() {
         return Err("SVG document contains no drawable vector path".to_string());
@@ -159,12 +171,20 @@ fn extract_bezpath_from_svg_doc(svg_doc: &str) -> Result<(BezPath, bool), String
     Ok((combined, has_close))
 }
 
-fn collect_usvg_group(group: &usvg::Group, out: &mut BezPath, has_close: &mut bool) {
+fn collect_usvg_group(
+    group: &usvg::Group,
+    out: &mut BezPath,
+    has_close: &mut bool,
+    skip_unpainted: bool,
+) {
     for node in group.children() {
         match node {
-            usvg::Node::Group(sub) => collect_usvg_group(sub, out, has_close),
+            usvg::Node::Group(sub) => collect_usvg_group(sub, out, has_close, skip_unpainted),
             usvg::Node::Path(path) => {
                 if !path.is_visible() {
+                    continue;
+                }
+                if skip_unpainted && path.fill().is_none() && path.stroke().is_none() {
                     continue;
                 }
                 for seg in path.data().segments() {
@@ -432,8 +452,9 @@ mod tests {
     #[test]
     fn usvg_full_document_and_svg_path_both_parse_and_normalize() {
         let svg_doc = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+            <rect x="0" y="0" width="200" height="100" fill="none" stroke="none"/>
             <g transform="translate(10,10)">
-                <rect x="0" y="0" width="180" height="80" rx="20"/>
+                <rect x="70" y="20" width="40" height="40" rx="8"/>
             </g>
         </svg>"#;
 
@@ -443,11 +464,18 @@ mod tests {
             control_points: vec![],
             closed: true,
             show_contour: true,
+            scale: 1.0,
         };
         let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom)
             .expect("full SVG document should parse with usvg");
         assert!(set.closed);
-        assert!(set.samples.iter().all(|s| s[0].abs() <= 0.8 && s[1].abs() <= 0.8));
+        assert!(set.samples.iter().any(|s| s[0].abs() >= 0.70 || s[1].abs() >= 0.70));
+        assert!(set.samples.iter().all(|s| s[0].abs() <= 0.85 && s[1].abs() <= 0.85));
+
+        let scaled = CustomShapeDef { scale: 1.5, ..custom };
+        let scaled_set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &scaled)
+            .expect("scaled SVG should parse");
+        assert!(scaled_set.samples.iter().any(|s| s[0].abs() >= 1.10 || s[1].abs() >= 1.10));
 
         let path_only = CustomShapeDef::default();
         let wave_set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &path_only)

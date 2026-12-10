@@ -20,6 +20,7 @@ export interface CustomShapeDef {
   control_points: [number, number][];
   closed: boolean;
   show_contour: boolean;
+  scale?: number;
 }
 
 export type AudioSourcePreference =

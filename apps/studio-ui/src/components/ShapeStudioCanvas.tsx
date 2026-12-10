@@ -205,7 +205,11 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
         <div className="canvas-viewport">
           {safeSvgPreviewUrl ? (
             <div className="svg-doc-preview">
-              <img src={safeSvgPreviewUrl} alt="Imported SVG vector preview" />
+              <img
+                src={safeSvgPreviewUrl}
+                alt="Imported SVG vector preview"
+                style={{ transform: `scale(${customShape.scale ?? 1.0})` }}
+              />
             </div>
           ) : (
             <svg
@@ -283,6 +287,23 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
             type="text"
             value={customShape.name}
             onChange={(e) => onChange({ ...customShape, name: e.target.value })}
+          />
+        </label>
+
+        <label className="slider-row">
+          <div className="slider-meta">
+            <span>SVG / Shape Size</span>
+            <span className="mono">{(customShape.scale ?? 1.0).toFixed(2)}x</span>
+          </div>
+          <input
+            type="range"
+            min={0.4}
+            max={2.2}
+            step={0.05}
+            value={customShape.scale ?? 1.0}
+            onChange={(e) =>
+              onChange({ ...customShape, scale: parseFloat(e.target.value) })
+            }
           />
         </label>
 
