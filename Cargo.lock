@@ -1393,6 +1393,7 @@ version = "0.1.0"
 dependencies = [
  "musicrobo-audio",
  "musicrobo-core",
+ "musicrobo-lyrics",
  "musicrobo-media",
  "musicrobo-platform",
  "musicrobo-render",
