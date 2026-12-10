@@ -1,0 +1,270 @@
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_NULL, WM_RBUTTONUP, WM_LBUTTONDBLCLK, WNDCLASSEXW, WS_OVERLAPPED,
+};
+use windows::core::w;
+
+const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const WM_TRAY_QUIT: u32 = WM_APP + 2;
+const TRAY_ICON_ID: u32 = 1;
+const HOTKEY_EDIT_MODE_ID: i32 = 1001;
+
+const CMD_TOGGLE_EDIT: usize = 2001;
+const CMD_PLAY_PAUSE: usize = 2002;
+const CMD_NEXT_TRACK: usize = 2003;
+const CMD_PREV_TRACK: usize = 2004;
+const CMD_RESET_LAYOUT: usize = 2005;
+const CMD_EXIT: usize = 2006;
+
+/// User commands emitted by the Win32 system tray icon or global hotkey (`Ctrl+Shift+E`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayCommand {
+    ToggleEditMode,
+    PlayPause,
+    NextTrack,
+    PreviousTrack,
+    ResetLayout,
+    Exit,
+}
+
+/// Owns the Win32 tray icon & global hotkey message thread.
+pub struct TrayHandle {
+    hwnd_raw: isize,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+struct TrayThreadState {
+    on_command: Box<dyn Fn(TrayCommand) + Send>,
+}
+
+impl TrayHandle {
+    /// Spawns a Win32 message thread hosting the tray icon and `Ctrl+Shift+E` hotkey.
+    pub fn start<F>(on_command: F) -> Result<Self, String>
+    where
+        F: Fn(TrayCommand) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<Result<isize, String>>();
+        let join_handle = thread::Builder::new()
+            .name("musicrobo-tray".to_string())
+            .spawn(move || tray_thread_main(Box::new(on_command), tx))
+            .map_err(|e| format!("Failed to spawn tray thread: {e}"))?;
+
+        let hwnd_raw = rx
+            .recv()
+            .map_err(|_| "Tray thread terminated before startup".to_string())??;
+
+        Ok(Self {
+            hwnd_raw,
+            join_handle: Some(join_handle),
+        })
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let hwnd = HWND(self.hwnd_raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(Some(hwnd), WM_TRAY_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn tray_thread_main(
+    on_command: Box<dyn Fn(TrayCommand) + Send>,
+    ready_tx: mpsc::Sender<Result<isize, String>>,
+) {
+    unsafe {
+        let hinstance = match GetModuleHandleW(None) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("GetModuleHandleW failed: {e}")));
+                return;
+            }
+        };
+
+        let class_name = w!("MusicroboTrayWindowClass");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tray_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let state_ptr = Box::into_raw(Box::new(TrayThreadState { on_command }));
+
+        let hwnd = match CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!("MusicroboTray"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance.into()),
+            Some(state_ptr as *const _),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(Box::from_raw(state_ptr));
+                let _ = ready_tx.send(Err(format!("CreateWindowExW(tray) failed: {e}")));
+                return;
+            }
+        };
+
+        // Store state pointer in GWLP_USERDATA.
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            state_ptr as isize,
+        );
+
+        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip = "Musicrobo — Ctrl+Shift+E: Edit Widgets";
+        for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = src;
+        }
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+        // Global hotkey: Ctrl + Shift + E
+        let _ = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_EDIT_MODE_ID,
+            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+            0x45, // 'E'
+        );
+
+        let _ = ready_tx.send(Ok(hwnd.0 as isize));
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EDIT_MODE_ID);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        drop(Box::from_raw(state_ptr));
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state_ptr = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+        ) as *const TrayThreadState
+    };
+
+    match msg {
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_EDIT_MODE_ID && !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                (state.on_command)(TrayCommand::ToggleEditMode);
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_CALLBACK => {
+            let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+            if mouse_msg == WM_RBUTTONUP {
+                unsafe { show_context_menu(hwnd) };
+            } else if mouse_msg == WM_LBUTTONDBLCLK && !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                (state.on_command)(TrayCommand::ToggleEditMode);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd_id = wparam.0 & 0xFFFF;
+            if !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                let mapped = match cmd_id {
+                    CMD_TOGGLE_EDIT => Some(TrayCommand::ToggleEditMode),
+                    CMD_PLAY_PAUSE => Some(TrayCommand::PlayPause),
+                    CMD_NEXT_TRACK => Some(TrayCommand::NextTrack),
+                    CMD_PREV_TRACK => Some(TrayCommand::PreviousTrack),
+                    CMD_RESET_LAYOUT => Some(TrayCommand::ResetLayout),
+                    CMD_EXIT => Some(TrayCommand::Exit),
+                    _ => None,
+                };
+                if let Some(cmd) = mapped {
+                    (state.on_command)(cmd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_QUIT => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn show_context_menu(hwnd: HWND) {
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    unsafe {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_TOGGLE_EDIT,
+            w!("Toggle Edit Mode (Ctrl+Shift+E)"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_PLAY_PAUSE, w!("Play / Pause"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_NEXT_TRACK, w!("Next Track"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_PREV_TRACK, w!("Previous Track"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, w!("Reset Default Layout"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit Musicrobo"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+    }
+}

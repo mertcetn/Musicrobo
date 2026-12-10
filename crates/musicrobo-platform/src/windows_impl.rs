@@ -8,13 +8,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW,
     GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    HWND_TOP, IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
+    SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -384,6 +385,61 @@ fn normalize_app_id(app_id: &str) -> String {
     base.strip_suffix(".exe")
         .unwrap_or(base)
         .to_ascii_lowercase()
+}
+
+/// Toggles Edit Mode on an attached desktop overlay.
+///
+/// When enabled, removes `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` and temporarily lifts the
+/// overlay above `SHELLDLL_DefView` so mouse drag/resize/button events reach the window.
+/// When disabled, restores click-through flags and returns behind desktop icons.
+pub fn set_edit_mode(attachment: &DesktopAttachment, enabled: bool) -> Result<(), String> {
+    let overlay = isize_to_hwnd(attachment.overlay_hwnd);
+    unsafe {
+        let mut ex_style = get_ex_style(overlay);
+        ex_style |= WS_EX_TOOLWINDOW.0;
+        if enabled {
+            ex_style &= !(WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0);
+        } else {
+            ex_style |= WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
+        }
+        SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex_style as isize);
+
+        if attachment.is_raised_desktop {
+            let insert_after = if enabled {
+                Some(HWND_TOP)
+            } else {
+                attachment.shelldll_defview.map(isize_to_hwnd)
+            };
+            let flags = if enabled {
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
+            } else {
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
+            };
+            SetWindowPos(overlay, insert_after, 0, 0, 0, 0, flags)
+                .map_err(|e| format!("SetWindowPos(edit_mode={enabled}) failed: {e}"))?;
+            if enabled {
+                let _ = SetForegroundWindow(overlay);
+            }
+        } else {
+            SetWindowPos(
+                overlay,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .map_err(|e| format!("SetWindowPos(edit_mode={enabled}) failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns current local wall-clock time formatted as `HH:MM`.
+pub fn local_clock_hhmm() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}", st.wHour, st.wMinute)
 }
 
 /// Checks whether a window's extended style includes `WS_EX_NOREDIRECTIONBITMAP`.
