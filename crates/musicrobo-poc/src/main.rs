@@ -375,6 +375,7 @@ impl ApplicationHandler for OverlayApp {
                         selected_widget: None,
                         hovered_control: None,
                         snap_guides: SnapGuides::default(),
+                        lyrics_track: None,
                     };
                     if let Err(e) = renderer.render(&scene) {
                         eprintln!("Render error: {e}");

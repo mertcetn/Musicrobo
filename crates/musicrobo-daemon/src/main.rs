@@ -3,6 +3,8 @@ use musicrobo_core::{
     DragHandle, PixelRect, SnapGuides, WidgetKind, WidgetProfile, apply_drag_and_snap,
     default_profile_path, hit_test_widgets, load_or_create_profile, save_profile,
 };
+use musicrobo_lyrics::lrclib::SidecarForcedAligner;
+use musicrobo_lyrics::{LyricsTrack, default_lyrics_cache_dir, fetch_lyrics_for_track};
 use musicrobo_media::{
     MediaCommand, SmtcSessionSnapshot, extrapolate_position_ms, format_duration_ms,
     query_current_smtc_session, read_session_thumbnail_bytes, send_media_command,
@@ -36,7 +38,16 @@ struct SharedMediaState {
     session: Option<SmtcSessionSnapshot>,
     session_received_at: Option<Instant>,
     pending_album_art: Option<Option<Vec<u8>>>,
+    lyrics_track: Option<LyricsTrack>,
     spectrum: SpectrumSnapshot,
+}
+
+struct LyricsLookupJob {
+    track_key: String,
+    artist: String,
+    title: String,
+    album: String,
+    duration_ms: i64,
 }
 
 enum WorkerRequest {
@@ -80,6 +91,17 @@ fn main() {
     let shared = Arc::new(Mutex::new(SharedMediaState::default()));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerRequest>();
+    let (lyrics_tx, lyrics_rx) = mpsc::channel::<LyricsLookupJob>();
+
+    let lyrics_shared = Arc::clone(&shared);
+    let lyrics_stop = Arc::clone(&stop_flag);
+    let lyrics_proxy = proxy.clone();
+    let lyrics_handle = thread::Builder::new()
+        .name("musicrobo-lyrics".to_string())
+        .spawn(move || {
+            lyrics_worker(lyrics_shared, lyrics_stop, lyrics_rx, lyrics_proxy);
+        })
+        .expect("Failed to spawn lyrics worker");
 
     let worker_shared = Arc::clone(&shared);
     let worker_stop = Arc::clone(&stop_flag);
@@ -87,7 +109,7 @@ fn main() {
     let worker_handle = thread::Builder::new()
         .name("musicrobo-media-audio".to_string())
         .spawn(move || {
-            media_audio_worker(worker_shared, worker_stop, cmd_rx, worker_proxy);
+            media_audio_worker(worker_shared, worker_stop, cmd_rx, lyrics_tx, worker_proxy);
         })
         .expect("Failed to spawn media/audio worker");
 
@@ -127,12 +149,64 @@ fn main() {
 
     stop_flag.store(true, Ordering::Relaxed);
     let _ = worker_handle.join();
+    let _ = lyrics_handle.join();
+}
+
+fn lyrics_worker(
+    shared: Arc<Mutex<SharedMediaState>>,
+    stop_flag: Arc<AtomicBool>,
+    rx: mpsc::Receiver<LyricsLookupJob>,
+    proxy: EventLoopProxy<DaemonEvent>,
+) {
+    let cache_dir = default_lyrics_cache_dir();
+    let aligner = SidecarForcedAligner;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let Ok(mut job) = rx.recv_timeout(Duration::from_millis(250)) else {
+            continue;
+        };
+        // Coalesce rapid track skips so we only query the latest track.
+        while let Ok(newer) = rx.try_recv() {
+            job = newer;
+        }
+
+        if job.title.trim().is_empty() {
+            if let Ok(mut guard) = shared.lock() {
+                guard.lyrics_track = None;
+            }
+            let _ = proxy.send_event(DaemonEvent::MediaUpdated);
+            continue;
+        }
+
+        let fetched = fetch_lyrics_for_track(
+            &job.artist,
+            &job.title,
+            &job.album,
+            job.duration_ms,
+            &cache_dir,
+            Some(&aligner),
+        )
+        .ok()
+        .flatten();
+
+        if let Ok(mut guard) = shared.lock() {
+            let still_current = guard
+                .session
+                .as_ref()
+                .is_some_and(|s| s.track_key() == job.track_key);
+            if still_current {
+                guard.lyrics_track = fetched;
+            }
+        }
+        let _ = proxy.send_event(DaemonEvent::MediaUpdated);
+    }
 }
 
 fn media_audio_worker(
     shared: Arc<Mutex<SharedMediaState>>,
     stop_flag: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<WorkerRequest>,
+    lyrics_tx: mpsc::Sender<LyricsLookupJob>,
     proxy: EventLoopProxy<DaemonEvent>,
 ) {
     let mut capture: Option<(String, AudioCaptureHandle)> = None;
@@ -164,14 +238,28 @@ fn media_audio_worker(
 
                 let mut album_update: Option<Option<Vec<u8>>> = None;
                 if new_track_key != last_track_key {
-                    last_track_key = new_track_key;
+                    last_track_key = new_track_key.clone();
                     if let Some(ref s) = maybe_session {
                         let art = read_session_thumbnail_bytes(Some(&s.app_id))
                             .ok()
                             .flatten();
                         album_update = Some(art);
+                        let _ = lyrics_tx.send(LyricsLookupJob {
+                            track_key: new_track_key,
+                            artist: s.artist.clone(),
+                            title: s.title.clone(),
+                            album: s.album.clone(),
+                            duration_ms: s.duration_ms,
+                        });
                     } else {
                         album_update = Some(None);
+                        let _ = lyrics_tx.send(LyricsLookupJob {
+                            track_key: String::new(),
+                            artist: String::new(),
+                            title: String::new(),
+                            album: String::new(),
+                            duration_ms: 0,
+                        });
                     }
                 }
 
@@ -206,6 +294,7 @@ fn media_audio_worker(
                     guard.session_received_at = Some(Instant::now());
                     if let Some(art) = album_update {
                         guard.pending_album_art = Some(art);
+                        guard.lyrics_track = None;
                     }
                 }
                 let _ = proxy.send_event(DaemonEvent::MediaUpdated);
@@ -509,6 +598,29 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             {
                 if event.logical_key == Key::Named(NamedKey::Escape) {
                     self.toggle_edit_mode(Some(false));
+                } else {
+                    let delta_ms = if matches!(event.logical_key, Key::Character(ref s) if s == "[" || s == "-")
+                        || event.logical_key == Key::Named(NamedKey::ArrowLeft)
+                    {
+                        Some(-100i64)
+                    } else if matches!(event.logical_key, Key::Character(ref s) if s == "]" || s == "+" || s == "=")
+                        || event.logical_key == Key::Named(NamedKey::ArrowRight)
+                    {
+                        Some(100i64)
+                    } else {
+                        None
+                    };
+                    if let Some(delta) = delta_ms
+                        && let Some(lw) = self
+                            .profile
+                            .widgets
+                            .iter_mut()
+                            .find(|w| w.kind == WidgetKind::KineticLyrics)
+                    {
+                        lw.style.lyrics_offset_ms =
+                            (lw.style.lyrics_offset_ms + delta).clamp(-5_000, 5_000);
+                        let _ = save_profile(&self.profile_path, &self.profile);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -520,13 +632,14 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.0, 0.1);
                 self.last_frame = Instant::now();
 
-                let (session_opt, received_at, pending_art, spectrum) = {
+                let (session_opt, received_at, pending_art, lyrics_track, spectrum) = {
                     let mut guard = self.shared.lock().unwrap();
                     let art = guard.pending_album_art.take();
                     (
                         guard.session.clone(),
                         guard.session_received_at,
                         art,
+                        guard.lyrics_track.clone(),
                         guard.spectrum.clone(),
                     )
                 };
@@ -591,6 +704,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             selected_widget: self.selected_widget,
                             hovered_control: self.hovered_control,
                             snap_guides: self.snap_guides,
+                            lyrics_track: lyrics_track.as_ref(),
                         };
                         if let Err(e) = renderer.render(&scene) {
                             eprintln!("Render error: {e}");

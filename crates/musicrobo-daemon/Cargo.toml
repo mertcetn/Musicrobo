@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 musicrobo-audio = { path = "../musicrobo-audio" }
 musicrobo-core = { path = "../musicrobo-core" }
+musicrobo-lyrics = { path = "../musicrobo-lyrics" }
 musicrobo-media = { path = "../musicrobo-media" }
 musicrobo-platform = { path = "../musicrobo-platform" }
 musicrobo-render = { path = "../musicrobo-render" }

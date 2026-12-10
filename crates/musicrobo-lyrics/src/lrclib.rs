@@ -119,9 +119,13 @@ impl Default for LrcLibClient {
 
 impl LrcLibClient {
     pub fn new() -> Self {
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build();
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(6)))
             .user_agent(USER_AGENT)
+            .tls_config(tls)
             .build();
         Self {
             agent: config.into(),
