@@ -382,13 +382,17 @@ impl VisualizerSceneRenderer {
         .map_err(|e| format!("request_adapter failed: {e:?}"))?;
 
         let backend = adapter.get_info().backend;
+        let required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("musicrobo-device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits,
             ..Default::default()
         }))
         .map_err(|e| format!("request_device failed: {e}"))?;
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let width = width.min(max_dim);
+        let height = height.min(max_dim);
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -820,8 +824,9 @@ impl VisualizerSceneRenderer {
         if width == 0 || height == 0 {
             return;
         }
-        self.config.width = width;
-        self.config.height = height;
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        self.config.width = width.min(max_dim);
+        self.config.height = height.min(max_dim);
         self.surface.configure(&self.device, &self.config);
     }
 

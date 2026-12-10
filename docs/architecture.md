@@ -2,20 +2,25 @@
 
 > This document reflects the **implemented** architecture in the repository. Planned future phases are outlined in [PROJECT_PLAN.md](PROJECT_PLAN.md) and are not marked as supported until implemented and verified.
 
-## Implemented System (Phase 0–2 on Windows)
+## Implemented System (Phase 0–3 on Windows)
 
-Musicrobo runs as a lightweight native desktop widget daemon on Windows 10 (Build 20348+) and Windows 11 (24H2+ / 26H2), rendering transparently behind desktop icons and above the user's existing wallpaper.
+Musicrobo runs as a lightweight native desktop widget daemon on Windows 10 (Build 20348+) and Windows 11 (24H2+ / 26H2), rendering transparently behind desktop icons and above the user's existing wallpaper, paired with an on-demand Tauri v2 Control Center (`musicrobo-studio`).
 
 ### Workspace Crate Graph
 
 ```text
-musicrobo-daemon (desktop widget daemon: tray, Edit Mode, media/audio/lyrics workers, event loop)
-├── musicrobo-core      (WidgetProfile JSON persistence, NormalizedRect, Edit Mode hit-testing & snapping)
-├── musicrobo-platform  (Win32 Progman/SHELLDLL_DefView layering, Edit Mode raise/lower, tray + Ctrl+Shift+E, fullscreen check)
+musicrobo-daemon (desktop widget daemon: tray, Edit Mode, profile hot-reload, media/audio/lyrics workers)
+├── musicrobo-core      (WidgetProfile JSON, ShapeMode, CustomShapeDef, AudioSourcePreference, presets, Edit Mode hit-testing & snapping)
+├── musicrobo-platform  (Win32 Progman/SHELLDLL_DefView layering, Edit Mode raise/lower, tray + Open Studio + Ctrl+Shift+E, process enumeration, fullscreen check)
 ├── musicrobo-audio     (WASAPI Process Loopback + Hann-windowed 64-band realfft DSP)
-├── musicrobo-media     (Windows SMTC session reader, thumbnail bytes, transport commands, timeline extrapolator)
+├── musicrobo-media     (Windows SMTC session reader, thumbnail bytes, transport commands, monotonic clock & timeline extrapolator)
 ├── musicrobo-lyrics    (LRCLIB HTTP client, LRC/ELRC/TTML parsers, disk cache, editorial phrase planner, optional sidecar hook)
-└── musicrobo-render    (Single-device wgpu DX12 DxgiFromVisual renderer, album palette extractor, cosmic-text UI + fdsm MSDF kinetic lyrics)
+└── musicrobo-render    (Single-device wgpu DX12 renderer: radial.wgsl + shape.wgsl via kurbo/usvg, album palette, cosmic-text UI, background-baked fdsm MSDF lyrics)
+
+musicrobo-studio (apps/studio-ui: on-demand Tauri v2 + React/TypeScript Control Center & Bezier/SVG Shape Studio)
+├── musicrobo-core
+├── musicrobo-media
+└── musicrobo-platform
 
 musicrobo-poc (diagnostic CLI & Phase 0 validation runner: inspect, probe-smtc, probe-audio, overlay)
 ```
@@ -28,20 +33,23 @@ musicrobo-poc (diagnostic CLI & Phase 0 validation runner: inspect, probe-smtc, 
 2. **Media Tracking & Per-Process Audio (`musicrobo-media`, `musicrobo-audio`):**
    - A background worker polls Windows SMTC every 250 ms, extrapolating playback position locally via `Position + (UtcNow - LastUpdatedTime) * PlaybackRate`.
    - When the active track changes, encoded album art is read from SMTC `Thumbnail`, decoded (`image`), and quantized into primary/secondary accent colors (`palette.rs`).
-   - When the active playing `SourceAppUserModelId` changes, WASAPI Process Loopback (`ActivateAudioInterfaceAsync` + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) rebinds to the exact root player process tree (`msedge.exe`, `Spotify.exe`, etc.) with `SystemDefaultRender` fallback.
+   - When the active playing `SourceAppUserModelId` changes (under `AutoActiveSmtc`), WASAPI Process Loopback (`ActivateAudioInterfaceAsync` + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) rebinds to the exact root player process tree (`msedge.exe`, `Spotify.exe`, etc.) with `SystemDefaultRender` fallback. Users can also force `SystemDefault` or lock to a specific running `ProcessName` via `profile.audio_source`.
 3. **Kinetic Lyrics Pipeline (`musicrobo-lyrics`, `musicrobo-render`):**
    - A dedicated non-blocking lyrics worker normalizes SMTC/YouTube titles (`normalize.rs`), checks `%APPDATA%\Musicrobo\lyrics_cache`, queries LRCLIB (`/api/get` then `/api/search` over `ureq` + `NativeTls`), parses `.lrc`, `.elrc`, and `.ttml` (`roxmltree`), and optionally invokes a user-provided `%APPDATA%\Musicrobo\aligner\musicrobo-aligner.exe` forced-alignment sidecar if only plain lyrics exist.
    - `planner.rs` groups each active line into a multi-line editorial hierarchy (`Connector` / `Normal` / `Emphasis` scales and spring-overshoot reveal timings).
-   - `msdf.rs` (`cosmic-text` + `fdsm` + `ttf-parser`) caches linear `Rgba8Unorm` MSDF glyph tiles on demand into a `1024x1024` GPU atlas, rendered via `lyrics.wgsl` with `fwidth` screen-space anti-aliasing, drop shadow, and beat-reactive glow.
+   - `msdf.rs` (`cosmic-text` + `fdsm` + `ttf-parser`) caches linear `Rgba8Unorm` MSDF glyph tiles on demand into a `1024x1024` GPU atlas (pre-baked in the background when a track loads to prevent first-reveal frame drops), rendered via `lyrics.wgsl` with `fwidth` screen-space anti-aliasing, drop shadow, and beat-reactive glow.
    - In Edit Mode, `[` / `]` (or `Left` / `Right` arrows) adjust `lyrics_offset_ms` in 100 ms steps.
-4. **Single-Surface GPU Widgets & Low-GPU Pacing (`musicrobo-render`):**
-   - **Visualizer Widget:** 64-band radial spectrum + analytic SDF glow + circular spinning album art core tinted dynamically by the album palette.
-   - **Kinetic Lyrics Widget:** Editorial multi-scale MSDF phrase typography synchronized to extrapolated SMTC playback time.
+4. **Custom Geometry & Single-Surface GPU Widgets (`musicrobo-render`):**
+   - **Visualizer Widget:** Supports `RadialCircle` (`radial.wgsl`) plus parametric and vector shapes (`LinearWave`, `StarPolygon`, `Heart`, `Hexagon`, and `CustomSvg`) sampled on CPU via `kurbo` + `usvg` into 64 equidistant `(position, outward_normal)` pairs and rendered in one pass via `shape.wgsl` with neon contour glow and optional center album art disc.
+   - **Kinetic Lyrics Widget:** Editorial multi-scale MSDF phrase typography synchronized to a monotonic `PlaybackClock`.
    - **Playback Controls Widget:** Frosted-glass card with `cosmic-text` track title/timer, progress/seek bar, and SDF Play/Pause/Next/Prev buttons.
    - **Clock Widget:** Minimal `HH:MM` local clock (`GetLocalTime`).
    - **Low-GPU Guards:** Pauses rendering when a foreground app covers the monitor (`is_foreground_fullscreen`), and drops to 1 FPS clock-only wakeups when paused/silent.
+5. **On-Demand Control Center & Hot-Reload (`apps/studio-ui`, `musicrobo-daemon`):**
+   - Choosing **Open Musicrobo Studio...** in the Win32 system tray spawns `musicrobo-studio.exe` (Tauri v2 + React/TypeScript over WebView2), which edits `%APPDATA%\Musicrobo\profile.json` directly for presets, colors, widget visibility, Bezier/SVG shape authoring, and WASAPI audio source selection, then exits completely when closed for zero idle memory overhead.
+   - `musicrobo-daemon` watches `%APPDATA%\Musicrobo\profile.json` timestamps every 300 ms and hot-reloads layout, shape, palette, lyrics, and audio source updates live without restarting.
 
 ## Platform Support Status
 
-- **Windows 10 (Build 20348+) / Windows 11 (24H2+ / 26H2):** Phase 0 & Phase 1 verified; Phase 2 Kinetic Lyrics Engine implemented and pending user visual verification on live playback.
+- **Windows 10 (Build 20348+) / Windows 11 (24H2+ / 26H2):** Phase 0, Phase 1, and Phase 2 verified; Phase 3 Custom Shape Studio & Tauri v2 Control Center implemented and pending user interactive verification.
 - **Linux / macOS / Android:** Not yet implemented or tested (planned in Phases 4–5).
