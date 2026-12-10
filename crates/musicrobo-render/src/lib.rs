@@ -14,7 +14,7 @@ use musicrobo_lyrics::planner::{
 };
 use musicrobo_lyrics::{LyricsTrack, parse_elrc_or_lrc};
 use palette::{DecodedAlbumArt, decode_album_art_and_palette};
-use shape::{SHAPE_SAMPLE_COUNT, ShapeSampleSet};
+use shape::{SHAPE_CONTOUR_COUNT, SHAPE_SAMPLE_COUNT, ShapeSampleSet};
 use std::collections::HashMap;
 use std::sync::Arc;
 use text::{LabelSpec, TextRasterizer};
@@ -59,6 +59,7 @@ struct ShapeUniforms {
     _pad: f32,
     bands: [[f32; 4]; 16],
     samples: [[f32; 4]; SHAPE_SAMPLE_COUNT],
+    contours: [[f32; 4]; SHAPE_CONTOUR_COUNT],
 }
 
 #[repr(C)]
@@ -572,6 +573,7 @@ impl VisualizerSceneRenderer {
             _pad: 0.0,
             bands: [[0.0; 4]; 16],
             samples: initial_shape_samples.samples,
+            contours: initial_shape_samples.contours,
         };
         let shape_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shape-uniforms"),
@@ -1490,6 +1492,7 @@ impl VisualizerSceneRenderer {
                     _pad: 0.0,
                     bands: packed,
                     samples: sample_set.samples,
+                    contours: sample_set.contours,
                 };
                 self.queue
                     .write_buffer(&self.shape_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1581,7 +1584,7 @@ impl VisualizerSceneRenderer {
             if has_shape {
                 pass.set_pipeline(&self.shape_pipeline);
                 pass.set_bind_group(0, &self.shape_bind_group, &[]);
-                pass.draw(0..6, 0..129);
+                pass.draw(0..6, 0..193);
             }
 
             if lyrics_count > 0 {

@@ -16,6 +16,7 @@ struct ShapeUniforms {
     _pad: f32,
     bands: array<vec4<f32>, 16>,
     samples: array<vec4<f32>, 64>,
+    contours: array<vec4<f32>, 128>,
 };
 
 @group(0) @binding(0)
@@ -88,17 +89,22 @@ fn vs_main(
         b = anchor + normal * forward_len;
         pad = 0.065;
         kind = 0.0;
-    } else if inst_idx < 128u {
-        // Neon contour polyline segment quad.
+    } else if inst_idx < 192u {
+        // Neon contour polyline segment quad (strictly within subpath; no cross-subpath jump lines).
         let i = inst_idx - 64u;
-        if u.show_contour < 0.5 || (u.is_closed < 0.5 && i >= 63u) {
+        if u.show_contour < 0.5 {
             return out;
         }
-        a = u.samples[i].xy * pulse;
-        b = u.samples[(i + 1u) % 64u].xy * pulse;
+        let seg = u.contours[i];
+        a = seg.xy * pulse;
+        b = seg.zw * pulse;
+        let seg_delta = b - a;
+        if dot(seg_delta, seg_delta) < 1e-10 {
+            return out;
+        }
         pad = 0.055;
         kind = 1.0;
-        energy = clamp(sample_band(i) * u.sensitivity, 0.0, 1.25);
+        energy = clamp(sample_band(i % 64u) * u.sensitivity, 0.0, 1.25);
     } else {
         // Center album art medallion quad.
         if u.show_center_art < 0.5 {

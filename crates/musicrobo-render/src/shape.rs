@@ -1,18 +1,28 @@
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathSeg, Point, Shape};
+use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, Point, Shape};
 use musicrobo_core::{CustomShapeDef, ShapeMode};
 use std::f64::consts::{PI, TAU};
 use usvg::tiny_skia_path::PathSegment;
 
 pub const SHAPE_SAMPLE_COUNT: usize = 64;
+pub const SHAPE_CONTOUR_COUNT: usize = 128;
 
-/// 64 equidistant samples along a normalized visualizer shape path.
-/// Each sample packs `[pos_x, pos_y, normal_x, normal_y]` in widget-local space `[-1.0, 1.0]`.
+/// Normalized visualizer path geometry sampled for GPU rendering:
+/// - `samples`: 64 `[pos_x, pos_y, normal_x, normal_y]` anchors for FFT bars.
+/// - `contours`: up to 128 `[ax, ay, bx, by]` intra-subpath segments (`[0; 4]` if unused).
 #[derive(Debug, Clone)]
 pub struct ShapeSampleSet {
     pub samples: [[f32; 4]; SHAPE_SAMPLE_COUNT],
+    pub contours: [[f32; 4]; SHAPE_CONTOUR_COUNT],
     pub closed: bool,
     pub show_contour: bool,
     pub is_linear_wave: bool,
+}
+
+struct SubpathInfo {
+    segments: Vec<PathSeg>,
+    cumulative: Vec<f64>,
+    arclen: f64,
+    closed: bool,
 }
 
 impl ShapeSampleSet {
@@ -21,7 +31,7 @@ impl ShapeSampleSet {
             return Ok(Self::linear_wave());
         }
 
-        let (path, closed, show_contour) = match mode {
+        let (path, force_closed, show_contour) = match mode {
             ShapeMode::RadialCircle => (circle_bezpath(0.55), true, true),
             ShapeMode::LinearWave => unreachable!(),
             ShapeMode::StarPolygon => (star_bezpath(5, 0.72, 0.34), true, true),
@@ -33,13 +43,7 @@ impl ShapeSampleSet {
             }
         };
 
-        let samples = sample_bezpath_equidistant(&path, closed)?;
-        Ok(Self {
-            samples,
-            closed,
-            show_contour,
-            is_linear_wave: false,
-        })
+        sample_bezpath_subpaths(&path, force_closed, show_contour, false)
     }
 
     fn linear_wave() -> Self {
@@ -49,8 +53,15 @@ impl ShapeSampleSet {
             let x = -0.88 + t * 1.76;
             *slot = [x, 0.0, 0.0, -1.0];
         }
+        let mut contours = [[0.0f32; 4]; SHAPE_CONTOUR_COUNT];
+        for (i, slot) in contours.iter_mut().take(SHAPE_SAMPLE_COUNT - 1).enumerate() {
+            let a = samples[i];
+            let b = samples[i + 1];
+            *slot = [a[0], a[1], b[0], b[1]];
+        }
         Self {
             samples,
+            contours,
             closed: false,
             show_contour: true,
             is_linear_wave: true,
@@ -107,7 +118,6 @@ fn star_bezpath(points: usize, outer_r: f64, inner_r: f64) -> BezPath {
 }
 
 fn heart_bezpath() -> Result<BezPath, String> {
-    // Classic smooth SVG heart in a 0..100 box, normalized later into [-0.68, 0.68].
     let d = "M 50 86 C 22 66 8 46 8 29 C 8 15 19 6 32 6 C 41 6 47 11 50 18 C 53 11 59 6 68 6 C 81 6 92 15 92 29 C 92 46 78 66 50 86 Z";
     let raw = BezPath::from_svg(d).map_err(|e| format!("Invalid builtin heart path: {e}"))?;
     normalize_bezpath(&raw, 0.66)
@@ -136,7 +146,7 @@ fn parse_custom_bezpath(custom: &CustomShapeDef) -> Result<(BezPath, bool), Stri
     } else {
         let p = BezPath::from_svg(trimmed)
             .map_err(|e| format!("Invalid SVG path data: {e}"))?;
-        let closed = p.elements().iter().any(|el| matches!(el, kurbo::PathEl::ClosePath));
+        let closed = p.elements().iter().any(|el| matches!(el, PathEl::ClosePath));
         (p, closed)
     };
 
@@ -161,7 +171,6 @@ fn extract_bezpath_from_svg_doc(svg_doc: &str) -> Result<(BezPath, bool), String
     collect_usvg_group(tree.root(), &mut combined, &mut has_close, true);
 
     if combined.segments().next().is_none() {
-        // Fallback: include unpainted paths if the SVG had explicit fill="none" stroke="none".
         collect_usvg_group(tree.root(), &mut combined, &mut has_close, false);
     }
 
@@ -187,7 +196,12 @@ fn collect_usvg_group(
                 if skip_unpainted && path.fill().is_none() && path.stroke().is_none() {
                     continue;
                 }
-                for seg in path.data().segments() {
+
+                // Apply the resolved absolute transform (group + element transforms such as rotate()).
+                let transformed = path.data().clone().transform(path.abs_transform());
+                let data = transformed.as_ref().unwrap_or_else(|| path.data());
+
+                for seg in data.segments() {
                     match seg {
                         PathSegment::MoveTo(p) => out.move_to((p.x as f64, p.y as f64)),
                         PathSegment::LineTo(p) => out.line_to((p.x as f64, p.y as f64)),
@@ -271,78 +285,228 @@ fn normalize_bezpath(path: &BezPath, target_half_extent: f64) -> Result<BezPath,
     Ok(transform * path)
 }
 
-fn sample_bezpath_equidistant(
+fn split_subpaths(path: &BezPath, force_single_close: bool) -> Vec<SubpathInfo> {
+    let mut raw_paths: Vec<(BezPath, bool)> = Vec::new();
+    let mut current = BezPath::new();
+    let mut cur_closed = false;
+
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                if current.segments().next().is_some() {
+                    raw_paths.push((current, cur_closed));
+                    current = BezPath::new();
+                    cur_closed = false;
+                }
+                current.move_to(p);
+            }
+            PathEl::LineTo(p) => current.line_to(p),
+            PathEl::QuadTo(p1, p2) => current.quad_to(p1, p2),
+            PathEl::CurveTo(p1, p2, p3) => current.curve_to(p1, p2, p3),
+            PathEl::ClosePath => {
+                cur_closed = true;
+                current.close_path();
+            }
+        }
+    }
+    if current.segments().next().is_some() {
+        raw_paths.push((current, cur_closed));
+    }
+
+    if raw_paths.len() == 1 && force_single_close && !raw_paths[0].1 {
+        raw_paths[0].0.close_path();
+        raw_paths[0].1 = true;
+    }
+
+    raw_paths
+        .into_iter()
+        .filter_map(|(sub, closed)| {
+            let segments: Vec<PathSeg> = sub.segments().collect();
+            if segments.is_empty() {
+                return None;
+            }
+            let mut cumulative = Vec::with_capacity(segments.len() + 1);
+            cumulative.push(0.0);
+            let mut total = 0.0;
+            for seg in &segments {
+                total += seg.arclen(1e-4).max(0.0);
+                cumulative.push(total);
+            }
+            if total <= 1e-5 {
+                return None;
+            }
+            Some(SubpathInfo {
+                segments,
+                cumulative,
+                arclen: total,
+                closed,
+            })
+        })
+        .collect()
+}
+
+fn allocate_counts(subpaths: &[SubpathInfo], total: usize, min_closed: usize) -> Vec<usize> {
+    let n = subpaths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![total];
+    }
+
+    let total_len: f64 = subpaths.iter().map(|s| s.arclen).sum();
+    let effective_min = min_closed.min((total / n).max(1));
+    let mut counts = vec![0usize; n];
+    let mut sum = 0usize;
+
+    for (i, sub) in subpaths.iter().enumerate() {
+        let prop = ((sub.arclen / total_len) * total as f64).round() as usize;
+        let c = prop.max(if sub.closed { effective_min } else { 2 });
+        counts[i] = c;
+        sum += c;
+    }
+
+    while sum > total {
+        if let Some((idx, _)) = counts
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| **c > if subpaths[*i].closed { 3 } else { 2 })
+            .max_by_key(|(_, c)| *c)
+        {
+            counts[idx] -= 1;
+            sum -= 1;
+        } else if let Some((idx, _)) = counts.iter().enumerate().max_by_key(|(_, c)| *c) {
+            counts[idx] = counts[idx].saturating_sub(1);
+            sum -= 1;
+        } else {
+            break;
+        }
+    }
+
+    while sum < total {
+        if let Some((idx, _)) = subpaths
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.arclen.total_cmp(&b.1.arclen))
+        {
+            counts[idx] += 1;
+            sum += 1;
+        } else {
+            break;
+        }
+    }
+
+    counts
+}
+
+fn sample_subpath_points(sub: &SubpathInfo, count: usize) -> Vec<(Point, (f64, f64))> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let target_s = if sub.closed {
+            (i as f64 / count as f64) * sub.arclen
+        } else if count == 1 {
+            0.5 * sub.arclen
+        } else {
+            (i as f64 / (count - 1) as f64) * sub.arclen
+        }
+        .clamp(0.0, sub.arclen);
+        out.push(eval_at_arclen(&sub.segments, &sub.cumulative, target_s));
+    }
+    out
+}
+
+fn sample_bezpath_subpaths(
     path: &BezPath,
-    closed: bool,
-) -> Result<[[f32; 4]; SHAPE_SAMPLE_COUNT], String> {
-    let segments: Vec<PathSeg> = path.segments().collect();
-    if segments.is_empty() {
+    force_single_close: bool,
+    show_contour: bool,
+    is_linear_wave: bool,
+) -> Result<ShapeSampleSet, String> {
+    let subpaths = split_subpaths(path, force_single_close);
+    if subpaths.is_empty() {
         return Err("Shape contains no segments".to_string());
     }
 
-    let mut cumulative = Vec::with_capacity(segments.len() + 1);
-    cumulative.push(0.0f64);
-    let mut total_len = 0.0f64;
-    for seg in &segments {
-        let len = seg.arclen(1e-4).max(0.0);
-        total_len += len;
-        cumulative.push(total_len);
-    }
+    let any_closed = subpaths.iter().any(|s| s.closed);
 
-    if total_len <= 1e-5 {
-        return Err("Shape perimeter length is zero".to_string());
-    }
+    // 1. Sample 64 FFT bar anchors with per-subpath outward normal orientation.
+    let bar_counts = allocate_counts(&subpaths, SHAPE_SAMPLE_COUNT, 4);
+    let mut samples = [[0.0f32; 4]; SHAPE_SAMPLE_COUNT];
+    let mut out_idx = 0usize;
 
-    let mut raw_points = Vec::with_capacity(SHAPE_SAMPLE_COUNT);
-    let mut raw_tangents = Vec::with_capacity(SHAPE_SAMPLE_COUNT);
-
-    for i in 0..SHAPE_SAMPLE_COUNT {
-        let target_s = if closed {
-            (i as f64 / SHAPE_SAMPLE_COUNT as f64) * total_len
+    for (sub, &count) in subpaths.iter().zip(&bar_counts) {
+        let pts = sample_subpath_points(sub, count);
+        let raw_pts: Vec<Point> = pts.iter().map(|(p, _)| *p).collect();
+        let area = if sub.closed {
+            signed_polygon_area(&raw_pts)
         } else {
-            (i as f64 / (SHAPE_SAMPLE_COUNT - 1) as f64) * total_len
-        }
-        .clamp(0.0, total_len);
+            1.0
+        };
+        let sign = if area >= 0.0 { 1.0 } else { -1.0 };
 
-        let (pt, tan) = eval_at_arclen(&segments, &cumulative, target_s);
-        raw_points.push(pt);
-        raw_tangents.push(tan);
+        for i in 0..pts.len() {
+            if out_idx >= SHAPE_SAMPLE_COUNT {
+                break;
+            }
+            let (p, tan) = pts[i];
+            let mut tx = tan.0;
+            let mut ty = tan.1;
+            if (tx * tx + ty * ty).sqrt() <= 1e-6 && pts.len() >= 2 {
+                let prev = raw_pts[(i + pts.len() - 1) % pts.len()];
+                let next = raw_pts[(i + 1) % pts.len()];
+                tx = next.x - prev.x;
+                ty = next.y - prev.y;
+            }
+            let mag = (tx * tx + ty * ty).sqrt().max(1e-6);
+            tx /= mag;
+            ty /= mag;
+
+            samples[out_idx] = [
+                p.x as f32,
+                p.y as f32,
+                (ty * sign) as f32,
+                (-tx * sign) as f32,
+            ];
+            out_idx += 1;
+        }
     }
 
-    // Determine winding orientation in screen space (+Y down) so closed paths always push outward.
-    let area = if closed {
-        signed_polygon_area(&raw_points)
-    } else {
-        1.0
-    };
-    let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+    // 2. Sample up to 128 crisp contour segments strictly within each subpath (zero jump lines).
+    let mut contours = [[0.0f32; 4]; SHAPE_CONTOUR_COUNT];
+    if show_contour {
+        // Reserve 1 extra point per open subpath since k open points make k-1 segments.
+        let open_count: usize = subpaths.iter().filter(|s| !s.closed).count();
+        let pt_budget = SHAPE_CONTOUR_COUNT + open_count;
+        let pt_counts = allocate_counts(&subpaths, pt_budget, 12);
+        let mut c_idx = 0usize;
 
-    let mut out = [[0.0f32; 4]; SHAPE_SAMPLE_COUNT];
-    for i in 0..SHAPE_SAMPLE_COUNT {
-        let p = raw_points[i];
-        let mut tx = raw_tangents[i].0;
-        let mut ty = raw_tangents[i].1;
-        let mag = (tx * tx + ty * ty).sqrt();
-        if mag <= 1e-6 {
-            // Finite difference fallback across neighboring samples.
-            let prev = raw_points[(i + SHAPE_SAMPLE_COUNT - 1) % SHAPE_SAMPLE_COUNT];
-            let next = raw_points[(i + 1) % SHAPE_SAMPLE_COUNT];
-            tx = next.x - prev.x;
-            ty = next.y - prev.y;
+        for (sub, &p_count) in subpaths.iter().zip(&pt_counts) {
+            if p_count < 2 {
+                continue;
+            }
+            let pts = sample_subpath_points(sub, p_count);
+            let segs = if sub.closed { p_count } else { p_count - 1 };
+            for i in 0..segs {
+                if c_idx >= SHAPE_CONTOUR_COUNT {
+                    break;
+                }
+                let a = pts[i].0;
+                let b = pts[(i + 1) % p_count].0;
+                contours[c_idx] = [a.x as f32, a.y as f32, b.x as f32, b.y as f32];
+                c_idx += 1;
+            }
         }
-        let mag = (tx * tx + ty * ty).sqrt().max(1e-6);
-        tx /= mag;
-        ty /= mag;
-
-        // Right-hand normal (ty, -tx) points outward for CW loops in +Y-down coords,
-        // and UP (0, -1) for left-to-right open waves.
-        let nx = (ty * sign) as f32;
-        let ny = (-tx * sign) as f32;
-
-        out[i] = [p.x as f32, p.y as f32, nx, ny];
     }
 
-    Ok(out)
+    Ok(ShapeSampleSet {
+        samples,
+        contours,
+        closed: any_closed,
+        show_contour,
+        is_linear_wave,
+    })
 }
 
 fn eval_at_arclen(segments: &[PathSeg], cumulative: &[f64], target_s: f64) -> (Point, (f64, f64)) {
@@ -379,7 +543,6 @@ fn solve_arclen_param(seg: PathSeg, target_local_s: f64, seg_len: f64) -> f64 {
         return 1.0;
     }
 
-    // Bisect on the subsegment [0..t] arc length for deterministic precision.
     let mut lo = 0.0f64;
     let mut hi = 1.0f64;
     for _ in 0..14 {
@@ -481,5 +644,40 @@ mod tests {
         let wave_set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &path_only)
             .expect("SVG path string should parse with kurbo");
         assert!(!wave_set.closed);
+    }
+
+    #[test]
+    fn multi_subpath_rotated_react_logo_preserves_rotations_without_jump_lines() {
+        let react_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-11.5 -10.23174 23 20.46348">
+            <circle cx="0" cy="0" r="2.05" fill="#61dafb"/>
+            <g stroke="#61dafb" stroke-width="1" fill="none">
+                <ellipse rx="11" ry="4.2"/>
+                <ellipse rx="11" ry="4.2" transform="rotate(60)"/>
+                <ellipse rx="11" ry="4.2" transform="rotate(120)"/>
+            </g>
+        </svg>"##;
+
+        let custom = CustomShapeDef {
+            name: "React Logo".to_string(),
+            svg_path_or_doc: react_svg.to_string(),
+            control_points: vec![],
+            closed: false,
+            show_contour: true,
+            scale: 1.0,
+        };
+        let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom)
+            .expect("React SVG should parse cleanly");
+
+        // Rotated ellipses must reach near +/-0.70 vertically (unrotated ellipse only reaches ~0.30).
+        let max_abs_y = set.samples.iter().map(|s| s[1].abs()).fold(0.0f32, f32::max);
+        assert!(max_abs_y > 0.65, "expected rotated ellipses vertically, got max_abs_y={max_abs_y}");
+
+        // Contour segments must stay local to each subpath without bridge jump lines.
+        let max_seg_len = set
+            .contours
+            .iter()
+            .map(|c| (c[2] - c[0]).hypot(c[3] - c[1]))
+            .fold(0.0f32, f32::max);
+        assert!(max_seg_len < 0.25, "unexpected jump line segment len {max_seg_len}");
     }
 }
