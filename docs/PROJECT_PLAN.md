@@ -310,6 +310,12 @@ Musicrobo/
 ### Phase 5: Android Live Wallpaper (Future)
 - [ ] Bind `musicrobo-render` and Android `Visualizer` / media session hooks to Kotlin `WallpaperService.Engine` + `ANativeWindow` + Vulkan `wgpu`.
 
+### Pre-Release Gate (Required Before Merging / Pushing to `release`)
+- [ ] **Complete Documentation (`docs/`):** Comprehensive English documentation covering architecture, installation, Edit Mode, Shape Studio, Style Script syntax reference, audio source selection, and troubleshooting.
+- [ ] **Polished `README.md`:** Clear repository landing page with feature overview, visual showcase, supported platforms, build/run steps, and performance highlights.
+- [ ] **Graphical Hardware-Verified Performance Benchmarks:** Measure real GPU utilization (%), CPU (%), RAM (MB), and FPS across idle sleep, active RadialCircle, active Multi-Subpath SVG, Kinetic Lyrics playback, and fullscreen auto-pause modes in `--release` builds; document exact test hardware (CPU, iGPU/dGPU, OS build, monitor resolution) and embed chart visuals (e.g., generated SVG/PNG or Mermaid `xychart-beta` graphs) in `README.md` / `docs/`.
+- [ ] **Release CI Pipeline:** Verify GitHub Actions workflow triggered on `release` pushes cleanly builds and attaches binaries to GitHub Releases.
+
 ---
 
 ## 10. Known Risks & Mitigations
