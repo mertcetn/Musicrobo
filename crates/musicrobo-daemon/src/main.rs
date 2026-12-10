@@ -240,14 +240,19 @@ fn media_audio_worker(
                     .map(SmtcSessionSnapshot::track_key)
                     .unwrap_or_default();
 
+                let track_changed = new_track_key != last_track_key;
+                if let Ok(mut guard) = shared.lock() {
+                    guard.session = maybe_session.clone();
+                    guard.session_received_at = Some(Instant::now());
+                    if track_changed {
+                        guard.lyrics_track = None;
+                    }
+                }
+
                 let mut album_update: Option<Option<Vec<u8>>> = None;
-                if new_track_key != last_track_key {
+                if track_changed {
                     last_track_key = new_track_key.clone();
                     if let Some(ref s) = maybe_session {
-                        let art = read_session_thumbnail_bytes(Some(&s.app_id))
-                            .ok()
-                            .flatten();
-                        album_update = Some(art);
                         let _ = lyrics_tx.send(LyricsLookupJob {
                             track_key: new_track_key,
                             artist: s.artist.clone(),
@@ -255,6 +260,10 @@ fn media_audio_worker(
                             album: s.album.clone(),
                             duration_ms: s.duration_ms,
                         });
+                        let art = read_session_thumbnail_bytes(Some(&s.app_id))
+                            .ok()
+                            .flatten();
+                        album_update = Some(art);
                     } else {
                         album_update = Some(None);
                         let _ = lyrics_tx.send(LyricsLookupJob {
@@ -293,13 +302,10 @@ fn media_audio_worker(
                     }
                 }
 
-                if let Ok(mut guard) = shared.lock() {
-                    guard.session = maybe_session;
-                    guard.session_received_at = Some(Instant::now());
-                    if let Some(art) = album_update {
-                        guard.pending_album_art = Some(art);
-                        guard.lyrics_track = None;
-                    }
+                if let Some(art) = album_update
+                    && let Ok(mut guard) = shared.lock()
+                {
+                    guard.pending_album_art = Some(art);
                 }
                 let _ = proxy.send_event(DaemonEvent::MediaUpdated);
             }
