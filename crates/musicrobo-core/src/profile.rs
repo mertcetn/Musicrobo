@@ -8,6 +8,7 @@ pub enum WidgetKind {
     Visualizer,
     PlaybackControls,
     ClockInfo,
+    KineticLyrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,6 +43,9 @@ pub struct WidgetStyle {
     pub show_progress_bar: bool,
     pub show_timer: bool,
     pub glass_opacity: f32,
+    pub lyrics_font_size: f32,
+    pub lyrics_emphasis_scale: f32,
+    pub lyrics_offset_ms: i64,
 }
 
 impl Default for WidgetStyle {
@@ -59,6 +63,9 @@ impl Default for WidgetStyle {
             show_progress_bar: true,
             show_timer: true,
             glass_opacity: 0.52,
+            lyrics_font_size: 26.0,
+            lyrics_emphasis_scale: 1.78,
+            lyrics_offset_ms: 0,
         }
     }
 }
@@ -128,6 +135,19 @@ impl WidgetProfile {
                     visible: true,
                     style: WidgetStyle::default(),
                 },
+                WidgetConfig {
+                    id: "lyrics-kinetic".to_string(),
+                    kind: WidgetKind::KineticLyrics,
+                    bounds: NormalizedRect {
+                        x: 0.19,
+                        y: 0.36,
+                        width: 0.30,
+                        height: 0.28,
+                    },
+                    z_index: 4,
+                    visible: true,
+                    style: WidgetStyle::default(),
+                },
             ],
         }
     }
@@ -151,8 +171,20 @@ pub fn load_or_create_profile(path: &Path) -> Result<WidgetProfile, String> {
     if path.exists() {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read profile '{}': {e}", path.display()))?;
-        let profile: WidgetProfile = serde_json::from_str(&raw)
+        let mut profile: WidgetProfile = serde_json::from_str(&raw)
             .map_err(|e| format!("Failed to parse profile '{}': {e}", path.display()))?;
+        if !profile
+            .widgets
+            .iter()
+            .any(|w| w.kind == WidgetKind::KineticLyrics)
+            && let Some(default_lyrics) = WidgetProfile::default_cosmic_clarity()
+                .widgets
+                .into_iter()
+                .find(|w| w.kind == WidgetKind::KineticLyrics)
+        {
+            profile.widgets.push(default_lyrics);
+            let _ = save_profile(path, &profile);
+        }
         return Ok(profile);
     }
 
@@ -184,6 +216,6 @@ mod tests {
         let json = serde_json::to_string_pretty(&profile).unwrap();
         let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
         assert_eq!(profile, decoded);
-        assert_eq!(decoded.widgets.len(), 3);
+        assert_eq!(decoded.widgets.len(), 4);
     }
 }

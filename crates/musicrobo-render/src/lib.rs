@@ -1,10 +1,16 @@
+pub mod msdf;
 pub mod palette;
 pub mod text;
 
 use bytemuck::{Pod, Zeroable};
+use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas};
 use musicrobo_core::{
     PaletteMode, PixelRect, SnapGuides, WidgetConfig, WidgetKind, WidgetProfile,
 };
+use musicrobo_lyrics::planner::{
+    KineticPhraseLayout, WordTier, active_line_at, evaluate_word_motion, plan_kinetic_phrase,
+};
+use musicrobo_lyrics::{LyricsTrack, parse_elrc_or_lrc};
 use palette::{DecodedAlbumArt, decode_album_art_and_palette};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,6 +41,54 @@ struct RadialUniforms {
 struct UiUniforms {
     screen_size: [f32; 2],
     _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LyricsUniforms {
+    screen_size: [f32; 2],
+    atlas_size: f32,
+    px_range: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LyricsInstance {
+    rect: [f32; 4],
+    uv_rect: [f32; 4],
+    color: [f32; 4],
+    glow_color: [f32; 4],
+}
+
+impl LyricsInstance {
+    fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<LyricsInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        }
+    }
 }
 
 #[repr(C)]
@@ -205,6 +259,16 @@ pub struct SceneRenderState<'a> {
     pub selected_widget: Option<usize>,
     pub hovered_control: Option<ControlButton>,
     pub snap_guides: SnapGuides,
+    pub lyrics_track: Option<&'a LyricsTrack>,
+}
+
+struct CachedPhrase {
+    cache_key: String,
+    line_index: usize,
+    width_px: i32,
+    font_bits: u32,
+    emphasis_bits: u32,
+    layout: KineticPhraseLayout,
 }
 
 struct CachedLabel {
@@ -243,6 +307,13 @@ pub struct VisualizerSceneRenderer {
     dummy_label_bind_group: wgpu::BindGroup,
     label_cache: HashMap<String, CachedLabel>,
     text_rasterizer: TextRasterizer,
+
+    lyrics_pipeline: wgpu::RenderPipeline,
+    lyrics_uniform_buf: wgpu::Buffer,
+    lyrics_uniform_bind_group: wgpu::BindGroup,
+    msdf_atlas: MsdfAtlas,
+    cached_phrase: Option<CachedPhrase>,
+    preview_line: musicrobo_lyrics::SyncedLine,
 }
 
 impl VisualizerSceneRenderer {
@@ -447,7 +518,7 @@ impl VisualizerSceneRenderer {
             label: Some("ui-uniform-layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -535,6 +606,62 @@ impl VisualizerSceneRenderer {
             cache: None,
         });
 
+        // --- Kinetic Lyrics MSDF Pipeline ---
+        let lyrics_uniforms = LyricsUniforms {
+            screen_size: [width as f32, height as f32],
+            atlas_size: MSDF_ATLAS_SIZE as f32,
+            px_range: MSDF_RANGE_PX as f32,
+        };
+        let lyrics_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lyrics-uniforms"),
+            contents: bytemuck::bytes_of(&lyrics_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let lyrics_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lyrics-uniform-bind"),
+            layout: &ui_uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: lyrics_uniform_buf.as_entire_binding(),
+            }],
+        });
+
+        let lyrics_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lyrics-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("lyrics.wgsl").into()),
+        });
+        let lyrics_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lyrics-pipeline"),
+            layout: Some(&ui_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &lyrics_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(LyricsInstance::vertex_layout())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &lyrics_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let msdf_atlas = MsdfAtlas::new(&device, &queue, &ui_tex_bind_layout, &ui_sampler);
+        let preview_line = parse_elrc_or_lrc("[00:00.00] If our love's insanity, why are you my clarity?")
+            .into_iter()
+            .next()
+            .expect("preview phrase must parse");
+
         Ok(Self {
             surface,
             device,
@@ -560,6 +687,12 @@ impl VisualizerSceneRenderer {
             dummy_label_bind_group,
             label_cache: HashMap::new(),
             text_rasterizer: TextRasterizer::new(),
+            lyrics_pipeline,
+            lyrics_uniform_buf,
+            lyrics_uniform_bind_group,
+            msdf_atlas,
+            cached_phrase: None,
+            preview_line,
         })
     }
 
@@ -686,6 +819,7 @@ impl VisualizerSceneRenderer {
         // Collect UI draw batches: (instances, optional_label_key)
         let mut solid_instances: Vec<UiInstance> = Vec::new();
         let mut label_draws: Vec<(String, UiInstance)> = Vec::new();
+        let mut lyrics_instances: Vec<LyricsInstance> = Vec::new();
         let mut radial_widget: Option<&WidgetConfig> = None;
 
         let mut sorted_indices: Vec<usize> = (0..state.profile.widgets.len()).collect();
@@ -944,6 +1078,126 @@ impl VisualizerSceneRenderer {
                         },
                     ));
                 }
+                WidgetKind::KineticLyrics => {
+                    let adjusted_pos = state.position_ms + widget.style.lyrics_offset_ms;
+                    let active = state
+                        .lyrics_track
+                        .and_then(|t| active_line_at(t, adjusted_pos));
+
+                    let (phrase_key, line_idx, line_ref, effective_pos) =
+                        if let Some((idx, line)) = active {
+                            let key = state
+                                .lyrics_track
+                                .map(|t| t.cache_key.as_str())
+                                .unwrap_or("");
+                            (key.to_string(), idx, line.clone(), adjusted_pos)
+                        } else if state.edit_mode {
+                            // Preview phrase in Edit Mode so users can position/resize while paused.
+                            (
+                                "__edit_preview__".to_string(),
+                                0,
+                                self.preview_line.clone(),
+                                4_000,
+                            )
+                        } else {
+                            continue;
+                        };
+
+                    let width_px = rect.width().round() as i32;
+                    let font_bits = widget.style.lyrics_font_size.to_bits();
+                    let emph_bits = widget.style.lyrics_emphasis_scale.to_bits();
+                    let cache_hit = self.cached_phrase.as_ref().is_some_and(|c| {
+                        c.cache_key == phrase_key
+                            && c.line_index == line_idx
+                            && c.width_px == width_px
+                            && c.font_bits == font_bits
+                            && c.emphasis_bits == emph_bits
+                    });
+                    if !cache_hit {
+                        let layout = plan_kinetic_phrase(
+                            &line_ref,
+                            rect.width(),
+                            widget.style.lyrics_font_size,
+                            widget.style.lyrics_emphasis_scale,
+                        );
+                        self.cached_phrase = Some(CachedPhrase {
+                            cache_key: phrase_key,
+                            line_index: line_idx,
+                            width_px,
+                            font_bits,
+                            emphasis_bits: emph_bits,
+                            layout,
+                        });
+                    }
+
+                    if let Some(ref cached) = self.cached_phrase {
+                        let layout = &cached.layout;
+                        let vert_pad = ((rect.height() - layout.total_height) * 0.5).max(8.0);
+                        let base_font = widget.style.lyrics_font_size;
+
+                        for word in &layout.words {
+                            let (anim_scale, alpha, glow_boost) = evaluate_word_motion(
+                                word,
+                                layout.line_end_ms,
+                                effective_pos,
+                            );
+                            if alpha <= 0.01 {
+                                continue;
+                            }
+
+                            let font_px = base_font * word.scale * anim_scale;
+                            let shaped = self.msdf_atlas.shape_word_em(&word.text, word.bold);
+                            let word_w_px = shaped.advance_em * font_px;
+                            let baseline_x = rect.left + word.rel_x - word_w_px * 0.5;
+                            let baseline_y = rect.top + vert_pad + word.rel_y + font_px * 0.25;
+
+                            let (color_rgb, glow_rgb) = match word.tier {
+                                WordTier::Connector => ([0.84, 0.88, 0.94], accent),
+                                WordTier::Normal => ([0.95, 0.96, 0.98], accent),
+                                WordTier::Emphasis => (
+                                    [
+                                        (0.95 + accent_hi[0] * 0.15).min(1.0),
+                                        (0.92 + accent_hi[1] * 0.12).min(1.0),
+                                        (0.86 + accent_hi[2] * 0.14).min(1.0),
+                                    ],
+                                    accent_hi,
+                                ),
+                            };
+                            let glow_alpha = ((word.glow_weight + glow_boost + state.rms * 0.45)
+                                * widget.style.glow_intensity)
+                                .clamp(0.0, 1.5);
+
+                            for g in &shaped.glyphs {
+                                let Some(entry) = self.msdf_atlas.get_or_insert_glyph(
+                                    &self.queue,
+                                    g.font_id,
+                                    g.glyph_id,
+                                ) else {
+                                    continue;
+                                };
+
+                                let quad_left = baseline_x
+                                    + (g.x_em + entry.bbox_x_min_em - entry.pad_em) * font_px;
+                                let quad_top =
+                                    baseline_y - (entry.bbox_y_max_em + entry.pad_em) * font_px;
+                                let quad_w = entry.tile_w * entry.em_per_tile_px * font_px;
+                                let quad_h = entry.tile_h * entry.em_per_tile_px * font_px;
+
+                                lyrics_instances.push(LyricsInstance {
+                                    rect: [quad_left, quad_top, quad_w, quad_h],
+                                    uv_rect: entry.uv_rect,
+                                    color: [color_rgb[0], color_rgb[1], color_rgb[2], alpha],
+                                    glow_color: [
+                                        glow_rgb[0],
+                                        glow_rgb[1],
+                                        glow_rgb[2],
+                                        glow_alpha,
+                                    ],
+                                });
+                            }
+                        }
+                    }
+                }
             }
 
             // Edit mode selection frame + corner resize handle.
@@ -1014,6 +1268,31 @@ impl VisualizerSceneRenderer {
         self.queue
             .write_buffer(&self.ui_uniform_buf, 0, bytemuck::bytes_of(&ui_uniforms));
 
+        let lyrics_uniforms = LyricsUniforms {
+            screen_size: [screen_w, screen_h],
+            atlas_size: MSDF_ATLAS_SIZE as f32,
+            px_range: MSDF_RANGE_PX as f32,
+        };
+        self.queue.write_buffer(
+            &self.lyrics_uniform_buf,
+            0,
+            bytemuck::bytes_of(&lyrics_uniforms),
+        );
+
+        let lyrics_count = lyrics_instances.len() as u32;
+        let lyrics_buf = if !lyrics_instances.is_empty() {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("lyrics-instances"),
+                        contents: bytemuck::cast_slice(&lyrics_instances),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
+
         // Build unified instance buffer: [solid_instances..., label_instances...]
         let solid_count = solid_instances.len() as u32;
         let mut all_instances = solid_instances;
@@ -1083,6 +1362,14 @@ impl VisualizerSceneRenderer {
                 pass.set_pipeline(&self.radial_pipeline);
                 pass.set_bind_group(0, &self.radial_bind_group, &[]);
                 pass.draw(0..3, 0..1);
+            }
+
+            if let Some(ref lbuf) = lyrics_buf {
+                pass.set_pipeline(&self.lyrics_pipeline);
+                pass.set_bind_group(0, &self.lyrics_uniform_bind_group, &[]);
+                pass.set_bind_group(1, self.msdf_atlas.bind_group(), &[]);
+                pass.set_vertex_buffer(0, lbuf.slice(..));
+                pass.draw(0..6, 0..lyrics_count);
             }
 
             if let Some(ref buf) = instance_buf {
