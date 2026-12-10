@@ -20,7 +20,7 @@ This file must contain only rules for working on this project. Under no circumst
 ## Version Control and Releases
 
 - Use Git and GitHub for version control.
-- Maintain exactly two branches: `main` and `release`.
+- Maintain exactly two branches: `master` and `release`.
 - Every commit pushed to `release` must automatically trigger a GitHub Actions workflow that builds the project and publishes the resulting artifacts through GitHub Releases.
 - Run and verify tests that the agent can execute without asking the user to repeat them. Request user testing only when visual judgment, physical interaction, unavailable hardware, or another necessary user input is required.
 - Create commits after applicable validation and user authorization. Do not request repeated testing approval for checks the agent can verify. Never treat the user's silence as authorization.
