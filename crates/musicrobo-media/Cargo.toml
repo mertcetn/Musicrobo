@@ -1,0 +1,11 @@
+[package]
+name = "musicrobo-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Foundation",
+    "Media_Control",
+] }

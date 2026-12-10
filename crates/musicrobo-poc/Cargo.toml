@@ -1,0 +1,12 @@
+[package]
+name = "musicrobo-poc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+musicrobo-audio = { path = "../musicrobo-audio" }
+musicrobo-media = { path = "../musicrobo-media" }
+musicrobo-platform = { path = "../musicrobo-platform" }
+musicrobo-render = { path = "../musicrobo-render" }
+winit = { workspace = true }
