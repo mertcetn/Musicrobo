@@ -795,7 +795,18 @@ impl VisualizerSceneRenderer {
         );
     }
 
+    /// Pre-warms MSDF glyph tiles in the background for every word in `track`.
+    pub fn prewarm_lyrics(&mut self, track: &LyricsTrack) {
+        for line in &track.lines {
+            for word in &line.words {
+                self.msdf_atlas.prewarm_text(&word.text, false);
+                self.msdf_atlas.prewarm_text(&word.text, true);
+            }
+        }
+    }
+
     pub fn render(&mut self, state: &SceneRenderState<'_>) -> Result<(), String> {
+        self.msdf_atlas.drain_baked(&self.queue, 16);
         let screen_w = self.config.width as f32;
         let screen_h = self.config.height as f32;
 

@@ -38,8 +38,68 @@ struct SharedMediaState {
     session: Option<SmtcSessionSnapshot>,
     session_received_at: Option<Instant>,
     pending_album_art: Option<Option<Vec<u8>>>,
-    lyrics_track: Option<LyricsTrack>,
+    lyrics_track: Option<Arc<LyricsTrack>>,
     spectrum: SpectrumSnapshot,
+}
+
+/// Monotonic clock stabilizer preventing 250 ms SMTC poll jitter on kinetic lyrics.
+struct PlaybackClock {
+    track_key: String,
+    last_updated_ticks: i64,
+    last_raw_pos_ms: i64,
+    last_playing: bool,
+    anchor_pos_ms: i64,
+    anchor_instant: Instant,
+}
+
+impl Default for PlaybackClock {
+    fn default() -> Self {
+        Self {
+            track_key: String::new(),
+            last_updated_ticks: 0,
+            last_raw_pos_ms: 0,
+            last_playing: false,
+            anchor_pos_ms: 0,
+            anchor_instant: Instant::now(),
+        }
+    }
+}
+
+impl PlaybackClock {
+    fn sample(&mut self, session: &SmtcSessionSnapshot, received_at: Option<Instant>) -> i64 {
+        let key = session.track_key();
+        let extra_ms = received_at.map(|t| t.elapsed().as_millis() as i64).unwrap_or(0);
+        let incoming_pos = extrapolate_position_ms(
+            session.extrapolated_position_ms,
+            extra_ms,
+            session.playback_rate,
+            session.duration_ms,
+            session.is_playing,
+        );
+
+        let needs_reanchor = self.track_key != key
+            || self.last_playing != session.is_playing
+            || self.last_updated_ticks != session.last_updated_win_ticks
+            || self.last_raw_pos_ms != session.raw_position_ms;
+
+        if needs_reanchor {
+            self.track_key = key;
+            self.last_playing = session.is_playing;
+            self.last_updated_ticks = session.last_updated_win_ticks;
+            self.last_raw_pos_ms = session.raw_position_ms;
+            self.anchor_pos_ms = incoming_pos;
+            self.anchor_instant = Instant::now();
+            return incoming_pos;
+        }
+
+        extrapolate_position_ms(
+            self.anchor_pos_ms,
+            self.anchor_instant.elapsed().as_millis() as i64,
+            session.playback_rate,
+            session.duration_ms,
+            session.is_playing,
+        )
+    }
 }
 
 struct LyricsLookupJob {
@@ -141,6 +201,8 @@ fn main() {
         self_pid: std::process::id(),
         start_time: Instant::now(),
         duration_secs,
+        playback_clock: PlaybackClock::default(),
+        last_prewarmed_lyrics_key: String::new(),
     };
 
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -199,7 +261,7 @@ fn lyrics_worker(
                 .as_ref()
                 .is_some_and(|s| s.track_key() == job.track_key);
             if still_current {
-                guard.lyrics_track = fetched;
+                guard.lyrics_track = fetched.map(Arc::new);
             }
         }
         let _ = proxy.send_event(DaemonEvent::MediaUpdated);
@@ -344,6 +406,8 @@ struct DaemonApp {
     self_pid: u32,
     start_time: Instant,
     duration_secs: u64,
+    playback_clock: PlaybackClock,
+    last_prewarmed_lyrics_key: String,
 }
 
 impl DaemonApp {
@@ -658,20 +722,17 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     if let Some(art_opt) = pending_art {
                         renderer.set_album_art_bytes(art_opt.as_deref());
                     }
+                    if let Some(ref track) = lyrics_track
+                        && track.cache_key != self.last_prewarmed_lyrics_key
+                    {
+                        self.last_prewarmed_lyrics_key = track.cache_key.clone();
+                        renderer.prewarm_lyrics(track);
+                    }
 
                     if !self.is_occluded {
                         let (title, artist, is_playing, pos_ms, dur_ms) =
                             if let Some(ref s) = session_opt {
-                                let extra_ms = received_at
-                                    .map(|t| t.elapsed().as_millis() as i64)
-                                    .unwrap_or(0);
-                                let live_pos = extrapolate_position_ms(
-                                    s.extrapolated_position_ms,
-                                    extra_ms,
-                                    s.playback_rate,
-                                    s.duration_ms,
-                                    s.is_playing,
-                                );
+                                let live_pos = self.playback_clock.sample(s, received_at);
                                 (
                                     s.title.as_str(),
                                     s.artist.as_str(),
@@ -714,7 +775,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             selected_widget: self.selected_widget,
                             hovered_control: self.hovered_control,
                             snap_guides: self.snap_guides,
-                            lyrics_track: lyrics_track.as_ref(),
+                            lyrics_track: lyrics_track.as_deref(),
                         };
                         if let Err(e) = renderer.render(&scene) {
                             eprintln!("Render error: {e}");

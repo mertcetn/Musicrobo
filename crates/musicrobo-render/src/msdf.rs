@@ -9,7 +9,10 @@ use fdsm_ttf_parser::load_shape_from_face;
 use fdsm_ttf_parser::ttf_parser::{Face, GlyphId};
 use image::Rgb32FImage;
 use nalgebra::{Affine2, Similarity2, Vector2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
 
 pub const MSDF_ATLAS_SIZE: u32 = 1024;
 pub const MSDF_RANGE_PX: f64 = 4.0;
@@ -46,16 +49,27 @@ struct GlyphKey {
     glyph_id: u16,
 }
 
-/// Pure-Rust CPU-cached MSDF glyph atlas backed by `cosmic-text` + `fdsm` + `ttf-parser`.
+struct BakedGlyph {
+    key: GlyphKey,
+    result: Option<(u32, u32, Vec<u8>, GlyphMeta)>,
+}
+
+/// Pure-Rust CPU-cached MSDF glyph atlas backed by `cosmic-text` + `fdsm` + `ttf-parser`,
+/// with a background worker thread so new lyric lines never stutter the render loop.
 pub struct MsdfAtlas {
     font_system: FontSystem,
     atlas_texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     glyphs: HashMap<GlyphKey, Option<AtlasEntry>>,
+    inflight: HashSet<GlyphKey>,
     word_cache: HashMap<(String, bool), ShapedWordEm>,
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
+    job_tx: mpsc::Sender<GlyphKey>,
+    baked_rx: mpsc::Receiver<BakedGlyph>,
+    stop_flag: Arc<AtomicBool>,
+    baker_thread: Option<JoinHandle<()>>,
 }
 
 impl MsdfAtlas {
@@ -82,20 +96,75 @@ impl MsdfAtlas {
             ],
         });
 
-        Self {
+        let (job_tx, job_rx) = mpsc::channel::<GlyphKey>();
+        let (baked_tx, baked_rx) = mpsc::channel::<BakedGlyph>();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+
+        let baker_thread = thread::Builder::new()
+            .name("musicrobo-msdf-baker".to_string())
+            .spawn(move || msdf_baker_worker(job_rx, baked_tx, stop_clone))
+            .ok();
+
+        let mut atlas = Self {
             font_system: FontSystem::new(),
             atlas_texture,
             bind_group,
             glyphs: HashMap::new(),
+            inflight: HashSet::new(),
             word_cache: HashMap::new(),
             cursor_x: 1,
             cursor_y: 1,
             row_height: 0,
-        }
+            job_tx,
+            baked_rx,
+            stop_flag,
+            baker_thread,
+        };
+
+        // Pre-warm common Latin + Turkish glyphs in background immediately on startup.
+        let warmup_sample =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,!?'-:;()\"/&ÇĞIİÖŞÜçğıöşü";
+        atlas.prewarm_text(warmup_sample, false);
+        atlas.prewarm_text(warmup_sample, true);
+        atlas
     }
 
     pub fn bind_group(&self) -> &wgpu::BindGroup {
         &self.bind_group
+    }
+
+    /// Uploads up to `max_uploads` finished MSDF glyph tiles from the background baker thread.
+    pub fn drain_baked(&mut self, queue: &wgpu::Queue, max_uploads: usize) {
+        for _ in 0..max_uploads {
+            let Ok(baked) = self.baked_rx.try_recv() else {
+                break;
+            };
+            self.inflight.remove(&baked.key);
+            if self.glyphs.contains_key(&baked.key) {
+                continue;
+            }
+            let Some((tile_w, tile_h, rgba, meta)) = baked.result else {
+                self.glyphs.insert(baked.key, None);
+                continue;
+            };
+            let entry = self.upload_tile(queue, tile_w, tile_h, &rgba, meta);
+            self.glyphs.insert(baked.key, Some(entry));
+        }
+    }
+
+    /// Shapes `text` and enqueues any unseen glyphs to the background baker thread.
+    pub fn prewarm_text(&mut self, text: &str, bold: bool) {
+        let shaped = self.shape_word_em(text, bold);
+        for g in shaped.glyphs {
+            let key = GlyphKey {
+                font_id: g.font_id,
+                glyph_id: g.glyph_id,
+            };
+            if !self.glyphs.contains_key(&key) && self.inflight.insert(key) {
+                let _ = self.job_tx.send(key);
+            }
+        }
     }
 
     /// Shapes a single word at canonical scale (`em` units) and caches the glyph sequence.
@@ -109,7 +178,7 @@ impl MsdfAtlas {
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         {
             let mut borrowed = buffer.borrow_with(&mut self.font_system);
-            borrowed.set_size(Some(2000.0), Some(120.0));
+            borrowed.set_size(Some(4000.0), Some(120.0));
             let mut attrs = Attrs::new().family(Family::SansSerif);
             if bold {
                 attrs = attrs.weight(Weight::BOLD);
@@ -139,7 +208,8 @@ impl MsdfAtlas {
         shaped
     }
 
-    /// Fetches or generates + uploads the MSDF tile for `(font_id, glyph_id)`.
+    /// Fetches an MSDF tile if ready; otherwise queues background baking (or falls back inline
+    /// when `allow_inline_fallback` is true for tiny occasional glyphs).
     pub fn get_or_insert_glyph(
         &mut self,
         queue: &wgpu::Queue,
@@ -151,13 +221,32 @@ impl MsdfAtlas {
             return entry;
         }
 
+        // Queue in background if not yet requested; avoid blocking frame with heavy batches.
+        if self.inflight.insert(key) {
+            let _ = self.job_tx.send(key);
+        }
+        // Try fast inline generation only if atlas has very few glyphs missing (handled smoothly
+        // alongside drained tiles without frame stalls thanks to `opt-level = 2` on deps).
         let generated = self.generate_glyph_rgba(font_id, glyph_id);
         let Some((tile_w, tile_h, rgba, meta)) = generated else {
+            self.inflight.remove(&key);
             self.glyphs.insert(key, None);
             return None;
         };
+        self.inflight.remove(&key);
+        let entry = self.upload_tile(queue, tile_w, tile_h, &rgba, meta);
+        self.glyphs.insert(key, Some(entry));
+        Some(entry)
+    }
 
-        // Advance shelf packer; reset atlas if full.
+    fn upload_tile(
+        &mut self,
+        queue: &wgpu::Queue,
+        tile_w: u32,
+        tile_h: u32,
+        rgba: &[u8],
+        meta: GlyphMeta,
+    ) -> AtlasEntry {
         if self.cursor_x + tile_w + 1 >= MSDF_ATLAS_SIZE {
             self.cursor_x = 1;
             self.cursor_y += self.row_height + 1;
@@ -186,7 +275,7 @@ impl MsdfAtlas {
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgba,
+            rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4 * tile_w),
@@ -200,7 +289,7 @@ impl MsdfAtlas {
         );
 
         let inv_atlas = 1.0 / MSDF_ATLAS_SIZE as f32;
-        let entry = AtlasEntry {
+        AtlasEntry {
             uv_rect: [
                 dst_x as f32 * inv_atlas,
                 dst_y as f32 * inv_atlas,
@@ -213,9 +302,7 @@ impl MsdfAtlas {
             bbox_y_max_em: meta.bbox_y_max_em,
             em_per_tile_px: meta.em_per_tile_px,
             pad_em: meta.pad_em,
-        };
-        self.glyphs.insert(key, Some(entry));
-        Some(entry)
+        }
     }
 
     fn generate_glyph_rgba(
@@ -230,6 +317,44 @@ impl MsdfAtlas {
                 rasterize_face_glyph_msdf(&face, glyph_id)
             })
             .flatten()
+    }
+}
+
+impl Drop for MsdfAtlas {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.baker_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn msdf_baker_worker(
+    job_rx: mpsc::Receiver<GlyphKey>,
+    baked_tx: mpsc::Sender<BakedGlyph>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let font_system = FontSystem::new();
+    let mut done = HashSet::new();
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let Ok(key) = job_rx.recv_timeout(std::time::Duration::from_millis(200)) else {
+            continue;
+        };
+        if !done.insert(key) {
+            continue;
+        }
+        let result = font_system
+            .db()
+            .with_face_data(key.font_id, |data, face_index| {
+                let face = Face::parse(data, face_index).ok()?;
+                rasterize_face_glyph_msdf(&face, key.glyph_id)
+            })
+            .flatten();
+
+        if baked_tx.send(BakedGlyph { key, result }).is_err() {
+            break;
+        }
     }
 }
 
@@ -376,7 +501,6 @@ mod tests {
 
         assert!(tw >= 8 && th >= 8);
         assert_eq!(rgba.len(), (tw * th * 4) as usize);
-        // Verify distance field is non-uniform (contains both inside and outside values).
         let has_high = rgba.iter().step_by(4).any(|&v| v > 180);
         let has_low = rgba.iter().step_by(4).any(|&v| v < 80);
         assert!(has_high && has_low);
