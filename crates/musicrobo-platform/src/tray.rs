@@ -28,10 +28,12 @@ const CMD_NEXT_TRACK: usize = 2003;
 const CMD_PREV_TRACK: usize = 2004;
 const CMD_RESET_LAYOUT: usize = 2005;
 const CMD_EXIT: usize = 2006;
+const CMD_OPEN_STUDIO: usize = 2007;
 
 /// User commands emitted by the Win32 system tray icon or global hotkey (`Ctrl+Shift+E`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
+    OpenStudio,
     ToggleEditMode,
     PlayPause,
     NextTrack,
@@ -215,6 +217,7 @@ unsafe extern "system" fn tray_wnd_proc(
             if !state_ptr.is_null() {
                 let state = unsafe { &*state_ptr };
                 let mapped = match cmd_id {
+                    CMD_OPEN_STUDIO => Some(TrayCommand::OpenStudio),
                     CMD_TOGGLE_EDIT => Some(TrayCommand::ToggleEditMode),
                     CMD_PLAY_PAUSE => Some(TrayCommand::PlayPause),
                     CMD_NEXT_TRACK => Some(TrayCommand::NextTrack),
@@ -246,6 +249,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
         return;
     };
     unsafe {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_OPEN_STUDIO,
+            w!("Open Musicrobo Studio..."),
+        );
         let _ = AppendMenuW(
             menu,
             MF_STRING,

@@ -1,7 +1,8 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource, SpectrumSnapshot};
 use musicrobo_core::{
-    DragHandle, PixelRect, SnapGuides, WidgetKind, WidgetProfile, apply_drag_and_snap,
-    default_profile_path, hit_test_widgets, load_or_create_profile, save_profile,
+    AudioSourcePreference, DragHandle, PixelRect, SnapGuides, WidgetKind, WidgetProfile,
+    apply_drag_and_snap, default_profile_path, hit_test_widgets, load_or_create_profile,
+    save_profile,
 };
 use musicrobo_lyrics::lrclib::SidecarForcedAligner;
 use musicrobo_lyrics::{LyricsTrack, default_lyrics_cache_dir, fetch_lyrics_for_track};
@@ -16,11 +17,12 @@ use musicrobo_platform::{
 use musicrobo_render::{
     ControlButton, SceneRenderState, VisualizerSceneRenderer, hit_test_controls,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -112,6 +114,7 @@ struct LyricsLookupJob {
 
 enum WorkerRequest {
     Command(MediaCommand),
+    SetAudioSource(AudioSourcePreference),
 }
 
 struct ActiveDrag {
@@ -178,10 +181,14 @@ fn main() {
         eprintln!("Warning loading profile ({e}); using default Cosmic Clarity.");
         WidgetProfile::default_cosmic_clarity()
     });
+    let _ = cmd_tx.send(WorkerRequest::SetAudioSource(profile.audio_source.clone()));
+    let profile_modified = profile_mtime(&profile_path);
 
     let mut app = DaemonApp {
         profile_path,
         profile,
+        profile_modified,
+        last_profile_check: Instant::now(),
         shared,
         cmd_tx,
         window: None,
@@ -276,22 +283,33 @@ fn media_audio_worker(
     proxy: EventLoopProxy<DaemonEvent>,
 ) {
     let mut capture: Option<(String, AudioCaptureHandle)> = None;
+    let mut audio_pref = AudioSourcePreference::AutoActiveSmtc;
     let mut last_track_key = String::new();
     let mut last_smtc_poll = Instant::now() - Duration::from_secs(1);
 
-    // Start with default render loopback until an active SMTC process binds.
+    // Start with default render loopback until an active SMTC process or preference binds.
     if let Ok(handle) = AudioCaptureHandle::start(CaptureSource::SystemDefaultRender) {
-        capture = Some(("__default__".to_string(), handle));
+        capture = Some(("sys:default".to_string(), handle));
     }
 
     while !stop_flag.load(Ordering::Relaxed) {
-        while let Ok(WorkerRequest::Command(cmd)) = cmd_rx.try_recv() {
-            let active_app = shared
-                .lock()
-                .ok()
-                .and_then(|s| s.session.as_ref().map(|sess| sess.app_id.clone()));
-            let _ = send_media_command(active_app.as_deref(), cmd);
-            last_smtc_poll = Instant::now() - Duration::from_secs(1);
+        while let Ok(req) = cmd_rx.try_recv() {
+            match req {
+                WorkerRequest::Command(cmd) => {
+                    let active_app = shared
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.session.as_ref().map(|sess| sess.app_id.clone()));
+                    let _ = send_media_command(active_app.as_deref(), cmd);
+                    last_smtc_poll = Instant::now() - Duration::from_secs(1);
+                }
+                WorkerRequest::SetAudioSource(pref) => {
+                    if pref != audio_pref {
+                        audio_pref = pref;
+                        last_smtc_poll = Instant::now() - Duration::from_secs(1);
+                    }
+                }
+            }
         }
 
         if last_smtc_poll.elapsed() >= Duration::from_millis(250) {
@@ -338,31 +356,7 @@ fn media_audio_worker(
                     }
                 }
 
-                // Rebind WASAPI Process Loopback when the active playing app changes.
-                if let Some(ref s) = maybe_session {
-                    let needs_rebind = capture
-                        .as_ref()
-                        .map(|(bound_id, _)| bound_id != &s.app_id)
-                        .unwrap_or(true);
-                    if needs_rebind && s.is_playing {
-                        if let Ok(pids) = find_pids_by_name(&s.app_id)
-                            && let Some((pid, _)) = pids.first()
-                        {
-                            drop(capture.take());
-                            if let Ok(handle) =
-                                AudioCaptureHandle::start(CaptureSource::ProcessTree(*pid))
-                            {
-                                capture = Some((s.app_id.clone(), handle));
-                            }
-                        }
-                        if capture.is_none()
-                            && let Ok(handle) =
-                                AudioCaptureHandle::start(CaptureSource::SystemDefaultRender)
-                        {
-                            capture = Some((s.app_id.clone(), handle));
-                        }
-                    }
-                }
+                reconcile_audio_capture(&audio_pref, maybe_session.as_ref(), &mut capture);
 
                 if let Some(art) = album_update
                     && let Ok(mut guard) = shared.lock()
@@ -370,6 +364,8 @@ fn media_audio_worker(
                     guard.pending_album_art = Some(art);
                 }
                 let _ = proxy.send_event(DaemonEvent::MediaUpdated);
+            } else {
+                reconcile_audio_capture(&audio_pref, None, &mut capture);
             }
         }
 
@@ -387,6 +383,8 @@ fn media_audio_worker(
 struct DaemonApp {
     profile_path: PathBuf,
     profile: WidgetProfile,
+    profile_modified: Option<SystemTime>,
+    last_profile_check: Instant,
     shared: Arc<Mutex<SharedMediaState>>,
     cmd_tx: mpsc::Sender<WorkerRequest>,
     window: Option<Arc<Window>>,
@@ -422,13 +420,46 @@ impl DaemonApp {
         if !next {
             self.selected_widget = None;
             self.hovered_control = None;
-            let _ = save_profile(&self.profile_path, &self.profile);
+            self.persist_profile();
         }
         if let Some(ref att) = self.attachment {
             let _ = set_edit_mode(att, next);
         }
         if let Some(ref window) = self.window {
             window.request_redraw();
+        }
+    }
+
+    fn persist_profile(&mut self) {
+        let _ = save_profile(&self.profile_path, &self.profile);
+        self.profile_modified = profile_mtime(&self.profile_path);
+    }
+
+    fn maybe_reload_profile(&mut self) {
+        if self.edit_mode
+            || self.active_drag.is_some()
+            || self.last_profile_check.elapsed() < Duration::from_millis(300)
+        {
+            return;
+        }
+        self.last_profile_check = Instant::now();
+        let current_mtime = profile_mtime(&self.profile_path);
+        if current_mtime.is_some()
+            && current_mtime != self.profile_modified
+            && let Ok(reloaded) = load_or_create_profile(&self.profile_path)
+        {
+            self.profile_modified = current_mtime;
+            if reloaded != self.profile {
+                if reloaded.audio_source != self.profile.audio_source {
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerRequest::SetAudioSource(reloaded.audio_source.clone()));
+                }
+                self.profile = reloaded;
+                if let Some(ref window) = self.window {
+                    window.request_redraw();
+                }
+            }
         }
     }
 
@@ -579,6 +610,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DaemonEvent) {
         match event {
             DaemonEvent::Tray(cmd) => match cmd {
+                TrayCommand::OpenStudio => launch_studio_app(),
                 TrayCommand::ToggleEditMode => self.toggle_edit_mode(None),
                 TrayCommand::PlayPause => {
                     let _ = self
@@ -594,14 +626,20 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                         .send(WorkerRequest::Command(MediaCommand::Previous));
                 }
                 TrayCommand::ResetLayout => {
+                    let prev_source = self.profile.audio_source.clone();
                     self.profile = WidgetProfile::default_cosmic_clarity();
-                    let _ = save_profile(&self.profile_path, &self.profile);
+                    self.persist_profile();
+                    if self.profile.audio_source != prev_source {
+                        let _ = self
+                            .cmd_tx
+                            .send(WorkerRequest::SetAudioSource(self.profile.audio_source.clone()));
+                    }
                     if let Some(ref window) = self.window {
                         window.request_redraw();
                     }
                 }
                 TrayCommand::Exit => {
-                    let _ = save_profile(&self.profile_path, &self.profile);
+                    self.persist_profile();
                     event_loop.exit();
                 }
             },
@@ -645,7 +683,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             } if self.edit_mode => {
                 if self.active_drag.take().is_some() {
                     self.snap_guides = SnapGuides::default();
-                    let _ = save_profile(&self.profile_path, &self.profile);
+                    self.persist_profile();
                     if let Some(ref window) = self.window {
                         window.request_redraw();
                     }
@@ -664,7 +702,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 {
                     vis.style.sensitivity =
                         (vis.style.sensitivity + scroll_y * 0.1).clamp(0.4, 3.0);
-                    let _ = save_profile(&self.profile_path, &self.profile);
+                    self.persist_profile();
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -693,7 +731,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     {
                         lw.style.lyrics_offset_ms =
                             (lw.style.lyrics_offset_ms + delta).clamp(-5_000, 5_000);
-                        let _ = save_profile(&self.profile_path, &self.profile);
+                        self.persist_profile();
                     }
                 }
             }
@@ -795,6 +833,8 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             return;
         }
 
+        self.maybe_reload_profile();
+
         if self.is_occluded {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(250),
@@ -828,5 +868,97 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 Instant::now() + Duration::from_millis(250),
             ));
         }
+    }
+}
+
+fn profile_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn reconcile_audio_capture(
+    pref: &AudioSourcePreference,
+    maybe_session: Option<&SmtcSessionSnapshot>,
+    capture: &mut Option<(String, AudioCaptureHandle)>,
+) {
+    match pref {
+        AudioSourcePreference::SystemDefault => {
+            if capture.as_ref().is_none_or(|(k, _)| k != "sys:default") {
+                drop(capture.take());
+                if let Ok(handle) = AudioCaptureHandle::start(CaptureSource::SystemDefaultRender) {
+                    *capture = Some(("sys:default".to_string(), handle));
+                }
+            }
+        }
+        AudioSourcePreference::ProcessName(target) => {
+            let desired_key = format!("proc:{}", target.to_lowercase());
+            let already_bound = capture
+                .as_ref()
+                .is_some_and(|(k, _)| k == &desired_key);
+            if !already_bound {
+                if let Ok(pids) = find_pids_by_name(target)
+                    && let Some((pid, _)) = pids.first()
+                {
+                    drop(capture.take());
+                    if let Ok(handle) = AudioCaptureHandle::start(CaptureSource::ProcessTree(*pid))
+                    {
+                        *capture = Some((desired_key, handle));
+                        return;
+                    }
+                }
+                if capture.is_none()
+                    && let Ok(handle) =
+                        AudioCaptureHandle::start(CaptureSource::SystemDefaultRender)
+                {
+                    *capture = Some(("sys:fallback".to_string(), handle));
+                }
+            }
+        }
+        AudioSourcePreference::AutoActiveSmtc => {
+            if let Some(s) = maybe_session {
+                let desired_key = format!("auto:{}", s.app_id);
+                let needs_rebind = capture
+                    .as_ref()
+                    .map(|(bound_id, _)| bound_id != &desired_key)
+                    .unwrap_or(true);
+                if needs_rebind && s.is_playing {
+                    if let Ok(pids) = find_pids_by_name(&s.app_id)
+                        && let Some((pid, _)) = pids.first()
+                    {
+                        drop(capture.take());
+                        if let Ok(handle) =
+                            AudioCaptureHandle::start(CaptureSource::ProcessTree(*pid))
+                        {
+                            *capture = Some((desired_key, handle));
+                            return;
+                        }
+                    }
+                    if capture.is_none()
+                        && let Ok(handle) =
+                            AudioCaptureHandle::start(CaptureSource::SystemDefaultRender)
+                    {
+                        *capture = Some((desired_key, handle));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn launch_studio_app() {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("musicrobo-studio.exe"));
+    }
+    candidates.push(PathBuf::from("musicrobo-studio.exe"));
+
+    for candidate in candidates {
+        if candidate.exists() && Command::new(&candidate).spawn().is_ok() {
+            return;
+        }
+    }
+    if let Err(e) = Command::new("musicrobo-studio.exe").spawn() {
+        eprintln!("Failed to launch musicrobo-studio.exe: {e}");
     }
 }
