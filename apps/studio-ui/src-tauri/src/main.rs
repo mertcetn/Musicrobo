@@ -4,8 +4,19 @@ use musicrobo_core::{
     WidgetProfile, default_profile_path, load_or_create_profile, save_profile,
 };
 use musicrobo_media::query_smtc_sessions;
-use musicrobo_platform::list_running_process_names;
+use musicrobo_platform::{enumerate_display_monitors, list_running_process_names};
 use serde::Serialize;
+
+#[derive(Serialize)]
+struct DisplayMonitorItem {
+    id: String,
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    is_primary: bool,
+}
 
 #[derive(Serialize)]
 struct SmtcSessionItem {
@@ -41,9 +52,32 @@ fn apply_preset(name: String) -> Result<WidgetProfile, String> {
         .ok_or_else(|| format!("Unknown preset: {name}"))?;
     if let Some(prev) = existing {
         preset.audio_source = prev.audio_source;
+        preset.target_monitor = prev.target_monitor;
     }
     save_profile(&path, &preset)?;
     Ok(preset)
+}
+
+#[tauri::command]
+fn list_monitors() -> Result<Vec<DisplayMonitorItem>, String> {
+    let monitors = enumerate_display_monitors()?;
+    Ok(monitors
+        .into_iter()
+        .map(|m| DisplayMonitorItem {
+            id: m.id,
+            name: m.name,
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+            is_primary: m.is_primary,
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn is_monitor_picker_launch() -> bool {
+    std::env::args().any(|a| a == "--select-monitor")
 }
 
 #[tauri::command]
@@ -72,6 +106,8 @@ fn main() {
             save_profile_cmd,
             apply_preset,
             list_audio_sources,
+            list_monitors,
+            is_monitor_picker_launch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Musicrobo Studio");

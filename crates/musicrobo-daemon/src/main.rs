@@ -11,8 +11,9 @@ use musicrobo_media::{
     query_current_smtc_session, read_session_thumbnail_bytes, send_media_command,
 };
 use musicrobo_platform::{
-    DesktopAttachment, TrayCommand, TrayHandle, attach_behind_desktop_icons, find_pids_by_name,
-    is_foreground_fullscreen, local_clock_hhmm, set_edit_mode,
+    DesktopAttachment, TrayCommand, TrayHandle, attach_behind_desktop_icons_on_monitor,
+    enumerate_display_monitors, find_pids_by_name, is_foreground_fullscreen, local_clock_hhmm,
+    reposition_desktop_overlay, set_edit_mode,
 };
 use musicrobo_render::{
     ControlButton, SceneRenderState, VisualizerSceneRenderer, hit_test_controls,
@@ -455,6 +456,17 @@ impl DaemonApp {
                         .cmd_tx
                         .send(WorkerRequest::SetAudioSource(reloaded.audio_source.clone()));
                 }
+                if reloaded.target_monitor != self.profile.target_monitor
+                    && let Some(ref mut att) = self.attachment
+                    && let Ok((w, h)) = reposition_desktop_overlay(
+                        att,
+                        reloaded.target_monitor.as_deref(),
+                        self.edit_mode,
+                    )
+                    && let Some(ref mut renderer) = self.renderer
+                {
+                    renderer.resize(w, h);
+                }
                 self.profile = reloaded;
                 if let Some(ref window) = self.window {
                     window.request_redraw();
@@ -596,21 +608,38 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 .expect("Failed to create Musicrobo overlay window"),
         );
 
-        let renderer = VisualizerSceneRenderer::new(Arc::clone(&window))
+        let mut renderer = VisualizerSceneRenderer::new(Arc::clone(&window))
             .expect("Failed to initialize wgpu renderer");
 
-        let attachment = attach_behind_desktop_icons(&window, false)
-            .expect("Failed to attach overlay behind desktop icons");
+        let monitors = enumerate_display_monitors().unwrap_or_default();
+        let needs_monitor_prompt = self.profile.target_monitor.is_none() && monitors.len() > 1;
+        if self.profile.target_monitor.is_none() && monitors.len() == 1 {
+            self.profile.target_monitor = Some(monitors[0].id.clone());
+            self.persist_profile();
+        }
+
+        let attachment = attach_behind_desktop_icons_on_monitor(
+            &window,
+            false,
+            self.profile.target_monitor.as_deref(),
+        )
+        .expect("Failed to attach overlay behind desktop icons");
+
+        renderer.resize(attachment.monitor_rect.2, attachment.monitor_rect.3);
 
         self.window = Some(window);
         self.attachment = Some(attachment);
         self.renderer = Some(renderer);
+
+        if needs_monitor_prompt && self.duration_secs == 0 {
+            launch_studio_app(true);
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DaemonEvent) {
         match event {
             DaemonEvent::Tray(cmd) => match cmd {
-                TrayCommand::OpenStudio => launch_studio_app(),
+                TrayCommand::OpenStudio => launch_studio_app(false),
                 TrayCommand::ToggleEditMode => self.toggle_edit_mode(None),
                 TrayCommand::PlayPause => {
                     let _ = self
@@ -627,7 +656,9 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 }
                 TrayCommand::ResetLayout => {
                     let prev_source = self.profile.audio_source.clone();
+                    let prev_monitor = self.profile.target_monitor.clone();
                     self.profile = WidgetProfile::default_cosmic_clarity();
+                    self.profile.target_monitor = prev_monitor;
                     self.persist_profile();
                     if self.profile.audio_source != prev_source {
                         let _ = self
@@ -737,7 +768,10 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             }
             WindowEvent::RedrawRequested => {
                 if self.last_fullscreen_check.elapsed() >= Duration::from_millis(250) {
-                    self.is_occluded = is_foreground_fullscreen(self.self_pid);
+                    self.is_occluded = is_foreground_fullscreen(
+                        self.self_pid,
+                        self.attachment.as_ref().map(|a| a.overlay_hwnd),
+                    );
                     self.last_fullscreen_check = Instant::now();
                 }
 
@@ -944,7 +978,7 @@ fn reconcile_audio_capture(
     }
 }
 
-fn launch_studio_app() {
+fn launch_studio_app(select_monitor: bool) {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -953,12 +987,18 @@ fn launch_studio_app() {
     }
     candidates.push(PathBuf::from("musicrobo-studio.exe"));
 
+    let args: &[&str] = if select_monitor {
+        &["--select-monitor"]
+    } else {
+        &[]
+    };
+
     for candidate in candidates {
-        if candidate.exists() && Command::new(&candidate).spawn().is_ok() {
+        if candidate.exists() && Command::new(&candidate).args(args).spawn().is_ok() {
             return;
         }
     }
-    if let Err(e) = Command::new("musicrobo-studio.exe").spawn() {
+    if let Err(e) = Command::new("musicrobo-studio.exe").args(args).spawn() {
         eprintln!("Failed to launch musicrobo-studio.exe: {e}");
     }
 }

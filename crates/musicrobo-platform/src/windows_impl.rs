@@ -1,9 +1,10 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -11,7 +12,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW,
-    GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HWND_TOP, IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
     SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -34,13 +35,28 @@ pub struct DesktopHierarchy {
     pub is_raised_desktop: bool,
 }
 
-/// Active desktop attachment state for toggling edit mode or detaching cleanly.
+/// Active desktop attachment state for toggling edit mode, repositioning monitors, or detaching cleanly.
 #[derive(Debug, Clone)]
 pub struct DesktopAttachment {
     pub overlay_hwnd: isize,
+    pub parent_hwnd: isize,
     pub progman_hwnd: isize,
     pub shelldll_defview: Option<isize>,
     pub is_raised_desktop: bool,
+    pub monitor_id: String,
+    pub monitor_rect: (i32, i32, u32, u32),
+}
+
+/// Physical display monitor metadata from `EnumDisplayMonitors` + `GetMonitorInfoW`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayMonitorInfo {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
 }
 
 fn hwnd_to_isize(hwnd: HWND) -> isize {
@@ -195,18 +211,153 @@ pub fn window_hwnd(window: &Window) -> Result<isize, String> {
     }
 }
 
+/// Enumerates connected Windows display monitors sorted with primary first, then left-to-right.
+pub fn enumerate_display_monitors() -> Result<Vec<DisplayMonitorInfo>, String> {
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<DisplayMonitorInfo>) };
+        let mut mi = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()) }
+            .as_bool()
+        {
+            let nul = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let device = OsString::from_wide(&mi.szDevice[..nul])
+                .to_string_lossy()
+                .into_owned();
+            let rc = mi.monitorInfo.rcMonitor;
+            let width = (rc.right - rc.left).max(1) as u32;
+            let height = (rc.bottom - rc.top).max(1) as u32;
+            let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+            list.push(DisplayMonitorInfo {
+                id: device,
+                name: String::new(),
+                x: rc.left,
+                y: rc.top,
+                width,
+                height,
+                is_primary,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut monitors: Vec<DisplayMonitorInfo> = Vec::new();
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(&mut monitors as *mut Vec<DisplayMonitorInfo> as isize),
+        )
+    };
+    if !ok.as_bool() {
+        return Err("EnumDisplayMonitors failed".to_string());
+    }
+
+    monitors.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.y.cmp(&b.y))
+    });
+
+    for (idx, m) in monitors.iter_mut().enumerate() {
+        let role = if m.is_primary { "Primary" } else { "Secondary" };
+        m.name = format!("Display {} ({role}) · {}x{}", idx + 1, m.width, m.height);
+    }
+    Ok(monitors)
+}
+
+fn resolve_target_monitor(target_monitor: Option<&str>) -> Result<DisplayMonitorInfo, String> {
+    let monitors = enumerate_display_monitors()?;
+    if let Some(target_id) = target_monitor
+        && let Some(found) = monitors.iter().find(|m| m.id == target_id)
+    {
+        return Ok(found.clone());
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .cloned()
+        .or_else(|| monitors.into_iter().next())
+        .ok_or_else(|| "No active display monitors found".to_string())
+}
+
+fn apply_monitor_bounds_on_parent(
+    overlay: HWND,
+    parent: HWND,
+    insert_after: Option<HWND>,
+    use_zorder: bool,
+    monitor: &DisplayMonitorInfo,
+) -> Result<(), String> {
+    unsafe {
+        let mut parent_rect = RECT::default();
+        let _ = GetWindowRect(parent, &mut parent_rect);
+        let mut origin = POINT { x: 0, y: 0 };
+        let parent_origin = if ClientToScreen(parent, &mut origin).as_bool() {
+            (origin.x, origin.y)
+        } else {
+            (parent_rect.left, parent_rect.top)
+        };
+
+        let local_x = monitor.x - parent_origin.0;
+        let local_y = monitor.y - parent_origin.1;
+        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED;
+        if !use_zorder {
+            flags |= SWP_NOZORDER;
+        }
+        SetWindowPos(
+            overlay,
+            insert_after,
+            local_x,
+            local_y,
+            monitor.width.max(1) as i32,
+            monitor.height.max(1) as i32,
+            flags,
+        )
+        .map_err(|e| format!("SetWindowPos on target monitor '{}' failed: {e}", monitor.id))?;
+    }
+    Ok(())
+}
+
 /// Attaches a transparent overlay window behind desktop icons (`SHELLDLL_DefView`)
-/// and above the user's existing desktop wallpaper (`WorkerW`).
+/// and above the user's existing desktop wallpaper (`WorkerW`) on the primary monitor.
 pub fn attach_behind_desktop_icons(
     window: &Window,
     use_layered_style: bool,
+) -> Result<DesktopAttachment, String> {
+    attach_behind_desktop_icons_on_monitor(window, use_layered_style, None)
+}
+
+/// Attaches the desktop overlay to `target_monitor` (or primary monitor when `None` or missing).
+pub fn attach_behind_desktop_icons_on_monitor(
+    window: &Window,
+    use_layered_style: bool,
+    target_monitor: Option<&str>,
 ) -> Result<DesktopAttachment, String> {
     let overlay_val = window_hwnd(window)?;
     let overlay = isize_to_hwnd(overlay_val);
     let hierarchy = inspect_desktop_hierarchy()?;
     let progman = isize_to_hwnd(hierarchy.progman);
+    let monitor = resolve_target_monitor(target_monitor)?;
 
-    unsafe {
+    let parent_hwnd_val = unsafe {
         let mut ex_style = get_ex_style(overlay);
         ex_style |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
         if use_layered_style {
@@ -217,56 +368,61 @@ pub fn attach_behind_desktop_icons(
         if hierarchy.is_raised_desktop {
             SetParent(overlay, Some(progman))
                 .map_err(|e| format!("SetParent(overlay, Progman) failed: {e}"))?;
-
-            let mut client = RECT::default();
-            GetClientRect(progman, &mut client)
-                .map_err(|e| format!("GetClientRect(Progman) failed: {e}"))?;
-            let width = (client.right - client.left).max(1);
-            let height = (client.bottom - client.top).max(1);
-
             let insert_after = hierarchy.shelldll_defview.map(isize_to_hwnd);
-            SetWindowPos(
-                overlay,
-                insert_after,
-                0,
-                0,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-            )
-            .map_err(|e| format!("SetWindowPos inside Progman failed: {e}"))?;
+            apply_monitor_bounds_on_parent(overlay, progman, insert_after, true, &monitor)?;
+            hierarchy.progman
         } else if let Some(workerw_val) = hierarchy.legacy_sibling_workerw {
             let workerw = isize_to_hwnd(workerw_val);
             SetParent(overlay, Some(workerw))
                 .map_err(|e| format!("SetParent(overlay, WorkerW) failed: {e}"))?;
-
-            let mut client = RECT::default();
-            GetClientRect(workerw, &mut client)
-                .map_err(|e| format!("GetClientRect(WorkerW) failed: {e}"))?;
-            let width = (client.right - client.left).max(1);
-            let height = (client.bottom - client.top).max(1);
-
-            SetWindowPos(
-                overlay,
-                None,
-                0,
-                0,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-            )
-            .map_err(|e| format!("SetWindowPos inside WorkerW failed: {e}"))?;
+            apply_monitor_bounds_on_parent(overlay, workerw, None, false, &monitor)?;
+            workerw_val
         } else {
             return Err("Could not find SHELLDLL_DefView or WorkerW target".to_string());
         }
-    }
+    };
 
     Ok(DesktopAttachment {
         overlay_hwnd: overlay_val,
+        parent_hwnd: parent_hwnd_val,
         progman_hwnd: hierarchy.progman,
         shelldll_defview: hierarchy.shelldll_defview,
         is_raised_desktop: hierarchy.is_raised_desktop,
+        monitor_id: monitor.id,
+        monitor_rect: (monitor.x, monitor.y, monitor.width, monitor.height),
     })
+}
+
+/// Moves and resizes an existing desktop overlay attachment to `target_monitor` without restarting.
+pub fn reposition_desktop_overlay(
+    attachment: &mut DesktopAttachment,
+    target_monitor: Option<&str>,
+    edit_mode: bool,
+) -> Result<(u32, u32), String> {
+    let monitor = resolve_target_monitor(target_monitor)?;
+    let overlay = isize_to_hwnd(attachment.overlay_hwnd);
+    let parent = isize_to_hwnd(attachment.parent_hwnd);
+    let insert_after = if attachment.is_raised_desktop {
+        if edit_mode {
+            Some(HWND_TOP)
+        } else {
+            attachment.shelldll_defview.map(isize_to_hwnd)
+        }
+    } else {
+        None
+    };
+
+    apply_monitor_bounds_on_parent(
+        overlay,
+        parent,
+        insert_after,
+        attachment.is_raised_desktop,
+        &monitor,
+    )?;
+
+    attachment.monitor_id = monitor.id;
+    attachment.monitor_rect = (monitor.x, monitor.y, monitor.width, monitor.height);
+    Ok((monitor.width, monitor.height))
 }
 
 /// Applies non-intrusive click-through flags without parenting (useful for side-by-side comparison).
@@ -290,9 +446,9 @@ pub fn apply_click_through_topmost_test(window: &Window) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns `true` if a non-desktop foreground window covers the entire monitor area
+/// Returns `true` if a non-desktop foreground window covers the entire target monitor area
 /// (detects both exclusive fullscreen and borderless windowed games/apps).
-pub fn is_foreground_fullscreen(self_pid: u32) -> bool {
+pub fn is_foreground_fullscreen(self_pid: u32, target_overlay_hwnd: Option<isize>) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
@@ -318,12 +474,20 @@ pub fn is_foreground_fullscreen(self_pid: u32) -> bool {
             return false;
         }
 
-        let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let fg_monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if let Some(overlay_val) = target_overlay_hwnd {
+            let overlay_monitor =
+                MonitorFromWindow(isize_to_hwnd(overlay_val), MONITOR_DEFAULTTONEAREST);
+            if fg_monitor != overlay_monitor {
+                return false;
+            }
+        }
+
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+        if !GetMonitorInfoW(fg_monitor, &mut mi).as_bool() {
             return false;
         }
 

@@ -143,6 +143,8 @@ pub struct WidgetProfile {
     pub version: u32,
     pub profile_name: String,
     #[serde(default)]
+    pub target_monitor: Option<String>,
+    #[serde(default)]
     pub audio_source: AudioSourcePreference,
     pub widgets: Vec<WidgetConfig>,
 }
@@ -231,6 +233,7 @@ impl WidgetProfile {
         Self {
             version: 1,
             profile_name: "Cosmic Clarity".to_string(),
+            target_monitor: None,
             audio_source: AudioSourcePreference::AutoActiveSmtc,
             widgets: vec![
                 WidgetConfig {

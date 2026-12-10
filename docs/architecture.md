@@ -27,8 +27,9 @@ musicrobo-poc (diagnostic CLI & Phase 0 validation runner: inspect, probe-smtc, 
 
 ### Key Runtime Data Flows
 
-1. **Desktop Layering & Edit Mode (`musicrobo-platform`):**
-   - On startup, `musicrobo-daemon` attaches its single transparent `wgpu` window inside `Progman` immediately below `SHELLDLL_DefView` and above the child `WorkerW`, with `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`.
+1. **Desktop Layering, Multi-Monitor Targeting & Edit Mode (`musicrobo-platform`):**
+   - On startup, `musicrobo-daemon` enumerates displays (`EnumDisplayMonitors` + `GetMonitorInfoW`), attaches its single transparent `wgpu` window inside `Progman` immediately below `SHELLDLL_DefView` and above the child `WorkerW` bounded to the chosen monitor's exact client coordinates (`ClientToScreen` relative to `Progman`), with `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`.
+   - If multiple monitors are detected and `profile.target_monitor` is unset on first launch, `musicrobo-daemon` spawns `musicrobo-studio.exe --select-monitor` so the user can choose a target monitor; changing `target_monitor` later in Studio hot-repositions and resizes the live overlay without restarting.
    - Pressing `Ctrl+Shift+E` or choosing **Toggle Edit Mode** from the Win32 system tray temporarily removes `WS_EX_TRANSPARENT` and lifts the canvas above `SHELLDLL_DefView` so widgets can be dragged, resized, snapped to a 16 px grid / center axes, and saved to `%APPDATA%\Musicrobo\profile.json`. Pressing `Esc` or `Ctrl+Shift+E` locks the canvas back behind desktop icons.
 2. **Media Tracking & Per-Process Audio (`musicrobo-media`, `musicrobo-audio`):**
    - A background worker polls Windows SMTC every 250 ms, extrapolating playback position locally via `Position + (UtcNow - LastUpdatedTime) * PlaybackRate`.

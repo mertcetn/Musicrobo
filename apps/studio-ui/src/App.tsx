@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   AudioSourcePreference,
   AudioSourcesPayload,
   BUILTIN_SHAPES,
+  DisplayMonitorItem,
   PRESET_LIST,
   ShapeMode,
   WidgetConfig,
@@ -12,6 +14,7 @@ import {
   hexToRgb,
   rgbToHex,
 } from './types';
+import { MonitorPicker } from './components/MonitorPicker';
 import { ShapeStudioCanvas } from './components/ShapeStudioCanvas';
 
 type ActiveTab = 'presets' | 'shapes' | 'sources';
@@ -41,6 +44,8 @@ const KNOWN_AUDIO_HINTS = [
 export const App: React.FC = () => {
   const [tab, setTab] = useState<ActiveTab>('presets');
   const [profile, setProfile] = useState<WidgetProfile | null>(null);
+  const [monitors, setMonitors] = useState<DisplayMonitorItem[]>([]);
+  const [showMonitorModal, setShowMonitorModal] = useState(false);
   const [audioSources, setAudioSources] = useState<AudioSourcesPayload>({
     smtc_sessions: [],
     running_processes: [],
@@ -53,12 +58,18 @@ export const App: React.FC = () => {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [loadedProfile, sources] = await Promise.all([
+      const [loadedProfile, sources, detectedMonitors, isPickerLaunch] = await Promise.all([
         invoke<WidgetProfile>('get_profile'),
         invoke<AudioSourcesPayload>('list_audio_sources'),
+        invoke<DisplayMonitorItem[]>('list_monitors'),
+        invoke<boolean>('is_monitor_picker_launch'),
       ]);
       setProfile(loadedProfile);
       setAudioSources(sources);
+      setMonitors(detectedMonitors);
+      if (isPickerLaunch || (!loadedProfile.target_monitor && detectedMonitors.length > 1)) {
+        setShowMonitorModal(true);
+      }
       setStatusText('Synced with desktop daemon');
       setErrorText(null);
     } catch (err) {
@@ -227,6 +238,36 @@ export const App: React.FC = () => {
           <>
             {tab === 'presets' && (
               <div className="panel-stack">
+                <section className="card">
+                  <div className="card-header">
+                    <div>
+                      <h2>Target Display Monitor</h2>
+                      <p>Choose which monitor hosts the Musicrobo desktop overlay.</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-subtle"
+                      onClick={() => {
+                        void invoke<DisplayMonitorItem[]>('list_monitors')
+                          .then(setMonitors)
+                          .catch((err) => setErrorText(String(err)));
+                      }}
+                    >
+                      Detect Displays
+                    </button>
+                  </div>
+                  <MonitorPicker
+                    monitors={monitors}
+                    selectedId={profile.target_monitor}
+                    onSelect={(monitorId) =>
+                      updateProfile(
+                        (prev) => ({ ...prev, target_monitor: monitorId }),
+                        true,
+                      )
+                    }
+                  />
+                </section>
+
                 <section className="card">
                   <div className="card-header">
                     <div>
@@ -840,6 +881,64 @@ export const App: React.FC = () => {
           </>
         )}
       </main>
+
+      {showMonitorModal && profile && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="modal-card">
+            <div className="card-header">
+              <div>
+                <h2>Choose Desktop Monitor</h2>
+                <p>
+                  Multiple displays were detected. Select which monitor should render your Musicrobo
+                  desktop overlay. You can change this anytime in Presets &amp; Widgets.
+                </p>
+              </div>
+            </div>
+
+            <MonitorPicker
+              monitors={monitors}
+              selectedId={profile.target_monitor}
+              onSelect={(monitorId) =>
+                updateProfile((prev) => ({ ...prev, target_monitor: monitorId }), true)
+              }
+            />
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={() => {
+                  if (!profile.target_monitor && monitors.length > 0) {
+                    const fallback = monitors.find((m) => m.is_primary) ?? monitors[0];
+                    updateProfile((prev) => ({ ...prev, target_monitor: fallback.id }), true);
+                  }
+                  setShowMonitorModal(false);
+                }}
+              >
+                Continue to Studio
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  const chosen =
+                    profile.target_monitor ??
+                    (monitors.find((m) => m.is_primary) ?? monitors[0])?.id ??
+                    null;
+                  const nextProfile = { ...profile, target_monitor: chosen };
+                  void persistProfile(nextProfile).finally(() => {
+                    void getCurrentWindow()
+                      .close()
+                      .catch(() => window.close());
+                  });
+                }}
+              >
+                Use Selected Monitor &amp; Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

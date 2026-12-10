@@ -66,8 +66,19 @@ export interface WidgetConfig {
 export interface WidgetProfile {
   version: number;
   profile_name: string;
+  target_monitor?: string | null;
   audio_source: AudioSourcePreference;
   widgets: WidgetConfig[];
+}
+
+export interface DisplayMonitorItem {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_primary: boolean;
 }
 
 export interface SmtcSessionItem {

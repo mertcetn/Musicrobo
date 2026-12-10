@@ -404,7 +404,7 @@ impl ApplicationHandler for OverlayApp {
             }
             WindowEvent::RedrawRequested => {
                 if self.last_fullscreen_check.elapsed() >= Duration::from_millis(250) {
-                    self.is_occluded = is_foreground_fullscreen(self.self_pid);
+                    self.is_occluded = is_foreground_fullscreen(self.self_pid, None);
                     self.last_fullscreen_check = Instant::now();
                 }
 
