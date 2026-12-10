@@ -25,6 +25,16 @@
 | `image` | `0.25.10` | `MIT OR Apache-2.0` | `image-rs/image` | No direct advisory on `0.25.x` (`imageproc` avoided due to `RUSTSEC-2026-0115/116/117`). | Disable default features; enable only `png`, `jpeg`, `bmp`, `webp` to minimize decoder surface. |
 | `cosmic-text` | `0.19.0` | `MIT OR Apache-2.0` | `pop-os/cosmic-text` | No active RustSec advisories found. | Pure Rust text shaping/rasterization (`swash`) for UI timer/track text and future Phase 2 MSDF shaping. |
 
+## 1c. Phase 2 Dependency Assessment (2026-12-10)
+
+| Crate | Target Version | License | Maintainer / Source | RustSec Advisory Check (2026-12-10) | Compatibility & Risks |
+|---|---|---|---|---|---|
+| `ureq` | `3.6.0` | `MIT OR Apache-2.0` | `algesten/ureq` | No direct RustSec advisories; forbids `unsafe` code. | Configured with `native-tls` + `gzip` + `json` (uses Windows Schannel, avoiding `aws-lc-rs` C/asm build deps). |
+| `roxmltree` | `>=0.21.2` | `MIT OR Apache-2.0` | `RazrFalcon/roxmltree` | **CRITICAL:** `<=0.21.1` vulnerable to `CVE-2026-92987` (quadratic DoS). Pin **`0.21.2+`**. | Pure Rust read-only XML parser for Apple TTML word/syllable-synced lyrics. |
+| `fdsm` | `0.8.0` | `MIT` | `Kyarei/fdsm` | No active RustSec advisories found. | Pure Rust Chlumský multi-channel signed distance field generator for crisp kinetic typography. |
+| `fdsm-ttf-parser` | `0.2.0` | `MIT` | `Kyarei/fdsm` | No active RustSec advisories found. | Bridges `ttf-parser` font outlines into `fdsm` shapes. |
+| `ttf-parser` | `0.25.1` | `MIT OR Apache-2.0` | `harfbuzz/ttf-parser` | No active RustSec advisories found (already in `Cargo.lock`). | Safe, zero-allocation OpenType/TrueType outline parser. |
+
 ---
 
 ## 2. Technical Reference Summary (2026-12-10)
