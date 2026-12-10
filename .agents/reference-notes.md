@@ -1,0 +1,46 @@
+# Reference Documentation & Dependency Assessment
+
+**Retrieved:** 2026-12-10
+
+## 1. Phase 0 Dependency Assessment
+
+| Crate | Target Version | License | Maintainer / Source | RustSec Advisory Check (2026-12-10) | Compatibility & Risks |
+|---|---|---|---|---|---|
+| `wgpu` | `31.0.1` | `MIT OR Apache-2.0` | `gfx-rs/wgpu` (established OSS org) | No critical active advisory noted for 31.0.1; full transitive check pending `cargo audit` / lockfile inspection. | MSRV 1.87.0 (local `rustc` is 1.99.1). Provides DX12 `DxgiFromVisual` DirectComposition swapchains for transparent overlays. |
+| `winit` | `0.30` | `Apache-2.0` | `rust-windowing/winit` | Standard windowing crate; avoid `0.31.0-beta.5` to prevent pre-release churn. | Compatible with `wgpu` 31 via `raw-window-handle` 0.6. |
+| `windows` | `0.101.0` | `MIT OR Apache-2.0` | `microsoft/windows-rs` (official Microsoft bindings) | Historical `RUSTSEC-2022-0008` patched in `0.32.0`; no active critical advisories found for `0.101.0`. Watch against typosquats (`windowsservice`, etc.). | MSRV 1.85. Requires `unsafe` FFI/COM blocks (`Progman` `SetParent`, `ActivateAudioInterfaceAsync`, SMTC WinRT). Every `unsafe` boundary must enforce strict null/lifetime invariants. |
+| `realfft` | `3.5.1` | `MIT` | `HEnquist/realfft` (wraps `rustfft`) | No active RustSec advisories found. | Pure Rust SIMD-accelerated real-to-complex FFT; zero native C deps. |
+| `bytemuck` | `1.25.2` | `Zlib OR Apache-2.0 OR MIT` | `Lokathor/bytemuck` | No active RustSec advisories found. | Used with `derive` feature (`Pod`, `Zeroable`) for safe GPU buffer casting. |
+| `pollster` | `1.0.3` | `MIT OR Apache-2.0` | `zesterer/pollster` | Minimal blocking future executor; low surface area. | Used only to block on `wgpu::Instance::request_adapter` / `request_device` and WinRT async handles in Phase 0. |
+
+**Unresolved Security Uncertainty:**
+- `cargo-audit` is not currently installed in this environment, so full transitive advisory scanning against `Cargo.lock` has not yet been executed locally. Install/run `cargo audit` or inspect `Cargo.lock` once crates are fetched.
+
+---
+
+## 2. Technical Reference Summary (2026-12-10)
+
+### Windows 11 24H2+ / 26H2 (Build 26300) Raised Desktop `Progman` Layering
+- Sending `SendMessageTimeoutW(progman_hwnd, 0x052C, 0, 0, SMTO_NORMAL, 100, None)` ensures the Raised Desktop hierarchy under `Progman` is active.
+- `Progman` (`WS_EX_NOREDIRECTIONBITMAP`) hosts `SHELLDLL_DefView` (`WS_EX_LAYERED`, icons) and a child `WorkerW` (system wallpaper).
+- To sit behind icons and above the user's wallpaper:
+  1. `SetParent(overlay_hwnd, progman_hwnd)`
+  2. `SetWindowPos(overlay_hwnd, shelldll_defview_hwnd, ..., SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)` inserts the overlay immediately *below* `SHELLDLL_DefView` in Z-order.
+  3. Apply `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` for click-through.
+- **PoC Verification Target:** Confirm empirically on Windows Build 26300 whether `wgpu` DX12 `Dx12SwapchainKind::DxgiFromVisual` (`CompositeAlphaMode::PreMultiplied`) inside a `Progman` child HWND blends transparently over `WorkerW`, or whether `WS_EX_LAYERED` / fallback ordering is required.
+
+### `wgpu` 31 DX12 DirectComposition
+- Set `InstanceDescriptor { backends: Backends::DX12, backend_options: BackendOptions { dx12: Dx12BackendOptions { presentation_system: Dx12SwapchainKind::DxgiFromVisual, ..Default::default() }, ..Default::default() }, ..Default::default() }`.
+- Configure surface with `CompositeAlphaMode::PreMultiplied` (checking `caps.alpha_modes`) and output premultiplied RGBA from shaders.
+
+### WASAPI Process Loopback (`windows` crate)
+- Requires Windows 10 Build 20348+ (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`).
+- Populate `AUDIOCLIENT_ACTIVATION_PARAMS` with `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK` and `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`, wrap in `PROPVARIANT` (`VT_BLOB`), and invoke `ActivateAudioInterfaceAsync` with an `IActivateAudioInterfaceCompletionHandler` implementation.
+- Initialize returned `IAudioClient` with `AUDCLNT_STREAMFLAGS_LOOPBACK` + `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` (or polling) and `WAVEFORMATEX` (48 kHz / 44.1 kHz float32 stereo).
+
+### Windows SMTC (`windows::Media::Control`)
+- `GlobalSystemMediaTransportControlsSessionManager::RequestAsync()` enumerates sessions; `GetCurrentSession()` returns the active session.
+- `SourceAppUserModelId()` identifies the playing app (e.g., `Spotify.exe`, `chrome.exe`).
+- `TryGetMediaPropertiesAsync()` provides `Title`, `Artist`, `AlbumTitle`, `Thumbnail`.
+- `GetTimelineProperties()` provides `Position`, `LastUpdatedTime`, `EndTime`; `GetPlaybackInfo().PlaybackRate()` provides playback rate for local interpolation:
+  `LivePosition = Position + (UtcNow - LastUpdatedTime) * PlaybackRate`.
