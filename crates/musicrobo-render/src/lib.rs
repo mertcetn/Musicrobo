@@ -342,6 +342,8 @@ pub struct VisualizerSceneRenderer {
     dummy_label_bind_group: wgpu::BindGroup,
     label_cache: HashMap<String, CachedLabel>,
     text_rasterizer: TextRasterizer,
+    ui_vertex_buf: wgpu::Buffer,
+    ui_vertex_cap: usize,
 
     lyrics_pipeline: wgpu::RenderPipeline,
     lyrics_uniform_buf: wgpu::Buffer,
@@ -349,6 +351,8 @@ pub struct VisualizerSceneRenderer {
     msdf_atlas: MsdfAtlas,
     cached_phrase: Option<CachedPhrase>,
     preview_line: musicrobo_lyrics::SyncedLine,
+    lyrics_vertex_buf: wgpu::Buffer,
+    lyrics_vertex_cap: usize,
 }
 
 impl VisualizerSceneRenderer {
@@ -427,7 +431,7 @@ impl VisualizerSceneRenderer {
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode,
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -764,6 +768,21 @@ impl VisualizerSceneRenderer {
             cache: None,
         });
 
+        let initial_ui_cap = 64usize;
+        let ui_vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui-instances"),
+            size: (initial_ui_cap * std::mem::size_of::<UiInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let initial_lyrics_cap = 256usize;
+        let lyrics_vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lyrics-instances"),
+            size: (initial_lyrics_cap * std::mem::size_of::<LyricsInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let msdf_atlas = MsdfAtlas::new(&device, &queue, &ui_tex_bind_layout, &ui_sampler);
         let preview_line = parse_elrc_or_lrc("[00:00.00] If our love's insanity, why are you my clarity?")
             .into_iter()
@@ -799,12 +818,16 @@ impl VisualizerSceneRenderer {
             dummy_label_bind_group,
             label_cache: HashMap::new(),
             text_rasterizer: TextRasterizer::new(),
+            ui_vertex_buf,
+            ui_vertex_cap: initial_ui_cap,
             lyrics_pipeline,
             lyrics_uniform_buf,
             lyrics_uniform_bind_group,
             msdf_atlas,
             cached_phrase: None,
             preview_line,
+            lyrics_vertex_buf,
+            lyrics_vertex_cap: initial_lyrics_cap,
         })
     }
 
@@ -828,6 +851,25 @@ impl VisualizerSceneRenderer {
         self.config.width = width.min(max_dim);
         self.config.height = height.min(max_dim);
         self.surface.configure(&self.device, &self.config);
+
+        let screen = [self.config.width as f32, self.config.height as f32];
+        let ui_uniforms = UiUniforms {
+            screen_size: screen,
+            _pad: [0.0; 2],
+        };
+        self.queue
+            .write_buffer(&self.ui_uniform_buf, 0, bytemuck::bytes_of(&ui_uniforms));
+
+        let lyrics_uniforms = LyricsUniforms {
+            screen_size: screen,
+            atlas_size: MSDF_ATLAS_SIZE as f32,
+            px_range: MSDF_RANGE_PX as f32,
+        };
+        self.queue.write_buffer(
+            &self.lyrics_uniform_buf,
+            0,
+            bytemuck::bytes_of(&lyrics_uniforms),
+        );
     }
 
     /// Updates album art texture and target palette from encoded image bytes (or resets to default).
@@ -1455,37 +1497,17 @@ impl VisualizerSceneRenderer {
             }
         }
 
-        let ui_uniforms = UiUniforms {
-            screen_size: [screen_w, screen_h],
-            _pad: [0.0; 2],
-        };
-        self.queue
-            .write_buffer(&self.ui_uniform_buf, 0, bytemuck::bytes_of(&ui_uniforms));
-
-        let lyrics_uniforms = LyricsUniforms {
-            screen_size: [screen_w, screen_h],
-            atlas_size: MSDF_ATLAS_SIZE as f32,
-            px_range: MSDF_RANGE_PX as f32,
-        };
-        self.queue.write_buffer(
-            &self.lyrics_uniform_buf,
-            0,
-            bytemuck::bytes_of(&lyrics_uniforms),
-        );
-
         let lyrics_count = lyrics_instances.len() as u32;
-        let lyrics_buf = if !lyrics_instances.is_empty() {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("lyrics-instances"),
-                        contents: bytemuck::cast_slice(&lyrics_instances),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        } else {
-            None
-        };
+        if lyrics_count > 0 {
+            upload_vertex_instances(
+                &self.device,
+                &self.queue,
+                &mut self.lyrics_vertex_buf,
+                &mut self.lyrics_vertex_cap,
+                &lyrics_instances,
+                "lyrics-instances",
+            );
+        }
 
         // Build unified instance buffer: [solid_instances..., label_instances...]
         let solid_count = solid_instances.len() as u32;
@@ -1497,18 +1519,17 @@ impl VisualizerSceneRenderer {
             label_ranges.push((key, start));
         }
 
-        let instance_buf = if !all_instances.is_empty() {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("ui-instances"),
-                        contents: bytemuck::cast_slice(&all_instances),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        } else {
-            None
-        };
+        let ui_count = all_instances.len() as u32;
+        if ui_count > 0 {
+            upload_vertex_instances(
+                &self.device,
+                &self.queue,
+                &mut self.ui_vertex_buf,
+                &mut self.ui_vertex_cap,
+                &all_instances,
+                "ui-instances",
+            );
+        }
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -1555,26 +1576,26 @@ impl VisualizerSceneRenderer {
             if has_radial {
                 pass.set_pipeline(&self.radial_pipeline);
                 pass.set_bind_group(0, &self.radial_bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                pass.draw(0..6, 0..1);
             }
             if has_shape {
                 pass.set_pipeline(&self.shape_pipeline);
                 pass.set_bind_group(0, &self.shape_bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                pass.draw(0..6, 0..129);
             }
 
-            if let Some(ref lbuf) = lyrics_buf {
+            if lyrics_count > 0 {
                 pass.set_pipeline(&self.lyrics_pipeline);
                 pass.set_bind_group(0, &self.lyrics_uniform_bind_group, &[]);
                 pass.set_bind_group(1, self.msdf_atlas.bind_group(), &[]);
-                pass.set_vertex_buffer(0, lbuf.slice(..));
+                pass.set_vertex_buffer(0, self.lyrics_vertex_buf.slice(..));
                 pass.draw(0..6, 0..lyrics_count);
             }
 
-            if let Some(ref buf) = instance_buf {
+            if ui_count > 0 {
                 pass.set_pipeline(&self.ui_pipeline);
                 pass.set_bind_group(0, &self.ui_uniform_bind_group, &[]);
-                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.set_vertex_buffer(0, self.ui_vertex_buf.slice(..));
 
                 if solid_count > 0 {
                     pass.set_bind_group(1, &self.dummy_label_bind_group, &[]);
@@ -1594,6 +1615,27 @@ impl VisualizerSceneRenderer {
         self.queue.present(frame);
         Ok(())
     }
+}
+
+fn upload_vertex_instances<T: Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buf: &mut wgpu::Buffer,
+    cap: &mut usize,
+    items: &[T],
+    label: &str,
+) {
+    if items.len() > *cap {
+        let next_cap = items.len().next_power_of_two().max(64);
+        *buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (next_cap * std::mem::size_of::<T>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        *cap = next_cap;
+    }
+    queue.write_buffer(buf, 0, bytemuck::cast_slice(items));
 }
 
 fn create_rgba_texture(

@@ -30,17 +30,24 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
-    // Fullscreen triangle covering NDC [-1, 1].
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -3.0),
-        vec2<f32>(-1.0,  1.0),
-        vec2<f32>( 3.0,  1.0)
+    // Tight bounding quad covering only widget_center +/- 1.38 * widget_half_size.
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.38, -1.38),
+        vec2<f32>( 1.38, -1.38),
+        vec2<f32>( 1.38,  1.38),
+        vec2<f32>(-1.38, -1.38),
+        vec2<f32>( 1.38,  1.38),
+        vec2<f32>(-1.38,  1.38)
     );
-    let p = positions[idx];
-    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    let local = corners[idx];
+    let pixel = u.widget_center + local * max(u.widget_half_size, 1.0);
+    let ndc = vec2<f32>(
+        (pixel.x / max(u.screen_size.x, 1.0)) * 2.0 - 1.0,
+        1.0 - (pixel.y / max(u.screen_size.y, 1.0)) * 2.0
+    );
     var out: VsOut;
-    out.pos = vec4<f32>(p, 0.0, 1.0);
-    out.pixel_pos = uv * u.screen_size;
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.pixel_pos = pixel;
     return out;
 }
 

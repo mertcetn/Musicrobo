@@ -204,7 +204,7 @@ fn main() {
         spin_angle: 0.0,
         last_frame: Instant::now(),
         last_fullscreen_check: Instant::now(),
-        last_idle_draw: Instant::now() - Duration::from_secs(2),
+        next_frame_at: Instant::now(),
         is_occluded: false,
         self_pid: std::process::id(),
         start_time: Instant::now(),
@@ -400,7 +400,7 @@ struct DaemonApp {
     spin_angle: f32,
     last_frame: Instant,
     last_fullscreen_check: Instant,
-    last_idle_draw: Instant,
+    next_frame_at: Instant,
     is_occluded: bool,
     self_pid: u32,
     start_time: Instant,
@@ -675,9 +675,17 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 }
             },
             DaemonEvent::MediaUpdated => {
-                if let Some(ref window) = self.window
+                let is_playing = self
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.session.as_ref().map(|s| s.is_playing))
+                    .unwrap_or(false);
+                if !is_playing
                     && !self.is_occluded
+                    && let Some(ref window) = self.window
                 {
+                    self.next_frame_at = Instant::now();
                     window.request_redraw();
                 }
             }
@@ -870,9 +878,8 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         self.maybe_reload_profile();
 
         if self.is_occluded {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(250),
-            ));
+            self.next_frame_at = Instant::now() + Duration::from_millis(250);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
             return;
         }
 
@@ -885,23 +892,23 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             })
             .unwrap_or((false, true));
 
-        if self.edit_mode || !is_silent || is_playing {
-            event_loop.set_control_flow(ControlFlow::Poll);
+        let interval = if self.edit_mode {
+            Duration::from_millis(16)
+        } else if !is_silent || is_playing {
+            let fps = self.profile.max_fps.clamp(15, 60) as u64;
+            Duration::from_micros(1_000_000 / fps)
+        } else {
+            Duration::from_secs(1)
+        };
+
+        let now = Instant::now();
+        if now >= self.next_frame_at {
+            self.next_frame_at = now + interval;
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
-        } else {
-            // Low-GPU idle: wake once per second to keep clock widget accurate while saving GPU.
-            if self.last_idle_draw.elapsed() >= Duration::from_secs(1) {
-                self.last_idle_draw = Instant::now();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(250),
-            ));
         }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
     }
 }
 

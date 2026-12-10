@@ -266,6 +266,27 @@ export const App: React.FC = () => {
                       )
                     }
                   />
+                  <div className="fps-row">
+                    <span>Frame Rate Cap (GPU Budget)</span>
+                    <div className="segmented">
+                      {[
+                        { fps: 30, label: '30 FPS (Eco)' },
+                        { fps: 45, label: '45 FPS (Balanced)' },
+                        { fps: 60, label: '60 FPS (Smooth)' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.fps}
+                          type="button"
+                          className={(profile.max_fps ?? 45) === opt.fps ? 'active' : ''}
+                          onClick={() =>
+                            updateProfile((prev) => ({ ...prev, max_fps: opt.fps }), true)
+                          }
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </section>
 
                 <section className="card">

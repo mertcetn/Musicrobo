@@ -680,3 +680,15 @@ input[type='range'] {
   justify-content: flex-end;
   gap: 10px;
 }
+
+.fps-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}

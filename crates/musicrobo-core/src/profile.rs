@@ -138,12 +138,18 @@ pub struct WidgetConfig {
     pub style: WidgetStyle,
 }
 
+fn default_max_fps() -> u32 {
+    45
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WidgetProfile {
     pub version: u32,
     pub profile_name: String,
     #[serde(default)]
     pub target_monitor: Option<String>,
+    #[serde(default = "default_max_fps")]
+    pub max_fps: u32,
     #[serde(default)]
     pub audio_source: AudioSourcePreference,
     pub widgets: Vec<WidgetConfig>,
@@ -234,6 +240,7 @@ impl WidgetProfile {
             version: 1,
             profile_name: "Cosmic Clarity".to_string(),
             target_monitor: None,
+            max_fps: default_max_fps(),
             audio_source: AudioSourcePreference::AutoActiveSmtc,
             widgets: vec![
                 WidgetConfig {
