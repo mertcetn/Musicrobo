@@ -1,3 +1,647 @@
+use musicrobo_audio::{AudioCaptureHandle, CaptureSource, SpectrumSnapshot};
+use musicrobo_core::{
+    DragHandle, PixelRect, SnapGuides, WidgetKind, WidgetProfile, apply_drag_and_snap,
+    default_profile_path, hit_test_widgets, load_or_create_profile, save_profile,
+};
+use musicrobo_media::{
+    MediaCommand, SmtcSessionSnapshot, extrapolate_position_ms, format_duration_ms,
+    query_current_smtc_session, read_session_thumbnail_bytes, send_media_command,
+};
+use musicrobo_platform::{
+    DesktopAttachment, TrayCommand, TrayHandle, attach_behind_desktop_icons, find_pids_by_name,
+    is_foreground_fullscreen, local_clock_hhmm, set_edit_mode,
+};
+use musicrobo_render::{
+    ControlButton, SceneRenderState, VisualizerSceneRenderer, hit_test_controls,
+};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+#[derive(Debug, Clone)]
+enum DaemonEvent {
+    Tray(TrayCommand),
+    MediaUpdated,
+}
+
+#[derive(Default)]
+struct SharedMediaState {
+    session: Option<SmtcSessionSnapshot>,
+    session_received_at: Option<Instant>,
+    pending_album_art: Option<Option<Vec<u8>>>,
+    spectrum: SpectrumSnapshot,
+}
+
+enum WorkerRequest {
+    Command(MediaCommand),
+}
+
+struct ActiveDrag {
+    widget_index: usize,
+    handle: DragHandle,
+    start_cursor: (f32, f32),
+    initial_rect: PixelRect,
+}
+
+fn parse_duration_arg() -> u64 {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--duration"
+            && let Some(val) = args.next()
+            && let Ok(secs) = val.parse::<u64>()
+        {
+            return secs;
+        }
+    }
+    0
+}
+
 fn main() {
-    println!("Musicrobo daemon placeholder");
+    let duration_secs = parse_duration_arg();
+
+    let event_loop = EventLoop::<DaemonEvent>::with_user_event()
+        .build()
+        .expect("Failed to create EventLoop");
+    let proxy = event_loop.create_proxy();
+
+    let tray_proxy = proxy.clone();
+    let _tray = TrayHandle::start(move |cmd| {
+        let _ = tray_proxy.send_event(DaemonEvent::Tray(cmd));
+    })
+    .expect("Failed to start Win32 system tray");
+
+    let shared = Arc::new(Mutex::new(SharedMediaState::default()));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerRequest>();
+
+    let worker_shared = Arc::clone(&shared);
+    let worker_stop = Arc::clone(&stop_flag);
+    let worker_proxy = proxy.clone();
+    let worker_handle = thread::Builder::new()
+        .name("musicrobo-media-audio".to_string())
+        .spawn(move || {
+            media_audio_worker(worker_shared, worker_stop, cmd_rx, worker_proxy);
+        })
+        .expect("Failed to spawn media/audio worker");
+
+    let profile_path = default_profile_path();
+    let profile = load_or_create_profile(&profile_path).unwrap_or_else(|e| {
+        eprintln!("Warning loading profile ({e}); using default Cosmic Clarity.");
+        WidgetProfile::default_cosmic_clarity()
+    });
+
+    let mut app = DaemonApp {
+        profile_path,
+        profile,
+        shared,
+        cmd_tx,
+        window: None,
+        attachment: None,
+        renderer: None,
+        edit_mode: false,
+        selected_widget: None,
+        hovered_control: None,
+        active_drag: None,
+        snap_guides: SnapGuides::default(),
+        cursor_pos: (0.0, 0.0),
+        spin_angle: 0.0,
+        last_frame: Instant::now(),
+        last_fullscreen_check: Instant::now(),
+        last_idle_draw: Instant::now() - Duration::from_secs(2),
+        is_occluded: false,
+        self_pid: std::process::id(),
+        start_time: Instant::now(),
+        duration_secs,
+    };
+
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("Daemon event loop error: {e}");
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = worker_handle.join();
+}
+
+fn media_audio_worker(
+    shared: Arc<Mutex<SharedMediaState>>,
+    stop_flag: Arc<AtomicBool>,
+    cmd_rx: mpsc::Receiver<WorkerRequest>,
+    proxy: EventLoopProxy<DaemonEvent>,
+) {
+    let mut capture: Option<(String, AudioCaptureHandle)> = None;
+    let mut last_track_key = String::new();
+    let mut last_smtc_poll = Instant::now() - Duration::from_secs(1);
+
+    // Start with default render loopback until an active SMTC process binds.
+    if let Ok(handle) = AudioCaptureHandle::start(CaptureSource::SystemDefaultRender) {
+        capture = Some(("__default__".to_string(), handle));
+    }
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        while let Ok(WorkerRequest::Command(cmd)) = cmd_rx.try_recv() {
+            let active_app = shared
+                .lock()
+                .ok()
+                .and_then(|s| s.session.as_ref().map(|sess| sess.app_id.clone()));
+            let _ = send_media_command(active_app.as_deref(), cmd);
+            last_smtc_poll = Instant::now() - Duration::from_secs(1);
+        }
+
+        if last_smtc_poll.elapsed() >= Duration::from_millis(250) {
+            last_smtc_poll = Instant::now();
+            if let Ok(maybe_session) = query_current_smtc_session() {
+                let new_track_key = maybe_session
+                    .as_ref()
+                    .map(SmtcSessionSnapshot::track_key)
+                    .unwrap_or_default();
+
+                let mut album_update: Option<Option<Vec<u8>>> = None;
+                if new_track_key != last_track_key {
+                    last_track_key = new_track_key;
+                    if let Some(ref s) = maybe_session {
+                        let art = read_session_thumbnail_bytes(Some(&s.app_id))
+                            .ok()
+                            .flatten();
+                        album_update = Some(art);
+                    } else {
+                        album_update = Some(None);
+                    }
+                }
+
+                // Rebind WASAPI Process Loopback when the active playing app changes.
+                if let Some(ref s) = maybe_session {
+                    let needs_rebind = capture
+                        .as_ref()
+                        .map(|(bound_id, _)| bound_id != &s.app_id)
+                        .unwrap_or(true);
+                    if needs_rebind && s.is_playing {
+                        if let Ok(pids) = find_pids_by_name(&s.app_id)
+                            && let Some((pid, _)) = pids.first()
+                        {
+                            drop(capture.take());
+                            if let Ok(handle) =
+                                AudioCaptureHandle::start(CaptureSource::ProcessTree(*pid))
+                            {
+                                capture = Some((s.app_id.clone(), handle));
+                            }
+                        }
+                        if capture.is_none()
+                            && let Ok(handle) =
+                                AudioCaptureHandle::start(CaptureSource::SystemDefaultRender)
+                        {
+                            capture = Some((s.app_id.clone(), handle));
+                        }
+                    }
+                }
+
+                if let Ok(mut guard) = shared.lock() {
+                    guard.session = maybe_session;
+                    guard.session_received_at = Some(Instant::now());
+                    if let Some(art) = album_update {
+                        guard.pending_album_art = Some(art);
+                    }
+                }
+                let _ = proxy.send_event(DaemonEvent::MediaUpdated);
+            }
+        }
+
+        if let Some((_, ref handle)) = capture {
+            let snap = handle.snapshot();
+            if let Ok(mut guard) = shared.lock() {
+                guard.spectrum = snap;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(16));
+    }
+}
+
+struct DaemonApp {
+    profile_path: PathBuf,
+    profile: WidgetProfile,
+    shared: Arc<Mutex<SharedMediaState>>,
+    cmd_tx: mpsc::Sender<WorkerRequest>,
+    window: Option<Arc<Window>>,
+    attachment: Option<DesktopAttachment>,
+    renderer: Option<VisualizerSceneRenderer>,
+    edit_mode: bool,
+    selected_widget: Option<usize>,
+    hovered_control: Option<ControlButton>,
+    active_drag: Option<ActiveDrag>,
+    snap_guides: SnapGuides,
+    cursor_pos: (f32, f32),
+    spin_angle: f32,
+    last_frame: Instant,
+    last_fullscreen_check: Instant,
+    last_idle_draw: Instant,
+    is_occluded: bool,
+    self_pid: u32,
+    start_time: Instant,
+    duration_secs: u64,
+}
+
+impl DaemonApp {
+    fn toggle_edit_mode(&mut self, enable: Option<bool>) {
+        let next = enable.unwrap_or(!self.edit_mode);
+        if next == self.edit_mode {
+            return;
+        }
+        self.edit_mode = next;
+        self.active_drag = None;
+        self.snap_guides = SnapGuides::default();
+        if !next {
+            self.selected_widget = None;
+            self.hovered_control = None;
+            let _ = save_profile(&self.profile_path, &self.profile);
+        }
+        if let Some(ref att) = self.attachment {
+            let _ = set_edit_mode(att, next);
+        }
+        if let Some(ref window) = self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn handle_mouse_press(&mut self) {
+        let Some(ref renderer) = self.renderer else {
+            return;
+        };
+        let (sw, sh) = renderer.surface_size();
+        let (px, py) = self.cursor_pos;
+
+        let Some(hit) = hit_test_widgets(&self.profile, px, py, sw, sh) else {
+            self.selected_widget = None;
+            return;
+        };
+        self.selected_widget = Some(hit.widget_index);
+
+        // If clicking a transport button or seek bar on PlaybackControls, dispatch immediately.
+        let widget = &self.profile.widgets[hit.widget_index];
+        if widget.kind == WidgetKind::PlaybackControls && hit.handle == DragHandle::Move {
+            let rect = PixelRect::from_normalized(widget.bounds, sw, sh);
+            if let Some((btn, seek_ratio)) = hit_test_controls(rect, px, py) {
+                match btn {
+                    ControlButton::Previous => {
+                        let _ = self.cmd_tx.send(WorkerRequest::Command(MediaCommand::Previous));
+                    }
+                    ControlButton::PlayPause => {
+                        let _ = self
+                            .cmd_tx
+                            .send(WorkerRequest::Command(MediaCommand::TogglePlayPause));
+                    }
+                    ControlButton::Next => {
+                        let _ = self.cmd_tx.send(WorkerRequest::Command(MediaCommand::Next));
+                    }
+                    ControlButton::SeekBar => {
+                        let dur = self
+                            .shared
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.session.as_ref().map(|sess| sess.duration_ms))
+                            .unwrap_or(0);
+                        if dur > 0 {
+                            let target_ms = (dur as f32 * seek_ratio).round() as i64;
+                            let _ = self
+                                .cmd_tx
+                                .send(WorkerRequest::Command(MediaCommand::SeekMs(target_ms)));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        let initial_rect = PixelRect::from_normalized(widget.bounds, sw, sh);
+        self.active_drag = Some(ActiveDrag {
+            widget_index: hit.widget_index,
+            handle: hit.handle,
+            start_cursor: (px, py),
+            initial_rect,
+        });
+    }
+
+    fn handle_cursor_move(&mut self, px: f32, py: f32) {
+        self.cursor_pos = (px, py);
+        if !self.edit_mode {
+            return;
+        }
+        let Some(ref renderer) = self.renderer else {
+            return;
+        };
+        let (sw, sh) = renderer.surface_size();
+
+        if let Some(ref drag) = self.active_drag {
+            let dx = px - drag.start_cursor.0;
+            let dy = py - drag.start_cursor.1;
+            self.snap_guides = apply_drag_and_snap(
+                &mut self.profile.widgets[drag.widget_index],
+                drag.initial_rect,
+                drag.handle,
+                dx,
+                dy,
+                sw,
+                sh,
+            );
+            if let Some(ref window) = self.window {
+                window.request_redraw();
+            }
+            return;
+        }
+
+        // Update hover highlight for PlaybackControls buttons.
+        let mut new_hover = None;
+        for w in &self.profile.widgets {
+            if w.visible && w.kind == WidgetKind::PlaybackControls {
+                let rect = PixelRect::from_normalized(w.bounds, sw, sh);
+                if let Some((btn, _)) = hit_test_controls(rect, px, py) {
+                    new_hover = Some(btn);
+                    break;
+                }
+            }
+        }
+        if new_hover != self.hovered_control {
+            self.hovered_control = new_hover;
+            if let Some(ref window) = self.window {
+                window.request_redraw();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<DaemonEvent> for DaemonApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next());
+        let size = monitor
+            .as_ref()
+            .map(|m| m.size())
+            .unwrap_or_else(|| winit::dpi::PhysicalSize::new(1920, 1080));
+
+        let attrs = WindowAttributes::default()
+            .with_title("Musicrobo")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_inner_size(size)
+            .with_position(winit::dpi::PhysicalPosition::new(0, 0));
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("Failed to create Musicrobo overlay window"),
+        );
+
+        let renderer = VisualizerSceneRenderer::new(Arc::clone(&window))
+            .expect("Failed to initialize wgpu renderer");
+
+        let attachment = attach_behind_desktop_icons(&window, false)
+            .expect("Failed to attach overlay behind desktop icons");
+
+        self.window = Some(window);
+        self.attachment = Some(attachment);
+        self.renderer = Some(renderer);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DaemonEvent) {
+        match event {
+            DaemonEvent::Tray(cmd) => match cmd {
+                TrayCommand::ToggleEditMode => self.toggle_edit_mode(None),
+                TrayCommand::PlayPause => {
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerRequest::Command(MediaCommand::TogglePlayPause));
+                }
+                TrayCommand::NextTrack => {
+                    let _ = self.cmd_tx.send(WorkerRequest::Command(MediaCommand::Next));
+                }
+                TrayCommand::PreviousTrack => {
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerRequest::Command(MediaCommand::Previous));
+                }
+                TrayCommand::ResetLayout => {
+                    self.profile = WidgetProfile::default_cosmic_clarity();
+                    let _ = save_profile(&self.profile_path, &self.profile);
+                    if let Some(ref window) = self.window {
+                        window.request_redraw();
+                    }
+                }
+                TrayCommand::Exit => {
+                    let _ = save_profile(&self.profile_path, &self.profile);
+                    event_loop.exit();
+                }
+            },
+            DaemonEvent::MediaUpdated => {
+                if let Some(ref window) = self.window
+                    && !self.is_occluded
+                {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(new_size) => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.resize(new_size.width, new_size.height);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.handle_cursor_move(position.x as f32, position.y as f32);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if self.edit_mode => {
+                self.handle_mouse_press();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } if self.edit_mode => {
+                if self.active_drag.take().is_some() {
+                    self.snap_guides = SnapGuides::default();
+                    let _ = save_profile(&self.profile_path, &self.profile);
+                    if let Some(ref window) = self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.edit_mode => {
+                let scroll_y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 30.0) as f32,
+                };
+                if let Some(vis) = self
+                    .profile
+                    .widgets
+                    .iter_mut()
+                    .find(|w| w.kind == WidgetKind::Visualizer)
+                {
+                    vis.style.sensitivity =
+                        (vis.style.sensitivity + scroll_y * 0.1).clamp(0.4, 3.0);
+                    let _ = save_profile(&self.profile_path, &self.profile);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if self.edit_mode && event.state == ElementState::Pressed =>
+            {
+                if event.logical_key == Key::Named(NamedKey::Escape) {
+                    self.toggle_edit_mode(Some(false));
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if self.last_fullscreen_check.elapsed() >= Duration::from_millis(250) {
+                    self.is_occluded = is_foreground_fullscreen(self.self_pid);
+                    self.last_fullscreen_check = Instant::now();
+                }
+
+                let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.0, 0.1);
+                self.last_frame = Instant::now();
+
+                let (session_opt, received_at, pending_art, spectrum) = {
+                    let mut guard = self.shared.lock().unwrap();
+                    let art = guard.pending_album_art.take();
+                    (
+                        guard.session.clone(),
+                        guard.session_received_at,
+                        art,
+                        guard.spectrum.clone(),
+                    )
+                };
+
+                if let Some(ref mut renderer) = self.renderer {
+                    if let Some(art_opt) = pending_art {
+                        renderer.set_album_art_bytes(art_opt.as_deref());
+                    }
+
+                    if !self.is_occluded {
+                        let (title, artist, is_playing, pos_ms, dur_ms) =
+                            if let Some(ref s) = session_opt {
+                                let extra_ms = received_at
+                                    .map(|t| t.elapsed().as_millis() as i64)
+                                    .unwrap_or(0);
+                                let live_pos = extrapolate_position_ms(
+                                    s.extrapolated_position_ms,
+                                    extra_ms,
+                                    s.playback_rate,
+                                    s.duration_ms,
+                                    s.is_playing,
+                                );
+                                (
+                                    s.title.as_str(),
+                                    s.artist.as_str(),
+                                    s.is_playing,
+                                    live_pos,
+                                    s.duration_ms,
+                                )
+                            } else {
+                                ("", "", false, 0, 0)
+                            };
+
+                        if is_playing && !spectrum.is_silent {
+                            self.spin_angle = (self.spin_angle + dt * 0.45) % std::f32::consts::TAU;
+                        }
+
+                        let timer_text = if dur_ms > 0 {
+                            format!(
+                                "{} / {}",
+                                format_duration_ms(pos_ms),
+                                format_duration_ms(dur_ms)
+                            )
+                        } else {
+                            format_duration_ms(pos_ms)
+                        };
+                        let clock_text = local_clock_hhmm();
+
+                        let scene = SceneRenderState {
+                            profile: &self.profile,
+                            bands: &spectrum.bands,
+                            rms: spectrum.rms,
+                            is_playing,
+                            track_title: title,
+                            track_artist: artist,
+                            position_ms: pos_ms,
+                            duration_ms: dur_ms,
+                            timer_text: &timer_text,
+                            clock_text: &clock_text,
+                            spin_angle: self.spin_angle,
+                            edit_mode: self.edit_mode,
+                            selected_widget: self.selected_widget,
+                            hovered_control: self.hovered_control,
+                            snap_guides: self.snap_guides,
+                        };
+                        if let Err(e) = renderer.render(&scene) {
+                            eprintln!("Render error: {e}");
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.duration_secs > 0
+            && self.start_time.elapsed() >= Duration::from_secs(self.duration_secs)
+        {
+            event_loop.exit();
+            return;
+        }
+
+        if self.is_occluded {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(250),
+            ));
+            return;
+        }
+
+        let (is_playing, is_silent) = self
+            .shared
+            .lock()
+            .map(|g| {
+                let playing = g.session.as_ref().is_some_and(|s| s.is_playing);
+                (playing, g.spectrum.is_silent)
+            })
+            .unwrap_or((false, true));
+
+        if self.edit_mode || !is_silent || is_playing {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        } else {
+            // Low-GPU idle: wake once per second to keep clock widget accurate while saving GPU.
+            if self.last_idle_draw.elapsed() >= Duration::from_secs(1) {
+                self.last_idle_draw = Instant::now();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(250),
+            ));
+        }
+    }
 }
