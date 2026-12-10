@@ -261,10 +261,10 @@ Musicrobo/
 
 ## 9. Phased Roadmap (Milestones)
 
-### Phase 0: Technical Validation / PoC (1–2 Weeks)
-- [ ] **Win11 24H2 `Progman` PoC:** Verify transparent `winit` + `wgpu` overlay parented to `Progman` below `SHELLDLL_DefView` and above child `WorkerW`, keeping the user's wallpaper visible (`DxgiFromVisual` vs `WS_EX_LAYERED` check).
-- [ ] **WASAPI Process Loopback PoC:** Capture PCM exclusively from `Spotify.exe` or `chrome.exe`/`msedge.exe` and compute a 64-band `realfft` spectrum.
-- [ ] **SMTC Timeline Benchmark:** Measure `LastUpdatedTime` drift across Spotify Desktop and Chrome YouTube.
+### Phase 0: Technical Validation / PoC (Completed on Win11 26H2 / Build 26300)
+- [x] **Win11 24H2+ `Progman` PoC:** Verified transparent `winit` + `wgpu` (`DxgiFromVisual`, `PreMultiplied`) overlay parented to `Progman` below `SHELLDLL_DefView` and above child `WorkerW`, keeping the user's wallpaper visible behind desktop icons.
+- [x] **WASAPI Process Loopback PoC:** Verified `ActivateAudioInterfaceAsync` (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) PCM capture and 64-band `realfft` spectrum analysis.
+- [x] **SMTC Timeline Benchmark:** Verified on `MSEdge` — `LastUpdatedTime` can remain static (`raw=3196ms`, staleness `35.7s–45.5s`) between player state changes, confirming local `Position + (UtcNow - LastUpdatedTime) * PlaybackRate` extrapolation is essential.
 
 ### Phase 1: Core Renderer & Modular Widget Engine — MVP (3–4 Weeks)
 - [ ] Shared `wgpu` scene graph + JSON widget profile load/save.
