@@ -1,9 +1,10 @@
-use crate::extrapolate_position_ms;
+use crate::{MediaCommand, extrapolate_position_ms};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Storage::Streams::DataReader;
 
 /// Normalized snapshot of the active Windows SMTC media session.
 #[derive(Debug, Clone)]
@@ -21,8 +22,12 @@ pub struct SmtcSessionSnapshot {
     pub timeline_staleness_ms: i64,
 }
 
-/// Converts Windows `DateTime.UniversalTime` (100-ns ticks since 1601-01-01)
-/// to Unix epoch milliseconds.
+impl SmtcSessionSnapshot {
+    pub fn track_key(&self) -> String {
+        format!("{}|{}|{}|{}", self.app_id, self.artist, self.title, self.album)
+    }
+}
+
 fn win_ticks_to_unix_ms(universal_time: i64) -> Option<i64> {
     const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
     if universal_time <= WINDOWS_TO_UNIX_EPOCH_TICKS {
@@ -38,12 +43,16 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Lists all active SMTC sessions and returns their snapshots.
-pub fn query_smtc_sessions() -> Result<Vec<SmtcSessionSnapshot>, String> {
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+fn get_manager() -> Result<GlobalSystemMediaTransportControlsSessionManager, String> {
+    GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .map_err(|e| format!("SMTC RequestAsync failed: {e}"))?
         .join()
-        .map_err(|e| format!("SMTC manager await failed: {e}"))?;
+        .map_err(|e| format!("SMTC manager await failed: {e}"))
+}
+
+/// Lists all active SMTC sessions and returns their snapshots.
+pub fn query_smtc_sessions() -> Result<Vec<SmtcSessionSnapshot>, String> {
+    let manager = get_manager()?;
 
     let current_app_id = manager
         .GetCurrentSession()
@@ -58,7 +67,6 @@ pub fn query_smtc_sessions() -> Result<Vec<SmtcSessionSnapshot>, String> {
     let mut out = Vec::new();
     for session in sessions {
         if let Ok(snap) = read_session(&session) {
-            // Put the current session first.
             if current_app_id.as_deref() == Some(snap.app_id.as_str()) {
                 out.insert(0, snap);
             } else {
@@ -77,6 +85,91 @@ pub fn query_current_smtc_session() -> Result<Option<SmtcSessionSnapshot>, Strin
         .find(|s| s.is_playing)
         .cloned()
         .or_else(|| sessions.into_iter().next()))
+}
+
+fn find_session(
+    app_id: Option<&str>,
+) -> Result<Option<GlobalSystemMediaTransportControlsSession>, String> {
+    let manager = get_manager()?;
+    if let Some(target_app) = app_id {
+        let sessions = manager
+            .GetSessions()
+            .map_err(|e| format!("SMTC GetSessions failed: {e}"))?;
+        for session in sessions {
+            if let Ok(id) = session.SourceAppUserModelId()
+                && id.to_string_lossy() == target_app
+            {
+                return Ok(Some(session));
+            }
+        }
+    }
+    Ok(manager.GetCurrentSession().ok())
+}
+
+/// Fetches the encoded album-art thumbnail bytes for the specified (or current) SMTC session.
+pub fn read_session_thumbnail_bytes(app_id: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+    let Some(session) = find_session(app_id)? else {
+        return Ok(None);
+    };
+    let props = session
+        .TryGetMediaPropertiesAsync()
+        .map_err(|e| format!("TryGetMediaPropertiesAsync failed: {e}"))?
+        .join()
+        .map_err(|e| format!("MediaProperties await failed: {e}"))?;
+
+    let Ok(thumb_ref) = props.Thumbnail() else {
+        return Ok(None);
+    };
+    let stream = thumb_ref
+        .OpenReadAsync()
+        .map_err(|e| format!("Thumbnail OpenReadAsync failed: {e}"))?
+        .join()
+        .map_err(|e| format!("Thumbnail stream await failed: {e}"))?;
+
+    let size = stream
+        .Size()
+        .map_err(|e| format!("Thumbnail stream Size failed: {e}"))?;
+    if size == 0 || size > 16 * 1024 * 1024 {
+        return Ok(None);
+    }
+
+    let reader = DataReader::CreateDataReader(&stream)
+        .map_err(|e| format!("CreateDataReader failed: {e}"))?;
+    let loaded = reader
+        .LoadAsync(size as u32)
+        .map_err(|e| format!("DataReader::LoadAsync failed: {e}"))?
+        .join()
+        .map_err(|e| format!("DataReader await failed: {e}"))?;
+
+    let mut bytes = vec![0u8; loaded as usize];
+    if loaded > 0 {
+        reader
+            .ReadBytes(&mut bytes)
+            .map_err(|e| format!("DataReader::ReadBytes failed: {e}"))?;
+    }
+    Ok(Some(bytes))
+}
+
+/// Dispatches a playback control command (`TogglePlayPause`, `Next`, `Previous`, `SeekMs`)
+/// to the target (or current) SMTC session.
+pub fn send_media_command(app_id: Option<&str>, command: MediaCommand) -> Result<bool, String> {
+    let Some(session) = find_session(app_id)? else {
+        return Ok(false);
+    };
+
+    let op = match command {
+        MediaCommand::TogglePlayPause => session.TryTogglePlayPauseAsync(),
+        MediaCommand::Next => session.TrySkipNextAsync(),
+        MediaCommand::Previous => session.TrySkipPreviousAsync(),
+        MediaCommand::SeekMs(ms) => {
+            let ticks = ms.max(0).saturating_mul(10_000);
+            session.TryChangePlaybackPositionAsync(ticks)
+        }
+    }
+    .map_err(|e| format!("SMTC command {command:?} failed: {e}"))?;
+
+    op.join()
+        .map_err(|e| format!("SMTC command {command:?} await failed: {e}"))
 }
 
 fn read_session(

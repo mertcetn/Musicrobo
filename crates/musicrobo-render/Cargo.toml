@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 bytemuck = { workspace = true }
+cosmic-text = { workspace = true }
+image = { workspace = true }
+musicrobo-core = { path = "../musicrobo-core" }
 pollster = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }

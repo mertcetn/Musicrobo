@@ -1,16 +1,31 @@
-struct Uniforms {
-    resolution: vec2<f32>,
-    time: f32,
+struct RadialUniforms {
+    screen_size: vec2<f32>,
+    widget_center: vec2<f32>,
+    widget_half_size: f32,
+    inner_radius_ratio: f32,
+    sensitivity: f32,
+    glow_intensity: f32,
+    primary_color: vec4<f32>,
+    secondary_color: vec4<f32>,
     rms: f32,
+    spin_angle: f32,
+    has_album_art: f32,
+    _pad: f32,
     bands: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0)
-var<uniform> u: Uniforms;
+var<uniform> u: RadialUniforms;
+
+@group(0) @binding(1)
+var album_tex: texture_2d<f32>;
+
+@group(0) @binding(2)
+var album_sampler: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+    @location(0) pixel_pos: vec2<f32>,
 };
 
 @vertex
@@ -22,9 +37,10 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
         vec2<f32>( 3.0,  1.0)
     );
     let p = positions[idx];
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     var out: VsOut;
     out.pos = vec4<f32>(p, 0.0, 1.0);
-    out.uv = p * 0.5 + vec2<f32>(0.5, 0.5);
+    out.pixel_pos = uv * u.screen_size;
     return out;
 }
 
@@ -40,47 +56,76 @@ fn sample_band(index: u32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let aspect = u.resolution.x / max(u.resolution.y, 1.0);
-    let centered = (in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0) * 2.0;
+    let delta = (in.pixel_pos - u.widget_center) / max(u.widget_half_size, 1.0);
+    let r = length(delta);
 
-    let r = length(centered);
+    // Quick reject outside widget circle + glow halo.
+    if r > 1.35 {
+        return vec4<f32>(0.0);
+    }
+
+    let base_radius = clamp(u.inner_radius_ratio, 0.18, 0.65) + u.rms * 0.025;
     let tau = 6.2831853;
-    // Start angle from top (-Y/+Y depending on screen UV) and wrap to [0, 1).
-    let angle = fract((atan2(centered.y, centered.x) + tau * 0.25) / tau);
+    let angle = fract((atan2(delta.y, delta.x) + tau * 0.25) / tau);
 
     let bar_count = 64.0;
     let sector = angle * bar_count;
     let idx0 = u32(floor(sector)) % 64u;
     let frac_s = fract(sector);
 
-    // Distance from center of current angular bar sector.
     let angular_dist = abs(frac_s - 0.5) * (tau * max(r, 0.05) / bar_count);
-    let bar_half_width = 0.0055;
+    let bar_half_width = 0.011;
 
-    let energy = sample_band(idx0);
-    let base_radius = 0.24 + u.rms * 0.03;
-    let bar_len = 0.02 + energy * 0.26;
+    let energy = clamp(sample_band(idx0) * u.sensitivity, 0.0, 1.25);
+    let bar_len = 0.025 + energy * 0.42;
     let outer_radius = base_radius + bar_len;
 
-    // Bar body SDF along radial interval [base_radius, outer_radius].
-    let radial_in = smoothstep(base_radius - 0.006, base_radius + 0.003, r);
-    let radial_out = 1.0 - smoothstep(outer_radius - 0.006, outer_radius + 0.006, r);
-    let angular_mask = 1.0 - smoothstep(bar_half_width - 0.002, bar_half_width + 0.002, angular_dist);
+    // Radial bars SDF.
+    let radial_in = smoothstep(base_radius - 0.008, base_radius + 0.004, r);
+    let radial_out = 1.0 - smoothstep(outer_radius - 0.010, outer_radius + 0.010, r);
+    let angular_mask = 1.0 - smoothstep(bar_half_width - 0.003, bar_half_width + 0.003, angular_dist);
     let bar_alpha = radial_in * radial_out * angular_mask;
 
-    // Subtle analytic inner ring + soft glow around the visualizer core.
+    let bar_color = mix(u.primary_color.rgb, u.secondary_color.rgb, clamp(energy * 0.9, 0.0, 1.0));
+
+    // Analytic soft glow around the spectrum ring.
     let ring_dist = abs(r - base_radius);
-    let ring_line = exp(-ring_dist * 140.0) * (0.45 + u.rms * 0.55);
-    let aura_glow = exp(-abs(r - (base_radius + bar_len * 0.35)) * 12.0) * (0.10 + energy * 0.28);
+    let ring_line = exp(-ring_dist * 110.0) * (0.45 + u.rms * 0.55);
+    let aura_glow = exp(-abs(r - (base_radius + bar_len * 0.35)) * 7.5)
+        * (0.08 + energy * 0.26)
+        * u.glow_intensity;
 
-    // Cosmic cyan -> mint -> soft white palette matching the desktop aesthetic.
-    let c_low = vec3<f32>(0.24, 0.84, 0.96);
-    let c_high = vec3<f32>(0.78, 0.98, 0.92);
-    let bar_color = mix(c_low, c_high, clamp(energy * 1.15, 0.0, 1.0));
+    var out_rgb = bar_color * bar_alpha + u.primary_color.rgb * (ring_line + aura_glow);
+    var out_alpha = clamp(bar_alpha + ring_line * 0.85 + aura_glow, 0.0, 1.0);
 
-    let rgb = bar_color * bar_alpha + c_low * (ring_line + aura_glow);
-    let alpha = clamp(bar_alpha + ring_line * 0.85 + aura_glow, 0.0, 1.0);
+    // Center circular album art or dark vinyl core.
+    let art_radius = base_radius - 0.022;
+    let art_mask = 1.0 - smoothstep(art_radius - 0.009, art_radius + 0.006, r);
+    if art_mask > 0.001 {
+        let s = sin(u.spin_angle);
+        let c = cos(u.spin_angle);
+        let local = delta / max(art_radius, 0.001);
+        let rot = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+        let art_uv = rot * 0.5 + vec2<f32>(0.5, 0.5);
+        // Always sample uniformly so texture_2d sampling remains in uniform control flow.
+        let sampled_art = textureSampleLevel(album_tex, album_sampler, art_uv, 0.0);
 
-    // Premultiplied alpha output for DirectComposition / DWM blending.
-    return vec4<f32>(rgb * alpha, alpha);
+        let fallback_core = mix(
+            vec3<f32>(0.05, 0.07, 0.11),
+            u.primary_color.rgb * 0.35,
+            smoothstep(0.0, art_radius, r)
+        );
+        let core_rgb = select(fallback_core, sampled_art.rgb, u.has_album_art > 0.5);
+
+        // Subtle center vinyl spindle ring.
+        let hole = 1.0 - smoothstep(0.032, 0.042, r);
+        let rim = exp(-abs(r - art_radius) * 140.0) * 0.45;
+        let final_core = mix(core_rgb, vec3<f32>(0.04, 0.05, 0.08), hole * 0.85)
+            + u.secondary_color.rgb * rim;
+
+        out_rgb = mix(out_rgb, final_core, art_mask);
+        out_alpha = max(out_alpha, art_mask * 0.96);
+    }
+
+    return vec4<f32>(out_rgb * out_alpha, out_alpha);
 }

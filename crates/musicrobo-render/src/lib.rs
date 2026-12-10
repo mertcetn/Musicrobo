@@ -1,31 +1,251 @@
+pub mod palette;
+pub mod text;
+
 use bytemuck::{Pod, Zeroable};
+use musicrobo_core::{
+    PaletteMode, PixelRect, SnapGuides, WidgetConfig, WidgetKind, WidgetProfile,
+};
+use palette::{DecodedAlbumArt, decode_album_art_and_palette};
+use std::collections::HashMap;
 use std::sync::Arc;
+use text::{LabelSpec, TextRasterizer};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct ShaderUniforms {
-    resolution: [f32; 2],
-    time: f32,
+struct RadialUniforms {
+    screen_size: [f32; 2],
+    widget_center: [f32; 2],
+    widget_half_size: f32,
+    inner_radius_ratio: f32,
+    sensitivity: f32,
+    glow_intensity: f32,
+    primary_color: [f32; 4],
+    secondary_color: [f32; 4],
     rms: f32,
+    spin_angle: f32,
+    has_album_art: f32,
+    _pad: f32,
     bands: [[f32; 4]; 16],
 }
 
-/// GPU radial visualizer renderer using `wgpu` DX12 `DxgiFromVisual` for transparent overlays.
-pub struct VisualizerRenderer {
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct UiUniforms {
+    screen_size: [f32; 2],
+    _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct UiInstance {
+    rect: [f32; 4],         // left, top, width, height
+    color: [f32; 4],        // straight RGBA
+    border_color: [f32; 4], // straight RGBA
+    params: [f32; 4],       // radius_px, border_px, kind, extra
+}
+
+impl UiInstance {
+    fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<UiInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        }
+    }
+}
+
+/// Interactive button regions inside a `PlaybackControls` widget.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlsLayout {
+    pub prev_btn: PixelRect,
+    pub play_btn: PixelRect,
+    pub next_btn: PixelRect,
+    pub progress_bar: PixelRect,
+    pub title_area: PixelRect,
+    pub timer_area: PixelRect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlButton {
+    Previous,
+    PlayPause,
+    Next,
+    SeekBar,
+}
+
+/// Computes pixel layout for the `PlaybackControls` widget (shared between rendering and hit-testing).
+pub fn controls_layout(rect: PixelRect) -> ControlsLayout {
+    let pad_x = 18.0;
+    let pad_y = 12.0;
+    let inner_w = (rect.width() - pad_x * 2.0).max(120.0);
+    let inner_h = (rect.height() - pad_y * 2.0).max(56.0);
+
+    let title_h = (inner_h * 0.34).clamp(18.0, 28.0);
+    let timer_w = 104.0f32.min(inner_w * 0.36);
+
+    let title_area = PixelRect {
+        left: rect.left + pad_x,
+        top: rect.top + pad_y,
+        right: (rect.right - pad_x - timer_w - 8.0).max(rect.left + pad_x + 40.0),
+        bottom: rect.top + pad_y + title_h,
+    };
+
+    let timer_area = PixelRect {
+        left: rect.right - pad_x - timer_w,
+        top: rect.top + pad_y,
+        right: rect.right - pad_x,
+        bottom: rect.top + pad_y + title_h,
+    };
+
+    let bar_top = title_area.bottom + 8.0;
+    let progress_bar = PixelRect {
+        left: rect.left + pad_x,
+        top: bar_top,
+        right: rect.right - pad_x,
+        bottom: bar_top + 6.0,
+    };
+
+    let btn_y = (progress_bar.bottom + 10.0 + rect.bottom - pad_y) * 0.5;
+    let btn_r = 15.0;
+    let cx = rect.center_x();
+    let spacing = 44.0;
+
+    let prev_btn = PixelRect {
+        left: cx - spacing - btn_r,
+        top: btn_y - btn_r,
+        right: cx - spacing + btn_r,
+        bottom: btn_y + btn_r,
+    };
+    let play_btn = PixelRect {
+        left: cx - btn_r - 2.0,
+        top: btn_y - btn_r - 2.0,
+        right: cx + btn_r + 2.0,
+        bottom: btn_y + btn_r + 2.0,
+    };
+    let next_btn = PixelRect {
+        left: cx + spacing - btn_r,
+        top: btn_y - btn_r,
+        right: cx + spacing + btn_r,
+        bottom: btn_y + btn_r,
+    };
+
+    ControlsLayout {
+        prev_btn,
+        play_btn,
+        next_btn,
+        progress_bar,
+        title_area,
+        timer_area,
+    }
+}
+
+/// Hit-tests interactive transport controls inside a `PlaybackControls` widget.
+pub fn hit_test_controls(rect: PixelRect, px: f32, py: f32) -> Option<(ControlButton, f32)> {
+    let layout = controls_layout(rect);
+    if layout.prev_btn.contains(px, py) {
+        return Some((ControlButton::Previous, 0.0));
+    }
+    if layout.play_btn.contains(px, py) {
+        return Some((ControlButton::PlayPause, 0.0));
+    }
+    if layout.next_btn.contains(px, py) {
+        return Some((ControlButton::Next, 0.0));
+    }
+    // Expand seek bar hit area vertically for comfortable clicking.
+    let seek_hit = PixelRect {
+        left: layout.progress_bar.left,
+        top: layout.progress_bar.top - 8.0,
+        right: layout.progress_bar.right,
+        bottom: layout.progress_bar.bottom + 8.0,
+    };
+    if seek_hit.contains(px, py) {
+        let ratio = ((px - layout.progress_bar.left) / layout.progress_bar.width()).clamp(0.0, 1.0);
+        return Some((ControlButton::SeekBar, ratio));
+    }
+    None
+}
+
+/// Per-frame state passed to [`VisualizerSceneRenderer::render`].
+pub struct SceneRenderState<'a> {
+    pub profile: &'a WidgetProfile,
+    pub bands: &'a [f32; 64],
+    pub rms: f32,
+    pub is_playing: bool,
+    pub track_title: &'a str,
+    pub track_artist: &'a str,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub timer_text: &'a str,
+    pub clock_text: &'a str,
+    pub spin_angle: f32,
+    pub edit_mode: bool,
+    pub selected_widget: Option<usize>,
+    pub hovered_control: Option<ControlButton>,
+    pub snap_guides: SnapGuides,
+}
+
+struct CachedLabel {
+    text: String,
+    width: u32,
+    height: u32,
+    font_bits: u32,
+    bind_group: wgpu::BindGroup,
+}
+
+/// Unified single-device `wgpu` renderer for modular desktop widgets.
+pub struct VisualizerSceneRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    uniform_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
     alpha_mode: wgpu::CompositeAlphaMode,
     backend: wgpu::Backend,
+
+    radial_pipeline: wgpu::RenderPipeline,
+    radial_uniform_buf: wgpu::Buffer,
+    radial_bind_layout: wgpu::BindGroupLayout,
+    radial_bind_group: wgpu::BindGroup,
+    album_sampler: wgpu::Sampler,
+    has_album_art: bool,
+    target_primary: [f32; 3],
+    target_secondary: [f32; 3],
+    current_primary: [f32; 3],
+    current_secondary: [f32; 3],
+
+    ui_pipeline: wgpu::RenderPipeline,
+    ui_uniform_buf: wgpu::Buffer,
+    ui_uniform_bind_group: wgpu::BindGroup,
+    ui_tex_bind_layout: wgpu::BindGroupLayout,
+    ui_sampler: wgpu::Sampler,
+    dummy_label_bind_group: wgpu::BindGroup,
+    label_cache: HashMap<String, CachedLabel>,
+    text_rasterizer: TextRasterizer,
 }
 
-impl VisualizerRenderer {
+impl VisualizerSceneRenderer {
     pub fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
         let width = size.width.max(1);
@@ -55,11 +275,9 @@ impl VisualizerRenderer {
         }))
         .map_err(|e| format!("request_adapter failed: {e:?}"))?;
 
-        let adapter_info = adapter.get_info();
-        let backend = adapter_info.backend;
-
+        let backend = adapter.get_info().backend;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("musicrobo-poc-device"),
+            label: Some("musicrobo-device"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
             ..Default::default()
@@ -71,7 +289,9 @@ impl VisualizerRenderer {
             .formats
             .iter()
             .copied()
-            .find(|f| *f == wgpu::TextureFormat::Bgra8UnormSrgb || *f == wgpu::TextureFormat::Bgra8Unorm)
+            .find(|f| {
+                *f == wgpu::TextureFormat::Bgra8UnormSrgb || *f == wgpu::TextureFormat::Bgra8Unorm
+            })
             .unwrap_or(caps.formats[0]);
 
         let alpha_mode = if caps
@@ -101,24 +321,133 @@ impl VisualizerRenderer {
         };
         surface.configure(&device, &config);
 
-        let initial_uniforms = ShaderUniforms {
-            resolution: [width as f32, height as f32],
-            time: 0.0,
+        // --- Radial Visualizer Pipeline ---
+        let default_primary = [0.24, 0.84, 0.96];
+        let default_secondary = [0.78, 0.98, 0.92];
+        let initial_radial = RadialUniforms {
+            screen_size: [width as f32, height as f32],
+            widget_center: [width as f32 * 0.5, height as f32 * 0.5],
+            widget_half_size: 200.0,
+            inner_radius_ratio: 0.42,
+            sensitivity: 1.25,
+            glow_intensity: 0.75,
+            primary_color: [default_primary[0], default_primary[1], default_primary[2], 1.0],
+            secondary_color: [default_secondary[0], default_secondary[1], default_secondary[2], 1.0],
             rms: 0.0,
+            spin_angle: 0.0,
+            has_album_art: 0.0,
+            _pad: 0.0,
             bands: [[0.0; 4]; 16],
         };
 
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let radial_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("radial-uniforms"),
-            contents: bytemuck::bytes_of(&initial_uniforms),
+            contents: bytemuck::bytes_of(&initial_radial),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let album_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("album-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let radial_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("radial-bind-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let placeholder_art = create_rgba_texture(&device, &queue, 1, 1, &[0, 0, 0, 0], "placeholder-art");
+        let radial_bind_group = create_radial_bind_group(
+            &device,
+            &radial_bind_layout,
+            &radial_uniform_buf,
+            &placeholder_art,
+            &album_sampler,
+        );
+
+        let radial_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("radial-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("radial.wgsl").into()),
+        });
+        let radial_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("radial-pipeline-layout"),
+                bind_group_layouts: &[Some(&radial_bind_layout)],
+                immediate_size: 0,
+            });
+        let radial_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("radial-pipeline"),
+            layout: Some(&radial_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &radial_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &radial_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // --- UI & Label Pipeline ---
+        let ui_uniforms = UiUniforms {
+            screen_size: [width as f32, height as f32],
+            _pad: [0.0; 2],
+        };
+        let ui_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ui-uniforms"),
+            contents: bytemuck::bytes_of(&ui_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let ui_uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui-uniform-layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -127,38 +456,70 @@ impl VisualizerRenderer {
                 count: None,
             }],
         });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("radial-bind-group"),
-            layout: &bind_group_layout,
+        let ui_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui-uniform-bind"),
+            layout: &ui_uniform_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
+                resource: ui_uniform_buf.as_entire_binding(),
             }],
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("radial-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("radial.wgsl").into()),
+        let ui_tex_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui-tex-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("radial-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+        let ui_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let dummy_tex = create_rgba_texture(&device, &queue, 1, 1, &[255, 255, 255, 255], "dummy-ui-tex");
+        let dummy_label_bind_group =
+            create_tex_bind_group(&device, &ui_tex_bind_layout, &dummy_tex, &ui_sampler);
+
+        let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),
+        });
+        let ui_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui-pipeline-layout"),
+            bind_group_layouts: &[Some(&ui_uniform_layout), Some(&ui_tex_bind_layout)],
             immediate_size: 0,
         });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("radial-pipeline"),
-            layout: Some(&pipeline_layout),
+        let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui-pipeline"),
+            layout: Some(&ui_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &ui_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[],
+                buffers: &[Some(UiInstance::vertex_layout())],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &ui_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -179,11 +540,26 @@ impl VisualizerRenderer {
             device,
             queue,
             config,
-            pipeline,
-            uniform_buffer,
-            bind_group,
             alpha_mode,
             backend,
+            radial_pipeline,
+            radial_uniform_buf,
+            radial_bind_layout,
+            radial_bind_group,
+            album_sampler,
+            has_album_art: false,
+            target_primary: default_primary,
+            target_secondary: default_secondary,
+            current_primary: default_primary,
+            current_secondary: default_secondary,
+            ui_pipeline,
+            ui_uniform_buf,
+            ui_uniform_bind_group,
+            ui_tex_bind_layout,
+            ui_sampler,
+            dummy_label_bind_group,
+            label_cache: HashMap::new(),
+            text_rasterizer: TextRasterizer::new(),
         })
     }
 
@@ -195,6 +571,10 @@ impl VisualizerRenderer {
         self.backend
     }
 
+    pub fn surface_size(&self) -> (f32, f32) {
+        (self.config.width as f32, self.config.height as f32)
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -204,25 +584,458 @@ impl VisualizerRenderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    pub fn render(&mut self, time_secs: f32, rms: f32, bands: &[f32; 64]) -> Result<(), String> {
+    /// Updates album art texture and target palette from encoded image bytes (or resets to default).
+    pub fn set_album_art_bytes(&mut self, encoded: Option<&[u8]>) {
+        match encoded.and_then(|bytes| decode_album_art_and_palette(bytes).ok()) {
+            Some(DecodedAlbumArt {
+                width,
+                height,
+                rgba,
+                primary_rgb,
+                secondary_rgb,
+            }) => {
+                let tex = create_rgba_texture(
+                    &self.device,
+                    &self.queue,
+                    width,
+                    height,
+                    &rgba,
+                    "album-art-tex",
+                );
+                self.radial_bind_group = create_radial_bind_group(
+                    &self.device,
+                    &self.radial_bind_layout,
+                    &self.radial_uniform_buf,
+                    &tex,
+                    &self.album_sampler,
+                );
+                self.has_album_art = true;
+                self.target_primary = primary_rgb;
+                self.target_secondary = secondary_rgb;
+            }
+            None => {
+                self.has_album_art = false;
+                self.target_primary = [0.24, 0.84, 0.96];
+                self.target_secondary = [0.78, 0.98, 0.92];
+            }
+        }
+    }
+
+    fn ensure_label_bind_group(&mut self, slot: &str, text: &str, spec: LabelSpec) {
+        let w = spec.width.max(4);
+        let h = spec.height.max(4);
+        let font_bits = spec.font_size.to_bits();
+        let needs_rebuild = match self.label_cache.get(slot) {
+            Some(existing) => {
+                existing.text != text
+                    || existing.width != w
+                    || existing.height != h
+                    || existing.font_bits != font_bits
+            }
+            None => true,
+        };
+        if !needs_rebuild {
+            return;
+        }
+
+        let rgba = self.text_rasterizer.rasterize(
+            text,
+            LabelSpec {
+                width: w,
+                height: h,
+                ..spec
+            },
+        );
+        let tex = create_rgba_texture(&self.device, &self.queue, w, h, &rgba, slot);
+        let bind_group =
+            create_tex_bind_group(&self.device, &self.ui_tex_bind_layout, &tex, &self.ui_sampler);
+
+        self.label_cache.insert(
+            slot.to_string(),
+            CachedLabel {
+                text: text.to_string(),
+                width: w,
+                height: h,
+                font_bits,
+                bind_group,
+            },
+        );
+    }
+
+    pub fn render(&mut self, state: &SceneRenderState<'_>) -> Result<(), String> {
+        let screen_w = self.config.width as f32;
+        let screen_h = self.config.height as f32;
+
+        // Smooth palette transition when switching tracks.
+        for c in 0..3 {
+            self.current_primary[c] += (self.target_primary[c] - self.current_primary[c]) * 0.12;
+            self.current_secondary[c] +=
+                (self.target_secondary[c] - self.current_secondary[c]) * 0.12;
+        }
+
         let mut packed = [[0.0f32; 4]; 16];
-        for i in 0..16 {
-            packed[i] = [
-                bands[i * 4],
-                bands[i * 4 + 1],
-                bands[i * 4 + 2],
-                bands[i * 4 + 3],
+        for (i, slot) in packed.iter_mut().enumerate() {
+            *slot = [
+                state.bands[i * 4],
+                state.bands[i * 4 + 1],
+                state.bands[i * 4 + 2],
+                state.bands[i * 4 + 3],
             ];
         }
 
-        let uniforms = ShaderUniforms {
-            resolution: [self.config.width as f32, self.config.height as f32],
-            time: time_secs,
-            rms,
-            bands: packed,
+        // Collect UI draw batches: (instances, optional_label_key)
+        let mut solid_instances: Vec<UiInstance> = Vec::new();
+        let mut label_draws: Vec<(String, UiInstance)> = Vec::new();
+        let mut radial_widget: Option<&WidgetConfig> = None;
+
+        let mut sorted_indices: Vec<usize> = (0..state.profile.widgets.len()).collect();
+        sorted_indices.sort_by_key(|&i| state.profile.widgets[i].z_index);
+
+        let accent = self.current_primary;
+        let accent_hi = self.current_secondary;
+
+        // Pre-prepare Edit Mode banner label if active.
+        if state.edit_mode {
+            let banner_w = 560.0f32.min(screen_w - 40.0);
+            let banner_left = (screen_w - banner_w) * 0.5;
+            solid_instances.push(UiInstance {
+                rect: [banner_left, 16.0, banner_w, 36.0],
+                color: [0.06, 0.08, 0.13, 0.85],
+                border_color: [accent[0], accent[1], accent[2], 0.85],
+                params: [18.0, 1.5, 0.0, 0.0],
+            });
+            self.ensure_label_bind_group(
+                "edit_banner",
+                "EDIT MODE  •  Drag widgets, resize corner, or click Controls  •  Ctrl+Shift+E / Esc to Lock",
+                LabelSpec {
+                    width: banner_w as u32,
+                    height: 26,
+                    font_size: 14.0,
+                    bold: true,
+                    color_rgba: [255, 255, 255, 255],
+                    centered: true,
+                },
+            );
+            label_draws.push((
+                "edit_banner".to_string(),
+                UiInstance {
+                    rect: [banner_left, 23.0, banner_w, 26.0],
+                    color: [0.95, 0.98, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    params: [0.0, 0.0, 1.0, 0.0],
+                },
+            ));
+
+            if state.snap_guides.vertical_center {
+                solid_instances.push(UiInstance {
+                    rect: [screen_w * 0.5 - 1.0, 0.0, 2.0, screen_h],
+                    color: [accent[0], accent[1], accent[2], 0.45],
+                    border_color: [0.0; 4],
+                    params: [0.0, 0.0, 0.0, 0.0],
+                });
+            }
+            if state.snap_guides.horizontal_center {
+                solid_instances.push(UiInstance {
+                    rect: [0.0, screen_h * 0.5 - 1.0, screen_w, 2.0],
+                    color: [accent[0], accent[1], accent[2], 0.45],
+                    border_color: [0.0; 4],
+                    params: [0.0, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+
+        for idx in sorted_indices {
+            let widget = &state.profile.widgets[idx];
+            if !widget.visible {
+                continue;
+            }
+            let rect = PixelRect::from_normalized(widget.bounds, screen_w, screen_h);
+
+            match widget.kind {
+                WidgetKind::Visualizer => {
+                    radial_widget = Some(widget);
+                }
+                WidgetKind::PlaybackControls => {
+                    let layout = controls_layout(rect);
+                    let glass_a = widget.style.glass_opacity.clamp(0.15, 0.92);
+                    // Frosted dark glass card.
+                    solid_instances.push(UiInstance {
+                        rect: [rect.left, rect.top, rect.width(), rect.height()],
+                        color: [0.05, 0.07, 0.11, glass_a],
+                        border_color: [1.0, 1.0, 1.0, 0.16],
+                        params: [18.0, 1.2, 0.0, 0.0],
+                    });
+
+                    // Track title & artist text.
+                    let display_title = if state.track_title.is_empty() {
+                        "No Active Media Session".to_string()
+                    } else if state.track_artist.is_empty() {
+                        state.track_title.to_string()
+                    } else {
+                        format!("{} — {}", state.track_artist, state.track_title)
+                    };
+                    self.ensure_label_bind_group(
+                        "track_title",
+                        &display_title,
+                        LabelSpec {
+                            width: layout.title_area.width() as u32,
+                            height: layout.title_area.height() as u32,
+                            font_size: 15.0,
+                            bold: true,
+                            color_rgba: [255, 255, 255, 255],
+                            centered: false,
+                        },
+                    );
+                    label_draws.push((
+                        "track_title".to_string(),
+                        UiInstance {
+                            rect: [
+                                layout.title_area.left,
+                                layout.title_area.top,
+                                layout.title_area.width(),
+                                layout.title_area.height(),
+                            ],
+                            color: [0.95, 0.97, 1.0, 0.96],
+                            border_color: [0.0; 4],
+                            params: [0.0, 0.0, 1.0, 0.0],
+                        },
+                    ));
+
+                    // Timer text.
+                    if widget.style.show_timer {
+                        self.ensure_label_bind_group(
+                            "timer",
+                            state.timer_text,
+                            LabelSpec {
+                                width: layout.timer_area.width() as u32,
+                                height: layout.timer_area.height() as u32,
+                                font_size: 13.0,
+                                bold: false,
+                                color_rgba: [255, 255, 255, 255],
+                                centered: true,
+                            },
+                        );
+                        label_draws.push((
+                            "timer".to_string(),
+                            UiInstance {
+                                rect: [
+                                    layout.timer_area.left,
+                                    layout.timer_area.top + 1.0,
+                                    layout.timer_area.width(),
+                                    layout.timer_area.height(),
+                                ],
+                                color: [0.76, 0.84, 0.92, 0.88],
+                                border_color: [0.0; 4],
+                                params: [0.0, 0.0, 1.0, 0.0],
+                            },
+                        ));
+                    }
+
+                    // Progress bar.
+                    if widget.style.show_progress_bar {
+                        let pb = layout.progress_bar;
+                        solid_instances.push(UiInstance {
+                            rect: [pb.left, pb.top, pb.width(), pb.height()],
+                            color: [1.0, 1.0, 1.0, 0.14],
+                            border_color: [0.0; 4],
+                            params: [3.0, 0.0, 0.0, 0.0],
+                        });
+                        let progress = if state.duration_ms > 0 {
+                            (state.position_ms as f32 / state.duration_ms as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let fill_w = (pb.width() * progress).max(4.0);
+                        solid_instances.push(UiInstance {
+                            rect: [pb.left, pb.top, fill_w, pb.height()],
+                            color: [accent[0], accent[1], accent[2], 0.95],
+                            border_color: [0.0; 4],
+                            params: [3.0, 0.0, 0.0, 0.0],
+                        });
+                    }
+
+                    // Transport buttons (Prev, Play/Pause, Next).
+                    let prev_hover = state.hovered_control == Some(ControlButton::Previous);
+                    let play_hover = state.hovered_control == Some(ControlButton::PlayPause);
+                    let next_hover = state.hovered_control == Some(ControlButton::Next);
+
+                    solid_instances.push(UiInstance {
+                        rect: [
+                            layout.prev_btn.left,
+                            layout.prev_btn.top,
+                            layout.prev_btn.width(),
+                            layout.prev_btn.height(),
+                        ],
+                        color: if prev_hover {
+                            [accent_hi[0], accent_hi[1], accent_hi[2], 1.0]
+                        } else {
+                            [0.88, 0.92, 0.98, 0.85]
+                        },
+                        border_color: [0.0; 4],
+                        params: [0.0, 0.0, 4.0, 0.0],
+                    });
+
+                    // Play/Pause pill backdrop + icon.
+                    solid_instances.push(UiInstance {
+                        rect: [
+                            layout.play_btn.left,
+                            layout.play_btn.top,
+                            layout.play_btn.width(),
+                            layout.play_btn.height(),
+                        ],
+                        color: if play_hover {
+                            [accent[0], accent[1], accent[2], 0.35]
+                        } else {
+                            [1.0, 1.0, 1.0, 0.12]
+                        },
+                        border_color: [accent[0], accent[1], accent[2], 0.55],
+                        params: [17.0, 1.0, 0.0, 0.0],
+                    });
+                    solid_instances.push(UiInstance {
+                        rect: [
+                            layout.play_btn.left + 4.0,
+                            layout.play_btn.top + 4.0,
+                            layout.play_btn.width() - 8.0,
+                            layout.play_btn.height() - 8.0,
+                        ],
+                        color: [0.97, 0.99, 1.0, 1.0],
+                        border_color: [0.0; 4],
+                        params: [0.0, 0.0, if state.is_playing { 3.0 } else { 2.0 }, 0.0],
+                    });
+
+                    solid_instances.push(UiInstance {
+                        rect: [
+                            layout.next_btn.left,
+                            layout.next_btn.top,
+                            layout.next_btn.width(),
+                            layout.next_btn.height(),
+                        ],
+                        color: if next_hover {
+                            [accent_hi[0], accent_hi[1], accent_hi[2], 1.0]
+                        } else {
+                            [0.88, 0.92, 0.98, 0.85]
+                        },
+                        border_color: [0.0; 4],
+                        params: [0.0, 0.0, 5.0, 0.0],
+                    });
+                }
+                WidgetKind::ClockInfo => {
+                    let cw = rect.width().max(80.0);
+                    let ch = rect.height().max(40.0);
+                    self.ensure_label_bind_group(
+                        "clock",
+                        state.clock_text,
+                        LabelSpec {
+                            width: cw as u32,
+                            height: ch as u32,
+                            font_size: (ch * 0.58).clamp(22.0, 48.0),
+                            bold: false,
+                            color_rgba: [255, 255, 255, 255],
+                            centered: true,
+                        },
+                    );
+                    label_draws.push((
+                        "clock".to_string(),
+                        UiInstance {
+                            rect: [rect.left, rect.top, cw, ch],
+                            color: [0.92, 0.96, 1.0, 0.92],
+                            border_color: [0.0; 4],
+                            params: [0.0, 0.0, 1.0, 0.0],
+                        },
+                    ));
+                }
+            }
+
+            // Edit mode selection frame + corner resize handle.
+            if state.edit_mode {
+                let is_sel = state.selected_widget == Some(idx);
+                solid_instances.push(UiInstance {
+                    rect: [rect.left, rect.top, rect.width(), rect.height()],
+                    color: [accent[0], accent[1], accent[2], if is_sel { 0.12 } else { 0.04 }],
+                    border_color: [
+                        accent[0],
+                        accent[1],
+                        accent[2],
+                        if is_sel { 0.95 } else { 0.45 },
+                    ],
+                    params: [12.0, if is_sel { 2.0 } else { 1.2 }, 0.0, 0.0],
+                });
+                solid_instances.push(UiInstance {
+                    rect: [rect.right - 14.0, rect.bottom - 14.0, 14.0, 14.0],
+                    color: [accent_hi[0], accent_hi[1], accent_hi[2], 0.95],
+                    border_color: [0.04, 0.06, 0.10, 1.0],
+                    params: [4.0, 1.0, 0.0, 0.0],
+                });
+            }
+        }
+
+        // Update radial uniforms if Visualizer widget is visible.
+        let has_radial = if let Some(vis) = radial_widget {
+            let r = PixelRect::from_normalized(vis.bounds, screen_w, screen_h);
+            let half = (r.width().min(r.height()) * 0.5).max(40.0);
+            let (p_col, s_col) = match vis.style.palette_mode {
+                PaletteMode::AlbumArt => (self.current_primary, self.current_secondary),
+                PaletteMode::Custom => (vis.style.primary_color, vis.style.secondary_color),
+            };
+            let uniforms = RadialUniforms {
+                screen_size: [screen_w, screen_h],
+                widget_center: [r.center_x(), r.center_y()],
+                widget_half_size: half,
+                inner_radius_ratio: vis.style.inner_radius_ratio,
+                sensitivity: vis.style.sensitivity,
+                glow_intensity: vis.style.glow_intensity,
+                primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
+                secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
+                rms: state.rms,
+                spin_angle: if vis.style.spin_album_art {
+                    state.spin_angle
+                } else {
+                    0.0
+                },
+                has_album_art: if self.has_album_art && vis.style.show_album_art {
+                    1.0
+                } else {
+                    0.0
+                },
+                _pad: 0.0,
+                bands: packed,
+            };
+            self.queue
+                .write_buffer(&self.radial_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            true
+        } else {
+            false
+        };
+
+        let ui_uniforms = UiUniforms {
+            screen_size: [screen_w, screen_h],
+            _pad: [0.0; 2],
         };
         self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            .write_buffer(&self.ui_uniform_buf, 0, bytemuck::bytes_of(&ui_uniforms));
+
+        // Build unified instance buffer: [solid_instances..., label_instances...]
+        let solid_count = solid_instances.len() as u32;
+        let mut all_instances = solid_instances;
+        let mut label_ranges: Vec<(String, u32)> = Vec::with_capacity(label_draws.len());
+        for (key, inst) in label_draws {
+            let start = all_instances.len() as u32;
+            all_instances.push(inst);
+            label_ranges.push((key, start));
+        }
+
+        let instance_buf = if !all_instances.is_empty() {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("ui-instances"),
+                        contents: bytemuck::cast_slice(&all_instances),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -242,16 +1055,15 @@ impl VisualizerRenderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("radial-encoder"),
+                label: Some("scene-encoder"),
             });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("radial-pass"),
+                label: Some("scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -266,13 +1078,127 @@ impl VisualizerRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+
+            if has_radial {
+                pass.set_pipeline(&self.radial_pipeline);
+                pass.set_bind_group(0, &self.radial_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            if let Some(ref buf) = instance_buf {
+                pass.set_pipeline(&self.ui_pipeline);
+                pass.set_bind_group(0, &self.ui_uniform_bind_group, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+
+                if solid_count > 0 {
+                    pass.set_bind_group(1, &self.dummy_label_bind_group, &[]);
+                    pass.draw(0..6, 0..solid_count);
+                }
+
+                for (key, inst_idx) in &label_ranges {
+                    if let Some(cached) = self.label_cache.get(key) {
+                        pass.set_bind_group(1, &cached.bind_group, &[]);
+                        pass.draw(0..6, *inst_idx..(*inst_idx + 1));
+                    }
+                }
+            }
         }
 
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         Ok(())
     }
+}
+
+fn create_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    label: &str,
+) -> wgpu::Texture {
+    let size = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * size.width),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
+    tex
+}
+
+fn create_radial_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    art_tex: &wgpu::Texture,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let view = art_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("radial-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn create_tex_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    tex: &wgpu::Texture,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ui-tex-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }

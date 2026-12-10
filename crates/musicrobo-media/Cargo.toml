@@ -8,4 +8,5 @@ license.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
     "Media_Control",
+    "Storage_Streams",
 ] }

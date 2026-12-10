@@ -1,10 +1,11 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource};
+use musicrobo_core::{SnapGuides, WidgetProfile};
 use musicrobo_media::query_smtc_sessions;
 use musicrobo_platform::{
     apply_click_through_topmost_test, attach_behind_desktop_icons, find_pids_by_name,
     has_no_redirection_bitmap, inspect_desktop_hierarchy, is_foreground_fullscreen,
 };
-use musicrobo_render::VisualizerRenderer;
+use musicrobo_render::{SceneRenderState, VisualizerSceneRenderer};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -270,7 +271,8 @@ fn run_probe_audio(cli: &CliArgs) -> Result<(), String> {
 struct OverlayApp {
     cli: CliArgs,
     window: Option<Arc<Window>>,
-    renderer: Option<VisualizerRenderer>,
+    renderer: Option<VisualizerSceneRenderer>,
+    profile: WidgetProfile,
     capture: AudioCaptureHandle,
     start_time: Instant,
     last_fullscreen_check: Instant,
@@ -306,7 +308,7 @@ impl ApplicationHandler for OverlayApp {
                 .expect("Failed to create overlay window"),
         );
 
-        let renderer = VisualizerRenderer::new(Arc::clone(&window))
+        let renderer = VisualizerSceneRenderer::new(Arc::clone(&window))
             .expect("Failed to initialize wgpu DxgiFromVisual renderer");
         println!(
             "Initialized wgpu backend={:?}, alpha_mode={:?}",
@@ -357,7 +359,24 @@ impl ApplicationHandler for OverlayApp {
                 {
                     let snap = self.capture.snapshot();
                     let t = self.start_time.elapsed().as_secs_f32();
-                    if let Err(e) = renderer.render(t, snap.rms, &snap.bands) {
+                    let scene = SceneRenderState {
+                        profile: &self.profile,
+                        bands: &snap.bands,
+                        rms: snap.rms,
+                        is_playing: !snap.is_silent,
+                        track_title: "Phase 0 PoC",
+                        track_artist: "Musicrobo",
+                        position_ms: 0,
+                        duration_ms: 0,
+                        timer_text: "00:00 / 00:00",
+                        clock_text: "00:00",
+                        spin_angle: t * 0.25,
+                        edit_mode: false,
+                        selected_widget: None,
+                        hovered_control: None,
+                        snap_guides: SnapGuides::default(),
+                    };
+                    if let Err(e) = renderer.render(&scene) {
                         eprintln!("Render error: {e}");
                     }
                 }
@@ -416,6 +435,7 @@ fn run_overlay(cli: &CliArgs) -> Result<(), String> {
         },
         window: None,
         renderer: None,
+        profile: WidgetProfile::default_cosmic_clarity(),
         capture,
         start_time: Instant::now(),
         last_fullscreen_check: Instant::now(),
