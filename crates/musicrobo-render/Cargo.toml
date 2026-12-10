@@ -10,10 +10,12 @@ cosmic-text = { workspace = true }
 fdsm = { workspace = true }
 fdsm-ttf-parser = { workspace = true }
 image = { workspace = true }
+kurbo = { workspace = true }
 musicrobo-core = { path = "../musicrobo-core" }
 musicrobo-lyrics = { path = "../musicrobo-lyrics" }
 nalgebra = { workspace = true }
 pollster = { workspace = true }
 ttf-parser = { workspace = true }
+usvg = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }

@@ -1,17 +1,20 @@
 pub mod msdf;
 pub mod palette;
+pub mod shape;
 pub mod text;
 
 use bytemuck::{Pod, Zeroable};
 use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas};
 use musicrobo_core::{
-    PaletteMode, PixelRect, SnapGuides, WidgetConfig, WidgetKind, WidgetProfile,
+    CustomShapeDef, PaletteMode, PixelRect, ShapeMode, SnapGuides, WidgetConfig, WidgetKind,
+    WidgetProfile,
 };
 use musicrobo_lyrics::planner::{
     KineticPhraseLayout, WordTier, active_line_at, evaluate_word_motion, plan_kinetic_phrase,
 };
 use musicrobo_lyrics::{LyricsTrack, parse_elrc_or_lrc};
 use palette::{DecodedAlbumArt, decode_album_art_and_palette};
+use shape::{SHAPE_SAMPLE_COUNT, ShapeSampleSet};
 use std::collections::HashMap;
 use std::sync::Arc;
 use text::{LabelSpec, TextRasterizer};
@@ -34,6 +37,28 @@ struct RadialUniforms {
     has_album_art: f32,
     _pad: f32,
     bands: [[f32; 4]; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShapeUniforms {
+    screen_size: [f32; 2],
+    widget_center: [f32; 2],
+    widget_scale: [f32; 2],
+    sensitivity: f32,
+    glow_intensity: f32,
+    primary_color: [f32; 4],
+    secondary_color: [f32; 4],
+    rms: f32,
+    spin_angle: f32,
+    has_album_art: f32,
+    show_center_art: f32,
+    is_closed: f32,
+    show_contour: f32,
+    is_linear_wave: f32,
+    _pad: f32,
+    bands: [[f32; 4]; 16],
+    samples: [[f32; 4]; SHAPE_SAMPLE_COUNT],
 }
 
 #[repr(C)]
@@ -279,6 +304,12 @@ struct CachedLabel {
     bind_group: wgpu::BindGroup,
 }
 
+struct CachedShape {
+    mode: ShapeMode,
+    custom: CustomShapeDef,
+    sample_set: ShapeSampleSet,
+}
+
 /// Unified single-device `wgpu` renderer for modular desktop widgets.
 pub struct VisualizerSceneRenderer {
     surface: wgpu::Surface<'static>,
@@ -292,6 +323,10 @@ pub struct VisualizerSceneRenderer {
     radial_uniform_buf: wgpu::Buffer,
     radial_bind_layout: wgpu::BindGroupLayout,
     radial_bind_group: wgpu::BindGroup,
+    shape_pipeline: wgpu::RenderPipeline,
+    shape_uniform_buf: wgpu::Buffer,
+    shape_bind_group: wgpu::BindGroup,
+    cached_shape: Option<CachedShape>,
     album_sampler: wgpu::Sampler,
     has_album_art: bool,
     target_primary: [f32; 3],
@@ -503,6 +538,75 @@ impl VisualizerSceneRenderer {
             cache: None,
         });
 
+        let initial_shape_samples =
+            ShapeSampleSet::from_style(ShapeMode::LinearWave, &CustomShapeDef::default())
+                .expect("builtin linear wave must succeed");
+        let initial_shape = ShapeUniforms {
+            screen_size: [width as f32, height as f32],
+            widget_center: [width as f32 * 0.5, height as f32 * 0.47],
+            widget_scale: [160.0, 160.0],
+            sensitivity: 1.25,
+            glow_intensity: 0.75,
+            primary_color: [default_primary[0], default_primary[1], default_primary[2], 1.0],
+            secondary_color: [
+                default_secondary[0],
+                default_secondary[1],
+                default_secondary[2],
+                1.0,
+            ],
+            rms: 0.0,
+            spin_angle: 0.0,
+            has_album_art: 0.0,
+            show_center_art: 0.0,
+            is_closed: 0.0,
+            show_contour: 1.0,
+            is_linear_wave: 1.0,
+            _pad: 0.0,
+            bands: [[0.0; 4]; 16],
+            samples: initial_shape_samples.samples,
+        };
+        let shape_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shape-uniforms"),
+            contents: bytemuck::bytes_of(&initial_shape),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shape_bind_group = create_radial_bind_group(
+            &device,
+            &radial_bind_layout,
+            &shape_uniform_buf,
+            &placeholder_art,
+            &album_sampler,
+        );
+        let shape_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shape-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shape.wgsl").into()),
+        });
+        let shape_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shape-pipeline"),
+            layout: Some(&radial_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shape_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shape_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // --- UI & Label Pipeline ---
         let ui_uniforms = UiUniforms {
             screen_size: [width as f32, height as f32],
@@ -673,6 +777,10 @@ impl VisualizerSceneRenderer {
             radial_uniform_buf,
             radial_bind_layout,
             radial_bind_group,
+            shape_pipeline,
+            shape_uniform_buf,
+            shape_bind_group,
+            cached_shape: None,
             album_sampler,
             has_album_art: false,
             target_primary: default_primary,
@@ -739,6 +847,13 @@ impl VisualizerSceneRenderer {
                     &self.device,
                     &self.radial_bind_layout,
                     &self.radial_uniform_buf,
+                    &tex,
+                    &self.album_sampler,
+                );
+                self.shape_bind_group = create_radial_bind_group(
+                    &self.device,
+                    &self.radial_bind_layout,
+                    &self.shape_uniform_buf,
                     &tex,
                     &self.album_sampler,
                 );
@@ -1234,43 +1349,106 @@ impl VisualizerSceneRenderer {
             }
         }
 
-        // Update radial uniforms if Visualizer widget is visible.
-        let has_radial = if let Some(vis) = radial_widget {
+        // Update radial or custom-shape uniforms if Visualizer widget is visible.
+        let mut has_radial = false;
+        let mut has_shape = false;
+        if let Some(vis) = radial_widget {
             let r = PixelRect::from_normalized(vis.bounds, screen_w, screen_h);
-            let half = (r.width().min(r.height()) * 0.5).max(40.0);
             let (p_col, s_col) = match vis.style.palette_mode {
                 PaletteMode::AlbumArt => (self.current_primary, self.current_secondary),
                 PaletteMode::Custom => (vis.style.primary_color, vis.style.secondary_color),
             };
-            let uniforms = RadialUniforms {
-                screen_size: [screen_w, screen_h],
-                widget_center: [r.center_x(), r.center_y()],
-                widget_half_size: half,
-                inner_radius_ratio: vis.style.inner_radius_ratio,
-                sensitivity: vis.style.sensitivity,
-                glow_intensity: vis.style.glow_intensity,
-                primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
-                secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
-                rms: state.rms,
-                spin_angle: if vis.style.spin_album_art {
-                    state.spin_angle
-                } else {
-                    0.0
-                },
-                has_album_art: if self.has_album_art && vis.style.show_album_art {
-                    1.0
-                } else {
-                    0.0
-                },
-                _pad: 0.0,
-                bands: packed,
+            let spin = if vis.style.spin_album_art {
+                state.spin_angle
+            } else {
+                0.0
             };
-            self.queue
-                .write_buffer(&self.radial_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-            true
-        } else {
-            false
-        };
+
+            if vis.style.shape_mode == ShapeMode::RadialCircle {
+                let half = (r.width().min(r.height()) * 0.5).max(40.0);
+                let uniforms = RadialUniforms {
+                    screen_size: [screen_w, screen_h],
+                    widget_center: [r.center_x(), r.center_y()],
+                    widget_half_size: half,
+                    inner_radius_ratio: vis.style.inner_radius_ratio,
+                    sensitivity: vis.style.sensitivity,
+                    glow_intensity: vis.style.glow_intensity,
+                    primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
+                    secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
+                    rms: state.rms,
+                    spin_angle: spin,
+                    has_album_art: if self.has_album_art && vis.style.show_album_art {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    _pad: 0.0,
+                    bands: packed,
+                };
+                self.queue
+                    .write_buffer(&self.radial_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+                has_radial = true;
+            } else {
+                let cache_hit = self.cached_shape.as_ref().is_some_and(|c| {
+                    c.mode == vis.style.shape_mode && c.custom == vis.style.custom_shape
+                });
+                if !cache_hit {
+                    let sample_set = match ShapeSampleSet::from_style(
+                        vis.style.shape_mode,
+                        &vis.style.custom_shape,
+                    ) {
+                        Ok(set) => set,
+                        Err(_) => ShapeSampleSet::from_style(
+                            ShapeMode::RadialCircle,
+                            &vis.style.custom_shape,
+                        )
+                        .expect("circle shape fallback must succeed"),
+                    };
+                    self.cached_shape = Some(CachedShape {
+                        mode: vis.style.shape_mode,
+                        custom: vis.style.custom_shape.clone(),
+                        sample_set,
+                    });
+                }
+
+                let sample_set = &self
+                    .cached_shape
+                    .as_ref()
+                    .expect("cached_shape populated above")
+                    .sample_set;
+
+                let half_min = (r.width().min(r.height()) * 0.5).max(40.0);
+                let scale = if sample_set.is_linear_wave {
+                    [(r.width() * 0.5).max(80.0), (r.height() * 0.5).max(40.0)]
+                } else {
+                    [half_min, half_min]
+                };
+
+                let show_center_art = vis.style.show_album_art && !sample_set.is_linear_wave;
+                let uniforms = ShapeUniforms {
+                    screen_size: [screen_w, screen_h],
+                    widget_center: [r.center_x(), r.center_y()],
+                    widget_scale: scale,
+                    sensitivity: vis.style.sensitivity,
+                    glow_intensity: vis.style.glow_intensity,
+                    primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
+                    secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
+                    rms: state.rms,
+                    spin_angle: spin,
+                    has_album_art: if self.has_album_art { 1.0 } else { 0.0 },
+                    show_center_art: if show_center_art { 1.0 } else { 0.0 },
+                    is_closed: if sample_set.closed { 1.0 } else { 0.0 },
+                    show_contour: if sample_set.show_contour { 1.0 } else { 0.0 },
+                    is_linear_wave: if sample_set.is_linear_wave { 1.0 } else { 0.0 },
+                    _pad: 0.0,
+                    bands: packed,
+                    samples: sample_set.samples,
+                };
+                self.queue
+                    .write_buffer(&self.shape_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+                has_shape = true;
+            }
+        }
 
         let ui_uniforms = UiUniforms {
             screen_size: [screen_w, screen_h],
@@ -1372,6 +1550,11 @@ impl VisualizerSceneRenderer {
             if has_radial {
                 pass.set_pipeline(&self.radial_pipeline);
                 pass.set_bind_group(0, &self.radial_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if has_shape {
+                pass.set_pipeline(&self.shape_pipeline);
+                pass.set_bind_group(0, &self.shape_bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
 

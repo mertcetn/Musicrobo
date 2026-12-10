@@ -19,6 +19,59 @@ pub enum PaletteMode {
     Custom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeMode {
+    #[default]
+    RadialCircle,
+    LinearWave,
+    StarPolygon,
+    Heart,
+    Hexagon,
+    CustomSvg,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomShapeDef {
+    pub name: String,
+    /// SVG `<path d="...">` string or full `<svg>...</svg>` document.
+    pub svg_path_or_doc: String,
+    /// Optional interactive spline anchor points `[[x, y], ...]` in `[0.0, 1.0]` canvas space.
+    pub control_points: Vec<[f32; 2]>,
+    pub closed: bool,
+    pub show_contour: bool,
+}
+
+impl Default for CustomShapeDef {
+    fn default() -> Self {
+        Self {
+            name: "Custom Wave".to_string(),
+            svg_path_or_doc:
+                "M 0.12 0.52 C 0.28 0.20, 0.44 0.80, 0.50 0.50 C 0.56 0.20, 0.72 0.80, 0.88 0.48"
+                    .to_string(),
+            control_points: vec![
+                [0.12, 0.52],
+                [0.31, 0.30],
+                [0.50, 0.50],
+                [0.69, 0.70],
+                [0.88, 0.48],
+            ],
+            closed: false,
+            show_contour: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", content = "process", rename_all = "snake_case")]
+pub enum AudioSourcePreference {
+    #[default]
+    AutoActiveSmtc,
+    SystemDefault,
+    ProcessName(String),
+}
+
 /// Center-anchored normalized rectangle relative to the target monitor `[0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedRect {
@@ -46,6 +99,8 @@ pub struct WidgetStyle {
     pub lyrics_font_size: f32,
     pub lyrics_emphasis_scale: f32,
     pub lyrics_offset_ms: i64,
+    pub shape_mode: ShapeMode,
+    pub custom_shape: CustomShapeDef,
 }
 
 impl Default for WidgetStyle {
@@ -66,6 +121,8 @@ impl Default for WidgetStyle {
             lyrics_font_size: 26.0,
             lyrics_emphasis_scale: 1.78,
             lyrics_offset_ms: 0,
+            shape_mode: ShapeMode::RadialCircle,
+            custom_shape: CustomShapeDef::default(),
         }
     }
 }
@@ -85,16 +142,96 @@ pub struct WidgetConfig {
 pub struct WidgetProfile {
     pub version: u32,
     pub profile_name: String,
+    #[serde(default)]
+    pub audio_source: AudioSourcePreference,
     pub widgets: Vec<WidgetConfig>,
 }
 
 impl WidgetProfile {
+    /// Lists the built-in curated aesthetic presets available in Studio.
+    pub fn preset_names() -> &'static [&'static str] {
+        &[
+            "Cosmic Clarity",
+            "Neon Heartbeat",
+            "Starlight Pulse",
+            "Minimal Wave",
+        ]
+    }
+
+    /// Builds one of the built-in curated presets by display name.
+    pub fn preset_by_name(name: &str) -> Option<Self> {
+        match name {
+            "Cosmic Clarity" => Some(Self::default_cosmic_clarity()),
+            "Neon Heartbeat" => {
+                let mut profile = Self::default_cosmic_clarity();
+                profile.profile_name = "Neon Heartbeat".to_string();
+                if let Some(vis) = profile
+                    .widgets
+                    .iter_mut()
+                    .find(|w| w.kind == WidgetKind::Visualizer)
+                {
+                    vis.style.shape_mode = ShapeMode::Heart;
+                    vis.style.palette_mode = PaletteMode::Custom;
+                    vis.style.primary_color = [1.0, 0.24, 0.56];
+                    vis.style.secondary_color = [0.26, 0.92, 1.0];
+                    vis.style.glow_intensity = 0.96;
+                    vis.style.sensitivity = 1.35;
+                    vis.style.show_album_art = true;
+                    vis.style.spin_album_art = false;
+                }
+                Some(profile)
+            }
+            "Starlight Pulse" => {
+                let mut profile = Self::default_cosmic_clarity();
+                profile.profile_name = "Starlight Pulse".to_string();
+                if let Some(vis) = profile
+                    .widgets
+                    .iter_mut()
+                    .find(|w| w.kind == WidgetKind::Visualizer)
+                {
+                    vis.style.shape_mode = ShapeMode::StarPolygon;
+                    vis.style.palette_mode = PaletteMode::Custom;
+                    vis.style.primary_color = [0.98, 0.78, 0.26];
+                    vis.style.secondary_color = [0.58, 0.42, 1.0];
+                    vis.style.bar_count = 64;
+                    vis.style.glow_intensity = 0.90;
+                }
+                Some(profile)
+            }
+            "Minimal Wave" => {
+                let mut profile = Self::default_cosmic_clarity();
+                profile.profile_name = "Minimal Wave".to_string();
+                if let Some(vis) = profile
+                    .widgets
+                    .iter_mut()
+                    .find(|w| w.kind == WidgetKind::Visualizer)
+                {
+                    vis.bounds = NormalizedRect {
+                        x: 0.50,
+                        y: 0.68,
+                        width: 0.56,
+                        height: 0.24,
+                    };
+                    vis.style.shape_mode = ShapeMode::LinearWave;
+                    vis.style.palette_mode = PaletteMode::Custom;
+                    vis.style.primary_color = [0.22, 0.86, 0.96];
+                    vis.style.secondary_color = [0.92, 0.97, 1.0];
+                    vis.style.show_album_art = false;
+                    vis.style.glow_intensity = 0.65;
+                }
+                Some(profile)
+            }
+            _ => None,
+        }
+    }
+
     /// Default layout inspired by the Cosmic Clarity desktop aesthetic:
     /// center radial visualizer with album art, bottom glass controls, top-left clock.
     pub fn default_cosmic_clarity() -> Self {
         Self {
             version: 1,
             profile_name: "Cosmic Clarity".to_string(),
+            audio_source: AudioSourcePreference::AutoActiveSmtc,
             widgets: vec![
                 WidgetConfig {
                     id: "vis-main".to_string(),
@@ -217,5 +354,47 @@ mod tests {
         let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
         assert_eq!(profile, decoded);
         assert_eq!(decoded.widgets.len(), 4);
+    }
+
+    #[test]
+    fn legacy_profile_without_shape_or_audio_source_deserializes() {
+        let legacy_json = r#"{
+            "version": 1,
+            "profile_name": "Legacy",
+            "widgets": [
+                {
+                    "id": "vis-main",
+                    "kind": "visualizer",
+                    "bounds": { "x": 0.5, "y": 0.5, "width": 0.3, "height": 0.5 },
+                    "z_index": 1,
+                    "visible": true,
+                    "style": {
+                        "bar_count": 64
+                    }
+                },
+                {
+                    "id": "lyrics-kinetic",
+                    "kind": "kinetic_lyrics",
+                    "bounds": { "x": 0.2, "y": 0.3, "width": 0.3, "height": 0.2 },
+                    "z_index": 2,
+                    "visible": true
+                }
+            ]
+        }"#;
+        let decoded: WidgetProfile = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.audio_source, AudioSourcePreference::AutoActiveSmtc);
+        assert_eq!(decoded.widgets[0].style.shape_mode, ShapeMode::RadialCircle);
+        assert!(decoded.widgets[0].style.custom_shape.show_contour);
+    }
+
+    #[test]
+    fn presets_and_audio_source_roundtrip() {
+        for name in WidgetProfile::preset_names() {
+            let mut preset = WidgetProfile::preset_by_name(name).expect("preset should exist");
+            preset.audio_source = AudioSourcePreference::ProcessName("Spotify.exe".to_string());
+            let json = serde_json::to_string(&preset).unwrap();
+            let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, preset);
+        }
     }
 }

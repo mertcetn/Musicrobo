@@ -35,6 +35,15 @@
 | `fdsm-ttf-parser` | `0.2.0` | `MIT` | `Kyarei/fdsm` | No active RustSec advisories found. | Bridges `ttf-parser` font outlines into `fdsm` shapes. |
 | `ttf-parser` | `0.25.1` | `MIT OR Apache-2.0` | `harfbuzz/ttf-parser` | No active RustSec advisories found (already in `Cargo.lock`). | Safe, zero-allocation OpenType/TrueType outline parser. |
 
+## 1d. Phase 3 Dependency Assessment (2026-12-10)
+
+| Crate / Package | Target Version | License | Maintainer / Source | RustSec Advisory Check (2026-12-10) | Compatibility & Risks |
+|---|---|---|---|---|---|
+| `kurbo` | `0.13.1` | `Apache-2.0 OR MIT` | `linebender/kurbo` | No active RustSec advisories found. | Pure Rust 2D Bezier curve math (`ParamCurveArclen`, `eval`, `deriv`) for custom visualizer paths. |
+| `usvg` | `0.51.0` | `Apache-2.0 OR MIT` | `linebender/resvg` | No active RustSec advisories found. | `default-features = false` disables `text`/`system-fonts`/`fontdb` bloat; parses user `.svg` files into normalized paths. |
+| `tauri` / `tauri-build` | `2.13.0` / `2.8.0` | `Apache-2.0 OR MIT` | `tauri-apps/tauri` | No active RustSec advisories on Tauri v2 core (historical `RUSTSEC-2022-0088/0091` only affected v1; avoid `tauri 3.0.0-alpha`). | On-demand Studio UI only (`studio-ui` binary); zero overhead when closed. |
+| `@tauri-apps/api`, `react`, `vite` | `^2` / `^19` / `^6` | `MIT` | Official npm orgs | Standard frontend build/IPC packages for `apps/studio-ui`; `npm audit` will be run after install. | Bundled into static assets for Tauri v2 WebView2 on Windows. |
+
 ---
 
 ## 2. Technical Reference Summary (2026-12-10)
