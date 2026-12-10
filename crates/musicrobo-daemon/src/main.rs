@@ -560,8 +560,8 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                                 ("", "", false, 0, 0)
                             };
 
-                        if is_playing && !spectrum.is_silent {
-                            self.spin_angle = (self.spin_angle + dt * 0.45) % std::f32::consts::TAU;
+                        if is_playing {
+                            self.spin_angle = (self.spin_angle + dt * 0.65) % std::f32::consts::TAU;
                         }
 
                         let timer_text = if dur_ms > 0 {

@@ -335,15 +335,15 @@ pub fn is_foreground_fullscreen(self_pid: u32) -> bool {
     }
 }
 
-/// Resolves running process IDs whose executable name matches a query (case-insensitive substring,
-/// e.g. `"Spotify.exe"` or `"chrome.exe"`).
+/// Resolves running process IDs matching `query` (e.g. `"Spotify.exe"` or `"MSEdge"`),
+/// preferring exact executable stem matches and ordering root processes (with most descendants) first.
 pub fn find_pids_by_name(query: &str) -> Result<Vec<(u32, String)>, String> {
     let needle = normalize_app_id(query);
     if needle.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut matches = Vec::new();
+    let mut all_procs: Vec<(u32, u32, String)> = Vec::new();
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
             .map_err(|e| format!("CreateToolhelp32Snapshot failed: {e}"))?;
@@ -363,9 +363,7 @@ pub fn find_pids_by_name(query: &str) -> Result<Vec<(u32, String)>, String> {
                 let exe = OsString::from_wide(&entry.szExeFile[..nul])
                     .to_string_lossy()
                     .into_owned();
-                if exe.to_ascii_lowercase().contains(&needle) {
-                    matches.push((entry.th32ProcessID, exe));
-                }
+                all_procs.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;
                 }
@@ -374,7 +372,56 @@ pub fn find_pids_by_name(query: &str) -> Result<Vec<(u32, String)>, String> {
         let _ = windows::Win32::Foundation::CloseHandle(snapshot);
     }
 
-    Ok(matches)
+    Ok(rank_matching_processes(&all_procs, &needle))
+}
+
+fn rank_matching_processes(all_procs: &[(u32, u32, String)], needle: &str) -> Vec<(u32, String)> {
+    use std::collections::{HashMap, HashSet};
+
+    let exact: Vec<(u32, u32, String)> = all_procs
+        .iter()
+        .filter(|(_, _, exe)| normalize_app_id(exe) == needle)
+        .cloned()
+        .collect();
+
+    let candidates = if !exact.is_empty() {
+        exact
+    } else {
+        all_procs
+            .iter()
+            .filter(|(_, _, exe)| normalize_app_id(exe).contains(needle))
+            .cloned()
+            .collect()
+    };
+
+    let pid_set: HashSet<u32> = candidates.iter().map(|(pid, _, _)| *pid).collect();
+    let mut child_counts: HashMap<u32, usize> = HashMap::new();
+    for &(_, parent_pid, _) in &candidates {
+        if pid_set.contains(&parent_pid) {
+            *child_counts.entry(parent_pid).or_insert(0) += 1;
+        }
+    }
+
+    let mut ranked: Vec<(bool, usize, u32, String)> = candidates
+        .into_iter()
+        .map(|(pid, parent_pid, exe)| {
+            let is_root = !pid_set.contains(&parent_pid);
+            let children = child_counts.get(&pid).copied().unwrap_or(0);
+            (is_root, children, pid, exe)
+        })
+        .collect();
+
+    // Roots first, then largest process tree (main browser instance), then lowest PID.
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    ranked
+        .into_iter()
+        .map(|(_, _, pid, exe)| (pid, exe))
+        .collect()
 }
 
 fn normalize_app_id(app_id: &str) -> String {
@@ -449,7 +496,7 @@ pub fn has_no_redirection_bitmap(ex_style: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_app_id;
+    use super::{normalize_app_id, rank_matching_processes};
 
     #[test]
     fn normalizes_win32_and_aumid_names() {
@@ -459,5 +506,19 @@ mod tests {
             "spotify"
         );
         assert_eq!(normalize_app_id(r"C:\Program Files\Google\chrome.exe"), "chrome");
+    }
+
+    #[test]
+    fn prefers_exact_stem_root_with_most_children() {
+        let procs = vec![
+            (14784, 1000, "msedgewebview2.exe".to_string()),
+            (20000, 19840, "msedge.exe".to_string()),
+            (20001, 19840, "msedge.exe".to_string()),
+            (19840, 12844, "msedge.exe".to_string()),
+            (5000, 12844, "msedge.exe".to_string()),
+        ];
+        let ranked = rank_matching_processes(&procs, "msedge");
+        assert_eq!(ranked[0], (19840, "msedge.exe".to_string()));
+        assert!(ranked.iter().all(|(_, exe)| exe == "msedge.exe"));
     }
 }
