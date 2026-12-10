@@ -266,12 +266,12 @@ Musicrobo/
 - [x] **WASAPI Process Loopback PoC:** Verified `ActivateAudioInterfaceAsync` (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) PCM capture and 64-band `realfft` spectrum analysis.
 - [x] **SMTC Timeline Benchmark:** Verified on `MSEdge` — `LastUpdatedTime` can remain static (`raw=3196ms`, staleness `35.7s–45.5s`) between player state changes, confirming local `Position + (UtcNow - LastUpdatedTime) * PlaybackRate` extrapolation is essential.
 
-### Phase 1: Core Renderer & Modular Widget Engine — MVP (3–4 Weeks)
-- [ ] Shared `wgpu` scene graph + JSON widget profile load/save.
-- [ ] **Edit Mode:** Temporarily raise canvas above desktop icons for drag, resize, snap-to-grid, and lock/unlock toggle.
-- [ ] **Core Visualizer Widget:** Radial spectrum + center album art + dominant palette extraction.
-- [ ] **Core Controls Widget:** SMTC-backed Play/Pause/Next/Prev + progress bar.
-- [ ] **Low-GPU Guards:** Silence 0 FPS sleep + fullscreen app auto-pause.
+### Phase 1: Core Renderer & Modular Widget Engine — MVP (Completed on Windows 11)
+- [x] Shared `wgpu` scene graph + JSON widget profile load/save (`musicrobo-core`).
+- [x] **Edit Mode:** Temporarily raise canvas above desktop icons for drag, resize, 16px grid/center snapping, and lock/unlock toggle (`Ctrl+Shift+E` / Tray).
+- [x] **Core Visualizer Widget:** Radial spectrum + spinning center album art + dominant palette extraction.
+- [x] **Core Controls Widget:** SMTC-backed Play/Pause/Next/Prev + seekable progress bar + timer + local clock.
+- [x] **Low-GPU Guards:** Idle clock-only sleep + foreground fullscreen app auto-pause.
 
 ### Phase 2: Kinetic Lyrics Engine (3–4 Weeks)
 - [ ] `LRCLIB` integration (`/api/get`, `/api/search`), local cache, LRC/ELRC/TTML parsers.
