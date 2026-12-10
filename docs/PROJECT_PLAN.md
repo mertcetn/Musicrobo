@@ -273,11 +273,11 @@ Musicrobo/
 - [x] **Core Controls Widget:** SMTC-backed Play/Pause/Next/Prev + seekable progress bar + timer + local clock.
 - [x] **Low-GPU Guards:** Idle clock-only sleep + foreground fullscreen app auto-pause.
 
-### Phase 2: Kinetic Lyrics Engine (3–4 Weeks)
-- [ ] `LRCLIB` integration (`/api/get`, `/api/search`), local cache, LRC/ELRC/TTML parsers.
-- [ ] `cosmic-text` + MSDF glyph atlas pipeline and WGSL spring/glow shaders.
-- [ ] **Editorial Emphasis Layout Planner** (multi-scale word hierarchy + staggered kinetic reveals).
-- [ ] Optional CTC Forced Aligner sidecar for plain-only lyrics.
+### Phase 2: Kinetic Lyrics Engine (Completed on Windows 11)
+- [x] `LRCLIB` integration (`/api/get`, `/api/search`), local cache (`%APPDATA%\Musicrobo\lyrics_cache`), LRC/ELRC/TTML parsers.
+- [x] `cosmic-text` + pure-Rust `fdsm` MSDF glyph atlas pipeline (with background pre-warmer) and WGSL spring/glow shaders.
+- [x] **Editorial Emphasis Layout Planner** (multi-scale word hierarchy + staggered kinetic reveals).
+- [x] Optional CTC Forced Aligner sidecar hook (`%APPDATA%\Musicrobo\aligner\musicrobo-aligner.exe`) for plain-only lyrics.
 
 ### Phase 3: Custom Shape Studio & Tauri v2 Control Center (3–4 Weeks)
 - [ ] On-demand **Tauri v2 (React/TS)** app: System tray menu, preset browser, font/color/sensitivity controls.
