@@ -16,6 +16,15 @@
 **Unresolved Security Uncertainty:**
 - `cargo-audit` is not currently installed in this environment, so full transitive advisory scanning against `Cargo.lock` has not yet been executed locally. Install/run `cargo audit` or inspect `Cargo.lock` once crates are fetched.
 
+## 1b. Phase 1 Dependency Assessment (2026-12-10)
+
+| Crate | Target Version | License | Maintainer / Source | RustSec Advisory Check (2026-12-10) | Compatibility & Risks |
+|---|---|---|---|---|---|
+| `serde` | `1.0` (`1.0.230`) | `MIT OR Apache-2.0` | `serde-rs/serde` | No direct advisory on `serde`. | Standard derive serialization for widget profiles. |
+| `serde_json` | `>=1.0.157` | `MIT OR Apache-2.0` | `serde-rs/json` | **CRITICAL:** Dec 2026 advisories `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659` patched in **`>=1.0.157`**. Pin `1.0.157+`. | Used for local widget profile JSON persistence. |
+| `image` | `0.25.10` | `MIT OR Apache-2.0` | `image-rs/image` | No direct advisory on `0.25.x` (`imageproc` avoided due to `RUSTSEC-2026-0115/116/117`). | Disable default features; enable only `png`, `jpeg`, `bmp`, `webp` to minimize decoder surface. |
+| `cosmic-text` | `0.19.0` | `MIT OR Apache-2.0` | `pop-os/cosmic-text` | No active RustSec advisories found. | Pure Rust text shaping/rasterization (`swash`) for UI timer/track text and future Phase 2 MSDF shaping. |
+
 ---
 
 ## 2. Technical Reference Summary (2026-12-10)

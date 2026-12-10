@@ -1,11 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/musicrobo-core",
     "crates/musicrobo-platform",
     "crates/musicrobo-audio",
     "crates/musicrobo-media",
     "crates/musicrobo-render",
     "crates/musicrobo-poc",
+    "crates/musicrobo-daemon",
 ]
 
 [workspace.package]
@@ -15,8 +17,12 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 pollster = "1.0"
 realfft = "3.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
 wgpu = "31.0"
 windows = "0.101"
 windows-core = "0.101"
