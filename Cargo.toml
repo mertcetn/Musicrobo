@@ -9,6 +9,7 @@ members = [
     "crates/musicrobo-render",
     "crates/musicrobo-poc",
     "crates/musicrobo-daemon",
+    "apps/studio-ui/src-tauri",
 ]
 
 [workspace.package]

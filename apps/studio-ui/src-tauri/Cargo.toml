@@ -1,0 +1,20 @@
+[package]
+name = "musicrobo-studio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "musicrobo-studio"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+musicrobo-core = { path = "../../../crates/musicrobo-core" }
+musicrobo-media = { path = "../../../crates/musicrobo-media" }
+musicrobo-platform = { path = "../../../crates/musicrobo-platform" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2", features = [] }

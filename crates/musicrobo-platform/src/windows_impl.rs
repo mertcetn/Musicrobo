@@ -343,6 +343,34 @@ pub fn find_pids_by_name(query: &str) -> Result<Vec<(u32, String)>, String> {
         return Ok(Vec::new());
     }
 
+    let all_procs = snapshot_all_processes()?;
+    Ok(rank_matching_processes(&all_procs, &needle))
+}
+
+/// Lists deduplicated, case-insensitive sorted executable names currently running on the system.
+pub fn list_running_process_names() -> Result<Vec<String>, String> {
+    use std::collections::BTreeMap;
+
+    let all_procs = snapshot_all_processes()?;
+    let mut by_lower = BTreeMap::<String, String>::new();
+    for (_, _, exe) in all_procs {
+        let trimmed = exe.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("System")
+            || trimmed.eq_ignore_ascii_case("[System Process]")
+            || trimmed.eq_ignore_ascii_case("svchost.exe")
+            || trimmed.eq_ignore_ascii_case("Registry")
+        {
+            continue;
+        }
+        by_lower
+            .entry(trimmed.to_ascii_lowercase())
+            .or_insert_with(|| trimmed.to_string());
+    }
+    Ok(by_lower.into_values().collect())
+}
+
+fn snapshot_all_processes() -> Result<Vec<(u32, u32, String)>, String> {
     let mut all_procs: Vec<(u32, u32, String)> = Vec::new();
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
@@ -371,8 +399,7 @@ pub fn find_pids_by_name(query: &str) -> Result<Vec<(u32, String)>, String> {
         }
         let _ = windows::Win32::Foundation::CloseHandle(snapshot);
     }
-
-    Ok(rank_matching_processes(&all_procs, &needle))
+    Ok(all_procs)
 }
 
 fn rank_matching_processes(all_procs: &[(u32, u32, String)], needle: &str) -> Vec<(u32, String)> {

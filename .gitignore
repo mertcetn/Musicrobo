@@ -3,3 +3,6 @@
 *.pdb
 .DS_Store
 Thumbs.db
+apps/studio-ui/node_modules/
+apps/studio-ui/dist/
+apps/studio-ui/src-tauri/gen/
