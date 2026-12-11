@@ -38,5 +38,9 @@ windows = "0.101"
 windows-core = "0.101"
 winit = "0.30"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
