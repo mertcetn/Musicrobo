@@ -305,7 +305,11 @@ fn apply_monitor_bounds_on_parent(
     insert_after: Option<HWND>,
     use_zorder: bool,
     monitor: &DisplayMonitorInfo,
-) -> Result<(), String> {
+    sub_rect: Option<(i32, i32, u32, u32)>,
+) -> Result<(u32, u32), String> {
+    let (rx, ry, rw, rh) = sub_rect.unwrap_or((0, 0, monitor.width, monitor.height));
+    let w = rw.max(1);
+    let h = rh.max(1);
     unsafe {
         let mut parent_rect = RECT::default();
         let _ = GetWindowRect(parent, &mut parent_rect);
@@ -316,8 +320,8 @@ fn apply_monitor_bounds_on_parent(
             (parent_rect.left, parent_rect.top)
         };
 
-        let local_x = monitor.x - parent_origin.0;
-        let local_y = monitor.y - parent_origin.1;
+        let local_x = (monitor.x + rx) - parent_origin.0;
+        let local_y = (monitor.y + ry) - parent_origin.1;
         let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED;
         if !use_zorder {
             flags |= SWP_NOZORDER;
@@ -327,13 +331,13 @@ fn apply_monitor_bounds_on_parent(
             insert_after,
             local_x,
             local_y,
-            monitor.width.max(1) as i32,
-            monitor.height.max(1) as i32,
+            w as i32,
+            h as i32,
             flags,
         )
         .map_err(|e| format!("SetWindowPos on target monitor '{}' failed: {e}", monitor.id))?;
     }
-    Ok(())
+    Ok((w, h))
 }
 
 /// Attaches a transparent overlay window behind desktop icons (`SHELLDLL_DefView`)
@@ -369,13 +373,13 @@ pub fn attach_behind_desktop_icons_on_monitor(
             SetParent(overlay, Some(progman))
                 .map_err(|e| format!("SetParent(overlay, Progman) failed: {e}"))?;
             let insert_after = hierarchy.shelldll_defview.map(isize_to_hwnd);
-            apply_monitor_bounds_on_parent(overlay, progman, insert_after, true, &monitor)?;
+            apply_monitor_bounds_on_parent(overlay, progman, insert_after, true, &monitor, None)?;
             hierarchy.progman
         } else if let Some(workerw_val) = hierarchy.legacy_sibling_workerw {
             let workerw = isize_to_hwnd(workerw_val);
             SetParent(overlay, Some(workerw))
                 .map_err(|e| format!("SetParent(overlay, WorkerW) failed: {e}"))?;
-            apply_monitor_bounds_on_parent(overlay, workerw, None, false, &monitor)?;
+            apply_monitor_bounds_on_parent(overlay, workerw, None, false, &monitor, None)?;
             workerw_val
         } else {
             return Err("Could not find SHELLDLL_DefView or WorkerW target".to_string());
@@ -399,6 +403,17 @@ pub fn reposition_desktop_overlay(
     target_monitor: Option<&str>,
     edit_mode: bool,
 ) -> Result<(u32, u32), String> {
+    reposition_desktop_overlay_rect(attachment, target_monitor, None, edit_mode)
+}
+
+/// Moves and resizes an existing desktop overlay attachment to a sub-rectangle `(x, y, w, h)`
+/// inside `target_monitor` (or the full monitor when `sub_rect` is `None`).
+pub fn reposition_desktop_overlay_rect(
+    attachment: &mut DesktopAttachment,
+    target_monitor: Option<&str>,
+    sub_rect: Option<(i32, i32, u32, u32)>,
+    edit_mode: bool,
+) -> Result<(u32, u32), String> {
     let monitor = resolve_target_monitor(target_monitor)?;
     let overlay = isize_to_hwnd(attachment.overlay_hwnd);
     let parent = isize_to_hwnd(attachment.parent_hwnd);
@@ -412,17 +427,18 @@ pub fn reposition_desktop_overlay(
         None
     };
 
-    apply_monitor_bounds_on_parent(
+    let (w, h) = apply_monitor_bounds_on_parent(
         overlay,
         parent,
         insert_after,
         attachment.is_raised_desktop,
         &monitor,
+        sub_rect,
     )?;
 
     attachment.monitor_id = monitor.id;
     attachment.monitor_rect = (monitor.x, monitor.y, monitor.width, monitor.height);
-    Ok((monitor.width, monitor.height))
+    Ok((w, h))
 }
 
 /// Applies non-intrusive click-through flags without parenting (useful for side-by-side comparison).

@@ -270,6 +270,7 @@ export const App: React.FC = () => {
                     <span>Frame Rate Cap (GPU Budget)</span>
                     <div className="segmented">
                       {[
+                        { fps: 10, label: '10 FPS (Ultra Low)' },
                         { fps: 30, label: '30 FPS (Eco)' },
                         { fps: 45, label: '45 FPS (Balanced)' },
                         { fps: 60, label: '60 FPS (Smooth)' },
@@ -277,7 +278,7 @@ export const App: React.FC = () => {
                         <button
                           key={opt.fps}
                           type="button"
-                          className={(profile.max_fps ?? 45) === opt.fps ? 'active' : ''}
+                          className={(profile.max_fps ?? 30) === opt.fps ? 'active' : ''}
                           onClick={() =>
                             updateProfile((prev) => ({ ...prev, max_fps: opt.fps }), true)
                           }
@@ -535,6 +536,20 @@ export const App: React.FC = () => {
                           <h2>Kinetic Lyrics Timing</h2>
                           <p>Fine-tune scale and sync offset against your media player.</p>
                         </div>
+                        <button
+                          type="button"
+                          className="btn-subtle"
+                          onClick={() => {
+                            void invoke<number>('clear_lyrics_cache')
+                              .then((count) => {
+                                setStatusText(`Cleared ${count} cached lyrics`);
+                                setErrorText(null);
+                              })
+                              .catch((err) => setErrorText(String(err)));
+                          }}
+                        >
+                          Clear Cache
+                        </button>
                       </div>
                       <div className="lyrics-controls">
                         <label className="slider-row">

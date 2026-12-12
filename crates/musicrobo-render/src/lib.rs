@@ -286,6 +286,8 @@ pub struct SceneRenderState<'a> {
     pub hovered_control: Option<ControlButton>,
     pub snap_guides: SnapGuides,
     pub lyrics_track: Option<&'a LyricsTrack>,
+    pub monitor_size: (f32, f32),
+    pub viewport_origin: (f32, f32),
 }
 
 struct CachedPhrase {
@@ -1053,12 +1055,33 @@ impl VisualizerSceneRenderer {
             }
         }
 
+        let mon_w = if state.monitor_size.0 > 1.0 {
+            state.monitor_size.0
+        } else {
+            screen_w
+        };
+        let mon_h = if state.monitor_size.1 > 1.0 {
+            state.monitor_size.1
+        } else {
+            screen_h
+        };
+        let (vp_x, vp_y) = state.viewport_origin;
+        let to_viewport_rect = |bounds| {
+            let r = PixelRect::from_normalized(bounds, mon_w, mon_h);
+            PixelRect {
+                left: r.left - vp_x,
+                top: r.top - vp_y,
+                right: r.right - vp_x,
+                bottom: r.bottom - vp_y,
+            }
+        };
+
         for idx in sorted_indices {
             let widget = &state.profile.widgets[idx];
             if !widget.visible {
                 continue;
             }
-            let rect = PixelRect::from_normalized(widget.bounds, screen_w, screen_h);
+            let rect = to_viewport_rect(widget.bounds);
 
             match widget.kind {
                 WidgetKind::Visualizer => {
@@ -1408,7 +1431,7 @@ impl VisualizerSceneRenderer {
         let mut has_radial = false;
         let mut has_shape = false;
         if let Some(vis) = radial_widget {
-            let r = PixelRect::from_normalized(vis.bounds, screen_w, screen_h);
+            let r = to_viewport_rect(vis.bounds);
             let (p_col, s_col) = match vis.style.palette_mode {
                 PaletteMode::AlbumArt => (self.current_primary, self.current_secondary),
                 PaletteMode::Custom => (vis.style.primary_color, vis.style.secondary_color),

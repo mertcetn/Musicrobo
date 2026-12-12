@@ -1,8 +1,8 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource, SpectrumSnapshot};
 use musicrobo_core::{
     AudioSourcePreference, DragHandle, PixelRect, SnapGuides, WidgetKind, WidgetProfile,
-    apply_drag_and_snap, default_profile_path, hit_test_widgets, load_or_create_profile,
-    save_profile,
+    apply_drag_and_snap, compute_locked_viewport_rect, default_profile_path, hit_test_widgets,
+    load_or_create_profile, save_profile,
 };
 use musicrobo_lyrics::lrclib::SidecarForcedAligner;
 use musicrobo_lyrics::{LyricsTrack, default_lyrics_cache_dir, fetch_lyrics_for_track};
@@ -13,7 +13,7 @@ use musicrobo_media::{
 use musicrobo_platform::{
     DesktopAttachment, TrayCommand, TrayHandle, attach_behind_desktop_icons_on_monitor,
     enumerate_display_monitors, find_pids_by_name, is_foreground_fullscreen, local_clock_hhmm,
-    reposition_desktop_overlay, set_edit_mode,
+    reposition_desktop_overlay_rect, set_edit_mode,
 };
 use musicrobo_render::{
     ControlButton, SceneRenderState, VisualizerSceneRenderer, hit_test_controls,
@@ -211,6 +211,7 @@ fn main() {
         duration_secs,
         playback_clock: PlaybackClock::default(),
         last_prewarmed_lyrics_key: String::new(),
+        current_viewport: (0, 0, 1920, 1080),
     };
 
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -407,6 +408,7 @@ struct DaemonApp {
     duration_secs: u64,
     playback_clock: PlaybackClock,
     last_prewarmed_lyrics_key: String,
+    current_viewport: (i32, i32, u32, u32),
 }
 
 impl DaemonApp {
@@ -426,8 +428,55 @@ impl DaemonApp {
         if let Some(ref att) = self.attachment {
             let _ = set_edit_mode(att, next);
         }
+        self.sync_overlay_viewport(false);
         if let Some(ref window) = self.window {
             window.request_redraw();
+        }
+    }
+
+    fn sync_overlay_viewport(&mut self, force_monitor_rebind: bool) {
+        let Some(ref mut att) = self.attachment else {
+            return;
+        };
+        let (_, _, mon_w, mon_h) = att.monitor_rect;
+        let (sub_rect, desired_vp) = if self.edit_mode {
+            (None, (0, 0, mon_w, mon_h))
+        } else {
+            let r = compute_locked_viewport_rect(&self.profile, mon_w, mon_h);
+            (Some(r), r)
+        };
+        if (force_monitor_rebind || desired_vp != self.current_viewport)
+            && let Ok((w, h)) = reposition_desktop_overlay_rect(
+                att,
+                self.profile.target_monitor.as_deref(),
+                sub_rect,
+                self.edit_mode,
+            )
+        {
+            // Re-evaluate locked bounds if target monitor resolution changed.
+            let (_, _, new_mon_w, new_mon_h) = att.monitor_rect;
+            if force_monitor_rebind
+                && !self.edit_mode
+                && (new_mon_w != mon_w || new_mon_h != mon_h)
+            {
+                let r2 = compute_locked_viewport_rect(&self.profile, new_mon_w, new_mon_h);
+                if let Ok((w2, h2)) = reposition_desktop_overlay_rect(
+                    att,
+                    self.profile.target_monitor.as_deref(),
+                    Some(r2),
+                    false,
+                ) {
+                    self.current_viewport = (r2.0, r2.1, w2, h2);
+                    if let Some(ref mut renderer) = self.renderer {
+                        renderer.resize(w2, h2);
+                    }
+                    return;
+                }
+            }
+            self.current_viewport = (desired_vp.0, desired_vp.1, w, h);
+            if let Some(ref mut renderer) = self.renderer {
+                renderer.resize(w, h);
+            }
         }
     }
 
@@ -451,23 +500,14 @@ impl DaemonApp {
         {
             self.profile_modified = current_mtime;
             if reloaded != self.profile {
+                let monitor_changed = reloaded.target_monitor != self.profile.target_monitor;
                 if reloaded.audio_source != self.profile.audio_source {
                     let _ = self
                         .cmd_tx
                         .send(WorkerRequest::SetAudioSource(reloaded.audio_source.clone()));
                 }
-                if reloaded.target_monitor != self.profile.target_monitor
-                    && let Some(ref mut att) = self.attachment
-                    && let Ok((w, h)) = reposition_desktop_overlay(
-                        att,
-                        reloaded.target_monitor.as_deref(),
-                        self.edit_mode,
-                    )
-                    && let Some(ref mut renderer) = self.renderer
-                {
-                    renderer.resize(w, h);
-                }
                 self.profile = reloaded;
+                self.sync_overlay_viewport(monitor_changed);
                 if let Some(ref window) = self.window {
                     window.request_redraw();
                 }
@@ -625,11 +665,13 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         )
         .expect("Failed to attach overlay behind desktop icons");
 
+        self.current_viewport = (0, 0, attachment.monitor_rect.2, attachment.monitor_rect.3);
         renderer.resize(attachment.monitor_rect.2, attachment.monitor_rect.3);
 
         self.window = Some(window);
         self.attachment = Some(attachment);
         self.renderer = Some(renderer);
+        self.sync_overlay_viewport(false);
 
         if needs_monitor_prompt && self.duration_secs == 0 {
             launch_studio_app(true);
@@ -660,6 +702,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     self.profile = WidgetProfile::default_cosmic_clarity();
                     self.profile.target_monitor = prev_monitor;
                     self.persist_profile();
+                    self.sync_overlay_viewport(false);
                     if self.profile.audio_source != prev_source {
                         let _ = self
                             .cmd_tx
@@ -839,6 +882,11 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                         };
                         let clock_text = local_clock_hhmm();
 
+                        let (mon_w, mon_h) = self
+                            .attachment
+                            .as_ref()
+                            .map(|a| (a.monitor_rect.2 as f32, a.monitor_rect.3 as f32))
+                            .unwrap_or_else(|| renderer.surface_size());
                         let scene = SceneRenderState {
                             profile: &self.profile,
                             bands: &spectrum.bands,
@@ -856,6 +904,11 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             hovered_control: self.hovered_control,
                             snap_guides: self.snap_guides,
                             lyrics_track: lyrics_track.as_deref(),
+                            monitor_size: (mon_w, mon_h),
+                            viewport_origin: (
+                                self.current_viewport.0 as f32,
+                                self.current_viewport.1 as f32,
+                            ),
                         };
                         if let Err(e) = renderer.render(&scene) {
                             eprintln!("Render error: {e}");
@@ -895,7 +948,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         let interval = if self.edit_mode {
             Duration::from_millis(16)
         } else if !is_silent || is_playing {
-            let fps = self.profile.max_fps.clamp(15, 60) as u64;
+            let fps = self.profile.max_fps.clamp(10, 60) as u64;
             Duration::from_micros(1_000_000 / fps)
         } else {
             Duration::from_secs(1)

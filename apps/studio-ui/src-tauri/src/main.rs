@@ -3,6 +3,7 @@
 use musicrobo_core::{
     WidgetProfile, default_profile_path, load_or_create_profile, save_profile,
 };
+use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
 use musicrobo_platform::{enumerate_display_monitors, list_running_process_names};
 use serde::Serialize;
@@ -81,6 +82,24 @@ fn is_monitor_picker_launch() -> bool {
 }
 
 #[tauri::command]
+fn clear_lyrics_cache() -> Result<u32, String> {
+    let dir = default_lyrics_cache_dir();
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0u32;
+    let entries = std::fs::read_dir(&dir)
+        .map_err(|e| format!("Failed to read lyrics cache '{}': {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
 fn list_audio_sources() -> Result<AudioSourcesPayload, String> {
     let smtc_sessions = query_smtc_sessions()
         .unwrap_or_default()
@@ -108,6 +127,7 @@ fn main() {
             list_audio_sources,
             list_monitors,
             is_monitor_picker_launch,
+            clear_lyrics_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Musicrobo Studio");

@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 musicrobo-core = { path = "../../../crates/musicrobo-core" }
+musicrobo-lyrics = { path = "../../../crates/musicrobo-lyrics" }
 musicrobo-media = { path = "../../../crates/musicrobo-media" }
 musicrobo-platform = { path = "../../../crates/musicrobo-platform" }
 serde = { workspace = true }

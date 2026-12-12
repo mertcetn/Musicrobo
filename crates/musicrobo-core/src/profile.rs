@@ -156,7 +156,7 @@ pub struct WidgetConfig {
 }
 
 fn default_max_fps() -> u32 {
-    45
+    30
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -368,6 +368,63 @@ pub fn save_profile(path: &Path, profile: &WidgetProfile) -> Result<(), String> 
         .map_err(|e| format!("Failed to serialize profile: {e}"))?;
     fs::write(path, json)
         .map_err(|e| format!("Failed to write profile '{}': {e}", path.display()))
+}
+
+/// Computes a tight monitor-local pixel rectangle `(x, y, width, height)` enclosing all visible
+/// widgets (plus glow/extrusion margins) so DWM only alpha-composites the active region in Locked Mode.
+pub fn compute_locked_viewport_rect(
+    profile: &WidgetProfile,
+    monitor_w: u32,
+    monitor_h: u32,
+) -> (i32, i32, u32, u32) {
+    let mw = monitor_w.max(64) as f32;
+    let mh = monitor_h.max(64) as f32;
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for w in &profile.widgets {
+        if !w.visible {
+            continue;
+        }
+        let cx = w.bounds.x * mw;
+        let cy = w.bounds.y * mh;
+        let hw = (w.bounds.width * mw * 0.5).max(16.0);
+        let hh = (w.bounds.height * mh * 0.5).max(16.0);
+
+        let (pad_x, pad_y) = match w.kind {
+            WidgetKind::Visualizer => {
+                // Account for radial/custom-shape bar extrusion, glow aura, and custom SVG scale.
+                let extra_scale = if w.style.shape_mode == ShapeMode::CustomSvg {
+                    w.style.custom_shape.scale.clamp(0.4, 2.5)
+                } else {
+                    1.0
+                };
+                let reach = hw.min(hh) * (0.45 + 0.85 * (extra_scale - 1.0).max(0.0));
+                (reach + 48.0, reach + 48.0)
+            }
+            WidgetKind::KineticLyrics => (36.0, 36.0),
+            WidgetKind::PlaybackControls | WidgetKind::ClockInfo => (18.0, 18.0),
+        };
+
+        min_x = min_x.min(cx - hw - pad_x);
+        min_y = min_y.min(cy - hh - pad_y);
+        max_x = max_x.max(cx + hw + pad_x);
+        max_y = max_y.max(cy + hh + pad_y);
+    }
+
+    if !min_x.is_finite() {
+        return (0, 0, 64, 64);
+    }
+
+    let x0 = (min_x.floor() as i32).clamp(0, (monitor_w as i32) - 64);
+    let y0 = (min_y.floor() as i32).clamp(0, (monitor_h as i32) - 64);
+    let x1 = (max_x.ceil() as i32).clamp(x0 + 64, monitor_w as i32);
+    let y1 = (max_y.ceil() as i32).clamp(y0 + 64, monitor_h as i32);
+
+    (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
 }
 
 #[cfg(test)]

@@ -16,6 +16,8 @@ pub fn default_lyrics_cache_dir() -> PathBuf {
     }
 }
 
+const LYRICS_CACHE_VERSION: u32 = 2;
+
 fn cache_filename(cache_key: &str) -> String {
     // FNV-1a 64-bit hash + ASCII slug keeps filenames short and Windows-safe.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -29,9 +31,9 @@ fn cache_filename(cache_key: &str) -> String {
         .take(36)
         .collect();
     if slug.is_empty() {
-        format!("{hash:016x}.json")
+        format!("v{LYRICS_CACHE_VERSION}-{hash:016x}.json")
     } else {
-        format!("{slug}-{hash:016x}.json")
+        format!("v{LYRICS_CACHE_VERSION}-{slug}-{hash:016x}.json")
     }
 }
 
