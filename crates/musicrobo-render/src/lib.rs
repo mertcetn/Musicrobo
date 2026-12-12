@@ -178,18 +178,23 @@ pub enum ControlButton {
 
 /// Computes pixel layout for the `PlaybackControls` widget (shared between rendering and hit-testing).
 pub fn controls_layout(rect: PixelRect) -> ControlsLayout {
-    let pad_x = 18.0;
-    let pad_y = 12.0;
-    let inner_w = (rect.width() - pad_x * 2.0).max(120.0);
-    let inner_h = (rect.height() - pad_y * 2.0).max(56.0);
+    controls_layout_scaled(rect, 1.0)
+}
 
-    let title_h = (inner_h * 0.34).clamp(18.0, 28.0);
-    let timer_w = 104.0f32.min(inner_w * 0.36);
+fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
+    let s = scale.clamp(0.5, 1.0);
+    let pad_x = 18.0 * s;
+    let pad_y = 12.0 * s;
+    let inner_w = (rect.width() - pad_x * 2.0).max(120.0 * s);
+    let inner_h = (rect.height() - pad_y * 2.0).max(56.0 * s);
+
+    let title_h = (inner_h * 0.34).clamp(18.0 * s, 28.0 * s);
+    let timer_w = (104.0 * s).min(inner_w * 0.36);
 
     let title_area = PixelRect {
         left: rect.left + pad_x,
         top: rect.top + pad_y,
-        right: (rect.right - pad_x - timer_w - 8.0).max(rect.left + pad_x + 40.0),
+        right: (rect.right - pad_x - timer_w - 8.0 * s).max(rect.left + pad_x + 40.0 * s),
         bottom: rect.top + pad_y + title_h,
     };
 
@@ -200,18 +205,18 @@ pub fn controls_layout(rect: PixelRect) -> ControlsLayout {
         bottom: rect.top + pad_y + title_h,
     };
 
-    let bar_top = title_area.bottom + 8.0;
+    let bar_top = title_area.bottom + 8.0 * s;
     let progress_bar = PixelRect {
         left: rect.left + pad_x,
         top: bar_top,
         right: rect.right - pad_x,
-        bottom: bar_top + 6.0,
+        bottom: bar_top + 6.0 * s,
     };
 
-    let btn_y = (progress_bar.bottom + 10.0 + rect.bottom - pad_y) * 0.5;
-    let btn_r = 15.0;
+    let btn_y = (progress_bar.bottom + 10.0 * s + rect.bottom - pad_y) * 0.5;
+    let btn_r = 15.0 * s;
     let cx = rect.center_x();
-    let spacing = 44.0;
+    let spacing = 44.0 * s;
 
     let prev_btn = PixelRect {
         left: cx - spacing - btn_r,
@@ -220,10 +225,10 @@ pub fn controls_layout(rect: PixelRect) -> ControlsLayout {
         bottom: btn_y + btn_r,
     };
     let play_btn = PixelRect {
-        left: cx - btn_r - 2.0,
-        top: btn_y - btn_r - 2.0,
-        right: cx + btn_r + 2.0,
-        bottom: btn_y + btn_r + 2.0,
+        left: cx - btn_r - 2.0 * s,
+        top: btn_y - btn_r - 2.0 * s,
+        right: cx + btn_r + 2.0 * s,
+        bottom: btn_y + btn_r + 2.0 * s,
     };
     let next_btn = PixelRect {
         left: cx + spacing - btn_r,
@@ -314,9 +319,97 @@ struct CachedShape {
     sample_set: ShapeSampleSet,
 }
 
+#[cfg(target_os = "windows")]
+struct DCompVisualState {
+    device: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
+    _target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
+    visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+    scale_transform: windows::Win32::Graphics::DirectComposition::IDCompositionScaleTransform,
+}
+
+#[cfg(target_os = "windows")]
+impl DCompVisualState {
+    fn new(window: &Window) -> Result<Self, String> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::DirectComposition::{
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCompositionCreateDevice,
+            IDCompositionDevice,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let handle = window
+            .window_handle()
+            .map_err(|e| format!("window_handle failed: {e}"))?;
+        let hwnd = match handle.as_raw() {
+            RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as *mut core::ffi::c_void),
+            other => {
+                return Err(format!("Unsupported window handle for DComp: {other:?}"));
+            }
+        };
+
+        unsafe {
+            let device: IDCompositionDevice =
+                DCompositionCreateDevice::<Option<&IDXGIDevice>, IDCompositionDevice>(None)
+                    .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+            let target = device
+                .CreateTargetForHwnd(hwnd, true)
+                .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+            let visual = device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual failed: {e}"))?;
+            visual
+                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)
+                .map_err(|e| format!("SetBitmapInterpolationMode failed: {e}"))?;
+            let scale_transform = device
+                .CreateScaleTransform()
+                .map_err(|e| format!("CreateScaleTransform failed: {e}"))?;
+            scale_transform
+                .SetScaleX2(1.0)
+                .map_err(|e| format!("SetScaleX2 failed: {e}"))?;
+            scale_transform
+                .SetScaleY2(1.0)
+                .map_err(|e| format!("SetScaleY2 failed: {e}"))?;
+            visual
+                .SetTransform(&scale_transform)
+                .map_err(|e| format!("SetTransform failed: {e}"))?;
+            target
+                .SetRoot(&visual)
+                .map_err(|e| format!("SetRoot failed: {e}"))?;
+
+            Ok(Self {
+                device,
+                _target: target,
+                visual,
+                scale_transform,
+            })
+        }
+    }
+
+    fn visual_raw(&self) -> *mut core::ffi::c_void {
+        windows_core::Interface::as_raw(&self.visual)
+    }
+
+    fn set_scale_and_commit(&self, scale_x: f32, scale_y: f32) {
+        unsafe {
+            let _ = self.scale_transform.SetScaleX2(scale_x);
+            let _ = self.scale_transform.SetScaleY2(scale_y);
+            let _ = self.device.Commit();
+        }
+    }
+
+    fn commit(&self) {
+        unsafe {
+            let _ = self.device.Commit();
+        }
+    }
+}
+
 /// Unified single-device `wgpu` renderer for modular desktop widgets.
 pub struct VisualizerSceneRenderer {
     surface: wgpu::Surface<'static>,
+    #[cfg(target_os = "windows")]
+    dcomp: DCompVisualState,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -377,6 +470,18 @@ impl VisualizerSceneRenderer {
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
+        #[cfg(target_os = "windows")]
+        let dcomp = DCompVisualState::new(&window)?;
+
+        #[cfg(target_os = "windows")]
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                dcomp.visual_raw(),
+            ))
+        }
+        .map_err(|e| format!("create_surface_unsafe failed: {e}"))?;
+
+        #[cfg(not(target_os = "windows"))]
         let surface = instance
             .create_surface(window)
             .map_err(|e| format!("create_surface failed: {e}"))?;
@@ -438,6 +543,8 @@ impl VisualizerSceneRenderer {
             desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
+        #[cfg(target_os = "windows")]
+        dcomp.commit();
 
         // --- Radial Visualizer Pipeline ---
         let default_primary = [0.24, 0.84, 0.96];
@@ -796,6 +903,8 @@ impl VisualizerSceneRenderer {
 
         Ok(Self {
             surface,
+            #[cfg(target_os = "windows")]
+            dcomp,
             device,
             queue,
             config,
@@ -849,15 +958,34 @@ impl VisualizerSceneRenderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        self.resize_scaled(width, height, width, height);
+    }
+
+    pub fn resize_scaled(
+        &mut self,
+        swapchain_w: u32,
+        swapchain_h: u32,
+        display_w: u32,
+        display_h: u32,
+    ) {
+        if swapchain_w == 0 || swapchain_h == 0 {
             return;
         }
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
-        self.config.width = width.min(max_dim);
-        self.config.height = height.min(max_dim);
+        let sw = swapchain_w.min(max_dim);
+        let sh = swapchain_h.min(max_dim);
+        self.config.width = sw;
+        self.config.height = sh;
         self.surface.configure(&self.device, &self.config);
 
-        let screen = [self.config.width as f32, self.config.height as f32];
+        #[cfg(target_os = "windows")]
+        {
+            let scale_x = (display_w.max(1) as f32) / (sw as f32);
+            let scale_y = (display_h.max(1) as f32) / (sh as f32);
+            self.dcomp.set_scale_and_commit(scale_x, scale_y);
+        }
+
+        let screen = [sw as f32, sh as f32];
         let ui_uniforms = UiUniforms {
             screen_size: screen,
             _pad: [0.0; 2],
@@ -1090,7 +1218,7 @@ impl VisualizerSceneRenderer {
                     radial_widget = Some(widget);
                 }
                 WidgetKind::PlaybackControls => {
-                    let layout = controls_layout(rect);
+                    let layout = controls_layout_scaled(rect, ui_scale);
                     let glass_a = widget.style.glass_opacity.clamp(0.15, 0.92);
                     // Frosted dark glass card.
                     solid_instances.push(UiInstance {
@@ -1571,6 +1699,8 @@ impl VisualizerSceneRenderer {
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
+                #[cfg(target_os = "windows")]
+                self.dcomp.commit();
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {

@@ -2769,6 +2769,8 @@ dependencies = [
  "ttf-parser",
  "usvg",
  "wgpu",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
  "winit",
 ]
 
@@ -2777,6 +2779,7 @@ name = "musicrobo-studio"
 version = "0.1.0"
 dependencies = [
  "musicrobo-core",
+ "musicrobo-lyrics",
  "musicrobo-media",
  "musicrobo-platform",
  "serde",

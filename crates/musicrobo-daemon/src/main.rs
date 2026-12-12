@@ -481,9 +481,11 @@ impl DaemonApp {
                     self.current_viewport = (r2.0, r2.1, w2, h2);
                     self.current_render_scale = rscale;
                     if let Some(ref mut renderer) = self.renderer {
-                        renderer.resize(
+                        renderer.resize_scaled(
                             ((w2 as f32) * rscale).round().max(32.0) as u32,
                             ((h2 as f32) * rscale).round().max(32.0) as u32,
+                            w2,
+                            h2,
                         );
                     }
                     return;
@@ -492,18 +494,22 @@ impl DaemonApp {
             self.current_viewport = (desired_vp.0, desired_vp.1, w, h);
             self.current_render_scale = rscale;
             if let Some(ref mut renderer) = self.renderer {
-                renderer.resize(
+                renderer.resize_scaled(
                     ((w as f32) * rscale).round().max(32.0) as u32,
                     ((h as f32) * rscale).round().max(32.0) as u32,
+                    w,
+                    h,
                 );
             }
         } else if scale_changed {
             self.current_render_scale = rscale;
             let (_, _, w, h) = self.current_viewport;
             if let Some(ref mut renderer) = self.renderer {
-                renderer.resize(
+                renderer.resize_scaled(
                     ((w as f32) * rscale).round().max(32.0) as u32,
                     ((h as f32) * rscale).round().max(32.0) as u32,
+                    w,
+                    h,
                 );
             }
         }
@@ -775,9 +781,11 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             WindowEvent::Resized(new_size) => {
                 let rscale = self.active_render_scale();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(
+                    renderer.resize_scaled(
                         ((new_size.width as f32) * rscale).round().max(32.0) as u32,
                         ((new_size.height as f32) * rscale).round().max(32.0) as u32,
+                        new_size.width,
+                        new_size.height,
                     );
                 }
             }

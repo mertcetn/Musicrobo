@@ -19,3 +19,11 @@ ttf-parser = { workspace = true }
 usvg = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+] }
+windows-core = { workspace = true }
