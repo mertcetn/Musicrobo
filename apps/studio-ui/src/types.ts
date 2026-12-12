@@ -72,6 +72,7 @@ export interface WidgetProfile {
   profile_name: string;
   target_monitor?: string | null;
   max_fps?: number;
+  render_scale?: number;
   audio_source: AudioSourcePreference;
   widgets: WidgetConfig[];
 }

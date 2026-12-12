@@ -432,6 +432,7 @@ impl ApplicationHandler for OverlayApp {
                         lyrics_track: None,
                         monitor_size: (0.0, 0.0),
                         viewport_origin: (0.0, 0.0),
+                        render_scale: 1.0,
                     };
                     if let Err(e) = renderer.render(&scene) {
                         eprintln!("Render error: {e}");

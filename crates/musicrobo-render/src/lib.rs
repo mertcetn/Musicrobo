@@ -288,6 +288,7 @@ pub struct SceneRenderState<'a> {
     pub lyrics_track: Option<&'a LyricsTrack>,
     pub monitor_size: (f32, f32),
     pub viewport_origin: (f32, f32),
+    pub render_scale: f32,
 }
 
 struct CachedPhrase {
@@ -1055,6 +1056,7 @@ impl VisualizerSceneRenderer {
             }
         }
 
+        let ui_scale = state.render_scale.clamp(0.5, 1.0);
         let mon_w = if state.monitor_size.0 > 1.0 {
             state.monitor_size.0
         } else {
@@ -1112,7 +1114,7 @@ impl VisualizerSceneRenderer {
                         LabelSpec {
                             width: layout.title_area.width() as u32,
                             height: layout.title_area.height() as u32,
-                            font_size: 15.0,
+                            font_size: 15.0 * ui_scale,
                             bold: true,
                             color_rgba: [255, 255, 255, 255],
                             centered: false,
@@ -1141,7 +1143,7 @@ impl VisualizerSceneRenderer {
                             LabelSpec {
                                 width: layout.timer_area.width() as u32,
                                 height: layout.timer_area.height() as u32,
-                                font_size: 13.0,
+                                font_size: 13.0 * ui_scale,
                                 bold: false,
                                 color_rgba: [255, 255, 255, 255],
                                 centered: true,
@@ -1260,7 +1262,7 @@ impl VisualizerSceneRenderer {
                         LabelSpec {
                             width: cw as u32,
                             height: ch as u32,
-                            font_size: (ch * 0.58).clamp(22.0, 48.0),
+                            font_size: (ch * 0.58).clamp(12.0, 48.0),
                             bold: false,
                             color_rgba: [255, 255, 255, 255],
                             centered: true,
@@ -1301,8 +1303,9 @@ impl VisualizerSceneRenderer {
                             continue;
                         };
 
+                    let scaled_font = widget.style.lyrics_font_size * ui_scale;
                     let width_px = rect.width().round() as i32;
-                    let font_bits = widget.style.lyrics_font_size.to_bits();
+                    let font_bits = scaled_font.to_bits();
                     let emph_bits = widget.style.lyrics_emphasis_scale.to_bits();
                     let cache_hit = self.cached_phrase.as_ref().is_some_and(|c| {
                         c.cache_key == phrase_key
@@ -1315,7 +1318,7 @@ impl VisualizerSceneRenderer {
                         let layout = plan_kinetic_phrase(
                             &line_ref,
                             rect.width(),
-                            widget.style.lyrics_font_size,
+                            scaled_font,
                             widget.style.lyrics_emphasis_scale,
                         );
                         self.cached_phrase = Some(CachedPhrase {
@@ -1331,7 +1334,7 @@ impl VisualizerSceneRenderer {
                     if let Some(ref cached) = self.cached_phrase {
                         let layout = &cached.layout;
                         let vert_pad = ((rect.height() - layout.total_height) * 0.5).max(8.0);
-                        let base_font = widget.style.lyrics_font_size;
+                        let base_font = scaled_font;
                         let instant_line = !line_ref.has_word_timings
                             && widget.style.lyrics_reveal_mode == LyricsRevealMode::InstantLine;
 

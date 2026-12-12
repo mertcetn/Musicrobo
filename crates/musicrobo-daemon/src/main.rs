@@ -212,6 +212,7 @@ fn main() {
         playback_clock: PlaybackClock::default(),
         last_prewarmed_lyrics_key: String::new(),
         current_viewport: (0, 0, 1920, 1080),
+        current_render_scale: 1.0,
     };
 
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -409,6 +410,7 @@ struct DaemonApp {
     playback_clock: PlaybackClock,
     last_prewarmed_lyrics_key: String,
     current_viewport: (i32, i32, u32, u32),
+    current_render_scale: f32,
 }
 
 impl DaemonApp {
@@ -434,7 +436,17 @@ impl DaemonApp {
         }
     }
 
+    fn active_render_scale(&self) -> f32 {
+        if self.edit_mode {
+            1.0
+        } else {
+            self.profile.render_scale.clamp(0.5, 1.0)
+        }
+    }
+
     fn sync_overlay_viewport(&mut self, force_monitor_rebind: bool) {
+        let rscale = self.active_render_scale();
+        let scale_changed = (rscale - self.current_render_scale).abs() > 0.005;
         let Some(ref mut att) = self.attachment else {
             return;
         };
@@ -467,15 +479,32 @@ impl DaemonApp {
                     false,
                 ) {
                     self.current_viewport = (r2.0, r2.1, w2, h2);
+                    self.current_render_scale = rscale;
                     if let Some(ref mut renderer) = self.renderer {
-                        renderer.resize(w2, h2);
+                        renderer.resize(
+                            ((w2 as f32) * rscale).round().max(32.0) as u32,
+                            ((h2 as f32) * rscale).round().max(32.0) as u32,
+                        );
                     }
                     return;
                 }
             }
             self.current_viewport = (desired_vp.0, desired_vp.1, w, h);
+            self.current_render_scale = rscale;
             if let Some(ref mut renderer) = self.renderer {
-                renderer.resize(w, h);
+                renderer.resize(
+                    ((w as f32) * rscale).round().max(32.0) as u32,
+                    ((h as f32) * rscale).round().max(32.0) as u32,
+                );
+            }
+        } else if scale_changed {
+            self.current_render_scale = rscale;
+            let (_, _, w, h) = self.current_viewport;
+            if let Some(ref mut renderer) = self.renderer {
+                renderer.resize(
+                    ((w as f32) * rscale).round().max(32.0) as u32,
+                    ((h as f32) * rscale).round().max(32.0) as u32,
+                );
             }
         }
     }
@@ -744,8 +773,12 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
+                let rscale = self.active_render_scale();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(new_size.width, new_size.height);
+                    renderer.resize(
+                        ((new_size.width as f32) * rscale).round().max(32.0) as u32,
+                        ((new_size.height as f32) * rscale).round().max(32.0) as u32,
+                    );
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -882,6 +915,11 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                         };
                         let clock_text = local_clock_hhmm();
 
+                        let rscale = if self.edit_mode {
+                            1.0
+                        } else {
+                            self.profile.render_scale.clamp(0.5, 1.0)
+                        };
                         let (mon_w, mon_h) = self
                             .attachment
                             .as_ref()
@@ -904,11 +942,12 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             hovered_control: self.hovered_control,
                             snap_guides: self.snap_guides,
                             lyrics_track: lyrics_track.as_deref(),
-                            monitor_size: (mon_w, mon_h),
+                            monitor_size: (mon_w * rscale, mon_h * rscale),
                             viewport_origin: (
-                                self.current_viewport.0 as f32,
-                                self.current_viewport.1 as f32,
+                                (self.current_viewport.0 as f32) * rscale,
+                                (self.current_viewport.1 as f32) * rscale,
                             ),
+                            render_scale: rscale,
                         };
                         if let Err(e) = renderer.render(&scene) {
                             eprintln!("Render error: {e}");
@@ -948,7 +987,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         let interval = if self.edit_mode {
             Duration::from_millis(16)
         } else if !is_silent || is_playing {
-            let fps = self.profile.max_fps.clamp(10, 60) as u64;
+            let fps = self.profile.max_fps.clamp(5, 60) as u64;
             Duration::from_micros(1_000_000 / fps)
         } else {
             Duration::from_secs(1)

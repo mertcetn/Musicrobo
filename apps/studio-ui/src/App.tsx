@@ -267,20 +267,44 @@ export const App: React.FC = () => {
                     }
                   />
                   <div className="fps-row">
-                    <span>Frame Rate Cap (GPU Budget)</span>
-                    <div className="segmented">
+                    <label className="slider-row" style={{ flex: '1 1 260px' }}>
+                      <div className="slider-meta">
+                        <span>Frame Rate Cap (GPU / DWM Budget)</span>
+                        <span className="mono">{profile.max_fps ?? 30} FPS</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={5}
+                        max={60}
+                        step={5}
+                        value={profile.max_fps ?? 30}
+                        onChange={(e) =>
+                          updateProfile((prev) => ({
+                            ...prev,
+                            max_fps: parseInt(e.target.value, 10),
+                          }))
+                        }
+                      />
+                    </label>
+                    <div className="segmented" aria-label="Render Resolution Scale">
                       {[
-                        { fps: 10, label: '10 FPS (Ultra Low)' },
-                        { fps: 30, label: '30 FPS (Eco)' },
-                        { fps: 45, label: '45 FPS (Balanced)' },
-                        { fps: 60, label: '60 FPS (Smooth)' },
+                        { scale: 0.5, label: '50% Res (Low DWM)' },
+                        { scale: 0.75, label: '75% Res' },
+                        { scale: 1.0, label: '100% Native' },
                       ].map((opt) => (
                         <button
-                          key={opt.fps}
+                          key={opt.scale}
                           type="button"
-                          className={(profile.max_fps ?? 30) === opt.fps ? 'active' : ''}
+                          className={
+                            Math.abs((profile.render_scale ?? 1.0) - opt.scale) < 0.05
+                              ? 'active'
+                              : ''
+                          }
                           onClick={() =>
-                            updateProfile((prev) => ({ ...prev, max_fps: opt.fps }), true)
+                            updateProfile(
+                              (prev) => ({ ...prev, render_scale: opt.scale }),
+                              true,
+                            )
                           }
                         >
                           {opt.label}

@@ -159,6 +159,10 @@ fn default_max_fps() -> u32 {
     30
 }
 
+fn default_render_scale() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WidgetProfile {
     pub version: u32,
@@ -167,6 +171,8 @@ pub struct WidgetProfile {
     pub target_monitor: Option<String>,
     #[serde(default = "default_max_fps")]
     pub max_fps: u32,
+    #[serde(default = "default_render_scale")]
+    pub render_scale: f32,
     #[serde(default)]
     pub audio_source: AudioSourcePreference,
     pub widgets: Vec<WidgetConfig>,
@@ -258,6 +264,7 @@ impl WidgetProfile {
             profile_name: "Cosmic Clarity".to_string(),
             target_monitor: None,
             max_fps: default_max_fps(),
+            render_scale: default_render_scale(),
             audio_source: AudioSourcePreference::AutoActiveSmtc,
             widgets: vec![
                 WidgetConfig {
@@ -402,8 +409,8 @@ pub fn compute_locked_viewport_rect(
                 } else {
                     1.0
                 };
-                let reach = hw.min(hh) * (0.45 + 0.85 * (extra_scale - 1.0).max(0.0));
-                (reach + 48.0, reach + 48.0)
+                let reach = hw.min(hh) * (0.38 + 0.80 * (extra_scale - 1.0).max(0.0));
+                (reach + 28.0, reach + 28.0)
             }
             WidgetKind::KineticLyrics => (36.0, 36.0),
             WidgetKind::PlaybackControls | WidgetKind::ClockInfo => (18.0, 18.0),
