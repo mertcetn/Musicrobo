@@ -6,6 +6,8 @@ export type WidgetKind =
 
 export type PaletteMode = 'album_art' | 'custom';
 
+export type LyricsRevealMode = 'paced_words' | 'instant_line';
+
 export type ShapeMode =
   | 'radial_circle'
   | 'linear_wave'
@@ -51,6 +53,7 @@ export interface WidgetStyle {
   lyrics_font_size: number;
   lyrics_emphasis_scale: number;
   lyrics_offset_ms: number;
+  lyrics_reveal_mode?: LyricsRevealMode;
   shape_mode: ShapeMode;
   custom_shape: CustomShapeDef;
 }

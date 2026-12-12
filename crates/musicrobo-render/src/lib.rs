@@ -6,8 +6,8 @@ pub mod text;
 use bytemuck::{Pod, Zeroable};
 use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas};
 use musicrobo_core::{
-    CustomShapeDef, PaletteMode, PixelRect, ShapeMode, SnapGuides, WidgetConfig, WidgetKind,
-    WidgetProfile,
+    CustomShapeDef, LyricsRevealMode, PaletteMode, PixelRect, ShapeMode, SnapGuides, WidgetConfig,
+    WidgetKind, WidgetProfile,
 };
 use musicrobo_lyrics::planner::{
     KineticPhraseLayout, WordTier, active_line_at, evaluate_word_motion, plan_kinetic_phrase,
@@ -1309,13 +1309,19 @@ impl VisualizerSceneRenderer {
                         let layout = &cached.layout;
                         let vert_pad = ((rect.height() - layout.total_height) * 0.5).max(8.0);
                         let base_font = widget.style.lyrics_font_size;
+                        let instant_line = !line_ref.has_word_timings
+                            && widget.style.lyrics_reveal_mode == LyricsRevealMode::InstantLine;
 
-                        for word in &layout.words {
-                            let (anim_scale, alpha, glow_boost) = evaluate_word_motion(
-                                word,
-                                layout.line_end_ms,
-                                effective_pos,
-                            );
+                        for (word_idx, word) in layout.words.iter().enumerate() {
+                            let (anim_scale, alpha, glow_boost) = if instant_line {
+                                let mut quick_word = word.clone();
+                                quick_word.start_ms =
+                                    layout.line_start_ms + (word_idx as i64 * 40).min(320);
+                                quick_word.end_ms = layout.line_end_ms;
+                                evaluate_word_motion(&quick_word, layout.line_end_ms, effective_pos)
+                            } else {
+                                evaluate_word_motion(word, layout.line_end_ms, effective_pos)
+                            };
                             if alpha <= 0.01 {
                                 continue;
                             }

@@ -635,6 +635,53 @@ export const App: React.FC = () => {
                             </button>
                           </div>
                         </div>
+
+                        <div className="offset-bar">
+                          <span>Line-Synced LRC Reveal</span>
+                          <div className="segmented">
+                            <button
+                              type="button"
+                              className={
+                                (lyricsWidget.style.lyrics_reveal_mode ?? 'paced_words') ===
+                                'paced_words'
+                                  ? 'active'
+                                  : ''
+                              }
+                              onClick={() =>
+                                updateWidget(
+                                  'kinetic_lyrics',
+                                  (w) => ({
+                                    ...w,
+                                    style: { ...w.style, lyrics_reveal_mode: 'paced_words' },
+                                  }),
+                                  true,
+                                )
+                              }
+                            >
+                              Paced Words
+                            </button>
+                            <button
+                              type="button"
+                              className={
+                                lyricsWidget.style.lyrics_reveal_mode === 'instant_line'
+                                  ? 'active'
+                                  : ''
+                              }
+                              onClick={() =>
+                                updateWidget(
+                                  'kinetic_lyrics',
+                                  (w) => ({
+                                    ...w,
+                                    style: { ...w.style, lyrics_reveal_mode: 'instant_line' },
+                                  }),
+                                  true,
+                                )
+                              }
+                            >
+                              Instant Line
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     </div>
                   )}

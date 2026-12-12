@@ -61,22 +61,24 @@ pub fn parse_elrc_or_lrc(raw: &str) -> Vec<SyncedLine> {
             .get(i + 1)
             .map(|(s, _, _, _)| *s)
             .unwrap_or(start_ms + 5_000);
-        let end_ms = next_start.max(start_ms + 400).min(start_ms + 12_000);
+        let raw_end_ms = next_start.max(start_ms + 400).min(start_ms + 12_000);
 
-        let words = if has_word_timings && !raw_words.is_empty() {
+        let (words, end_ms) = if has_word_timings && !raw_words.is_empty() {
             let mut fixed = raw_words.clone();
             for j in 0..fixed.len() {
                 let next_w = fixed
                     .get(j + 1)
                     .map(|w| w.start_ms)
-                    .unwrap_or(end_ms);
+                    .unwrap_or(raw_end_ms);
                 if fixed[j].end_ms <= fixed[j].start_ms {
                     fixed[j].end_ms = next_w.max(fixed[j].start_ms + 120);
                 }
             }
-            fixed
+            (fixed, raw_end_ms)
         } else {
-            synthesize_proportional_words(text, start_ms, end_ms)
+            let (synth, natural_hold_end) =
+                synthesize_proportional_words(text, start_ms, raw_end_ms);
+            (synth, raw_end_ms.min(natural_hold_end))
         };
 
         lines.push(SyncedLine {
@@ -159,7 +161,7 @@ pub fn parse_ttml(xml: &str) -> Result<Vec<SyncedLine>, String> {
 
         let has_word_timings = !words.is_empty();
         if !has_word_timings {
-            words = synthesize_proportional_words(&full_text, start_ms, end_ms);
+            words = synthesize_proportional_words(&full_text, start_ms, end_ms).0;
         }
 
         lines.push(SyncedLine {
@@ -247,18 +249,28 @@ fn parse_inline_elrc_words(rest: &str) -> (String, Vec<SyncedWord>, bool) {
     (plain, words, has_words)
 }
 
-fn synthesize_proportional_words(text: &str, start_ms: i64, end_ms: i64) -> Vec<SyncedWord> {
+fn synthesize_proportional_words(
+    text: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> (Vec<SyncedWord>, i64) {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.is_empty() {
-        return Vec::new();
+        return (Vec::new(), end_ms);
     }
     let total_dur = (end_ms - start_ms).max(tokens.len() as i64 * 100);
-    // Reserve ~75% of the line window for progressive word reveals so full sentence sits cleanly.
-    let reveal_span = (total_dur as f64 * 0.78) as i64;
     let total_chars: usize = tokens.iter().map(|t| t.chars().count().max(2)).sum();
+    // Cap synthetic word reveals to natural singing cadence (~75 ms/char, >=240 ms/word, <=4.0s)
+    // so lines before long instrumental drops don't crawl across 10-12 seconds.
+    let natural_max_span = (total_chars as i64 * 75)
+        .max(tokens.len() as i64 * 240)
+        .min(4_000);
+    let reveal_span = ((total_dur as f64 * 0.78) as i64)
+        .min(natural_max_span)
+        .max(tokens.len() as i64 * 90);
     let mut cursor = start_ms;
 
-    tokens
+    let words = tokens
         .into_iter()
         .map(|tok| {
             let weight = tok.chars().count().max(2) as f64 / total_chars.max(1) as f64;
@@ -271,7 +283,11 @@ fn synthesize_proportional_words(text: &str, start_ms: i64, end_ms: i64) -> Vec<
             cursor = w.end_ms;
             w
         })
-        .collect()
+        .collect();
+
+    // Hold the finished phrase cleanly for ~2.6s during long instrumental breaks instead of 12s.
+    let natural_hold_end = start_ms + reveal_span + 2_600;
+    (words, natural_hold_end)
 }
 
 /// Parses `mm:ss.xx` or `mm:ss.xxx` into milliseconds.
@@ -350,5 +366,27 @@ mod tests {
         assert_eq!(lines[0].words.len(), 3);
         assert_eq!(lines[0].words[2].text, "clarity?");
         assert_eq!(lines[0].words[2].start_ms, 6_150);
+    }
+
+    #[test]
+    fn caps_lrc_word_reveal_before_long_instrumental_drop() {
+        let lrc = "\
+[01:02.50] I want something just like this
+[01:18.00] Doo-doo-doo
+";
+        let lines = parse_elrc_or_lrc(lrc);
+        assert_eq!(lines.len(), 2);
+        let first = &lines[0];
+        let last_word = first.words.last().unwrap();
+        let span = last_word.end_ms - first.start_ms;
+        assert!(
+            span <= 2_600,
+            "expected natural singing pace <= 2.6s, got {span}ms"
+        );
+        assert!(
+            first.end_ms <= first.start_ms + 5_500,
+            "line should not linger 12s during instrumental drop (end_ms={})",
+            first.end_ms
+        );
     }
 }

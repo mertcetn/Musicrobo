@@ -21,6 +21,14 @@ pub enum PaletteMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum LyricsRevealMode {
+    #[default]
+    PacedWords,
+    InstantLine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ShapeMode {
     #[default]
     RadialCircle,
@@ -106,6 +114,7 @@ pub struct WidgetStyle {
     pub lyrics_font_size: f32,
     pub lyrics_emphasis_scale: f32,
     pub lyrics_offset_ms: i64,
+    pub lyrics_reveal_mode: LyricsRevealMode,
     pub shape_mode: ShapeMode,
     pub custom_shape: CustomShapeDef,
 }
@@ -128,6 +137,7 @@ impl Default for WidgetStyle {
             lyrics_font_size: 26.0,
             lyrics_emphasis_scale: 1.78,
             lyrics_offset_ms: 0,
+            lyrics_reveal_mode: LyricsRevealMode::PacedWords,
             shape_mode: ShapeMode::RadialCircle,
             custom_shape: CustomShapeDef::default(),
         }
