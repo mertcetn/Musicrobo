@@ -153,37 +153,42 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         body_rgb = mix(in.color.rgb, bot_rgb, clamp(in.local_uv_anim.y, 0.0, 1.0));
     }
 
-    let body_alpha = fill_cov * in.color.a * anim_alpha;
-    let border_alpha = border_cov * in.border_color.a * anim_alpha;
+    let body_alpha = fill_cov * in.color.a;
+    let border_alpha = border_cov * in.border_color.a;
     let visible_weight = max(in.color.a, select(0.0, in.border_color.a, has_border));
 
-    // Glow fades strictly to zero before the quad boundary (sd = -0.5) to prevent gray rectangles.
-    let outside_dist = max(-(px_dist + half_border), 0.0);
-    let edge_fade = smoothstep(-0.46, -0.04, sd);
-    let glow_alpha = exp(-outside_dist * glow_decay)
-        * edge_fade
-        * glow_gain
-        * in.glow_color.a
-        * visible_weight
-        * anim_alpha;
+    // Glow fades strictly to zero before the quad boundary (sd = -0.5) and uses squared sRGB falloff.
+    var glow_alpha = 0.0;
+    if in.glow_color.a > 0.005 {
+        let outside_dist = max(-(px_dist + half_border), 0.0);
+        let edge_fade = smoothstep(-0.46, -0.04, sd);
+        let g_falloff = exp(-outside_dist * glow_decay) * edge_fade;
+        glow_alpha = clamp(
+            g_falloff * g_falloff * glow_gain * in.glow_color.a * visible_weight,
+            0.0,
+            0.85
+        );
+    }
 
     // Clamped drop shadow inside glyph tile bounds; ring-only when character fill is hollow.
     let shadow_strength = clamp(in.style_params.z, 0.0, 2.0);
-    let shadow_uv = clamp(in.uv - vec2<f32>(0.0008, 0.0010), in.uv_bounds.xy, in.uv_bounds.zw);
-    let shadow_sample = textureSample(msdf_tex, msdf_sampler, shadow_uv).rgb;
-    let shadow_sd = median(shadow_sample.r, shadow_sample.g, shadow_sample.b) - 0.5;
-    let shadow_px = shadow_sd * px_range;
-    let sh_outer = smoothstep(-half_border - softness - 0.6, -half_border + softness + 0.6, shadow_px);
-    let sh_inner = smoothstep(half_border - softness - 0.6, half_border + softness + 0.6, shadow_px);
-    let is_hollow = in.color.a < 0.08 && has_border;
-    let sh_cov = select(sh_outer, clamp(sh_outer - sh_inner, 0.0, 1.0), is_hollow);
-    let shadow_edge_fade = smoothstep(-0.46, -0.04, shadow_sd);
-    let shadow_alpha = sh_cov
-        * shadow_edge_fade
-        * 0.42
-        * shadow_strength
-        * visible_weight
-        * anim_alpha;
+    var shadow_alpha = 0.0;
+    if shadow_strength > 0.01 {
+        let shadow_uv = clamp(in.uv - vec2<f32>(0.0016, 0.0022), in.uv_bounds.xy, in.uv_bounds.zw);
+        let shadow_sample = textureSample(msdf_tex, msdf_sampler, shadow_uv).rgb;
+        let shadow_sd = median(shadow_sample.r, shadow_sample.g, shadow_sample.b) - 0.5;
+        let shadow_px = shadow_sd * px_range;
+        let sh_outer = smoothstep(-half_border - softness - 0.6, -half_border + softness + 0.6, shadow_px);
+        let sh_inner = smoothstep(half_border - softness - 0.6, half_border + softness + 0.6, shadow_px);
+        let is_hollow = in.color.a < 0.08 && has_border;
+        let sh_cov = select(sh_outer, clamp(sh_outer - sh_inner, 0.0, 1.0), is_hollow);
+        let shadow_edge_fade = smoothstep(-0.46, -0.04, shadow_sd);
+        shadow_alpha = sh_cov
+            * shadow_edge_fade
+            * 0.42
+            * shadow_strength
+            * visible_weight;
+    }
 
     // Optional per-character rounded backdrop box (100% transparent by default).
     var bg_a = 0.0;
@@ -196,7 +201,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let p = (in.local_uv_anim.xy - vec2<f32>(0.5, 0.5)) * in.box_params.xy;
         let d_box = sd_rounded_box(p, box_half, radius);
         let bg_cov = 1.0 - smoothstep(-0.75, 0.75, d_box);
-        bg_a = bg_cov * in.bg_color.a * anim_alpha;
+        bg_a = bg_cov * in.bg_color.a;
     }
 
     var out = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -205,5 +210,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     out = over(vec4<f32>(in.glow_color.rgb * glow_alpha, glow_alpha), out);
     out = over(vec4<f32>(body_rgb * body_alpha, body_alpha), out);
     out = over(vec4<f32>(in.border_color.rgb * border_alpha, border_alpha), out);
-    return out;
+    return out * anim_alpha;
 }

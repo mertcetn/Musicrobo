@@ -2048,6 +2048,16 @@ impl VisualizerSceneRenderer {
                         effective_pos,
                         ui_scale,
                     );
+                let anim_alpha = if has_script {
+                    let tier_base = match word.tier {
+                        WordTier::Connector => 0.80,
+                        WordTier::Normal => 0.94,
+                        WordTier::Emphasis => 1.0,
+                    };
+                    (anim_alpha / tier_base).clamp(0.0, 1.0)
+                } else {
+                    anim_alpha
+                };
                 if anim_alpha <= 0.01 {
                     continue;
                 }
@@ -2180,12 +2190,19 @@ impl VisualizerSceneRenderer {
                     Some(c) => ([c[0], c[1], c[2]], c[3]),
                     None => (default_glow_rgb, 1.0),
                 };
-                let glow_base = word_eval
-                    .get_f32("glow")
-                    .unwrap_or((word.glow_weight + glow_boost + state.rms * 0.45) * widget.style.glow_intensity);
+                let default_glow = if has_script {
+                    if render_mode == 2.0 { 1.0 } else { 0.0 }
+                } else {
+                    (word.glow_weight + glow_boost + state.rms * 0.45) * widget.style.glow_intensity
+                };
+                let glow_base = word_eval.get_f32("glow").unwrap_or(default_glow);
                 let glow_alpha = (glow_base * glow_script_mult).clamp(0.0, 2.0);
 
-                let shadow_strength = word_eval.get_f32("shadow").unwrap_or(1.0).clamp(0.0, 2.0);
+                let default_shadow = if has_script { 0.0 } else { 0.85 };
+                let shadow_strength = word_eval
+                    .get_f32("shadow")
+                    .unwrap_or(default_shadow)
+                    .clamp(0.0, 2.0);
                 let blur_softness = word_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
 
                 let rot_rad = word_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
