@@ -39,8 +39,40 @@ pub enum ShapeMode {
     CustomSvg,
 }
 
-fn default_shape_scale() -> f32 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BarShape {
+    #[default]
+    Capsule,
+    Sharp,
+    Dots,
+    Needle,
+    Ribbon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BarDirection {
+    #[default]
+    Outward,
+    Inward,
+    Mirror,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeAspectMode {
+    #[default]
+    Fit,
+    Stretch,
+}
+
+fn default_one_f32() -> f32 {
     1.0
+}
+
+fn default_max_contours() -> u32 {
+    128
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,8 +85,20 @@ pub struct CustomShapeDef {
     pub control_points: Vec<[f32; 2]>,
     pub closed: bool,
     pub show_contour: bool,
-    #[serde(default = "default_shape_scale")]
+    #[serde(default = "default_one_f32")]
     pub scale: f32,
+    #[serde(default = "default_one_f32")]
+    pub contour_thickness: f32,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default)]
+    pub aspect_mode: ShapeAspectMode,
+    #[serde(default = "default_one_f32")]
+    pub pulse_strength: f32,
+    #[serde(default)]
+    pub preserve_svg_colors: bool,
+    #[serde(default = "default_max_contours")]
+    pub max_contours: u32,
 }
 
 impl Default for CustomShapeDef {
@@ -73,7 +117,13 @@ impl Default for CustomShapeDef {
             ],
             closed: false,
             show_contour: true,
-            scale: default_shape_scale(),
+            scale: default_one_f32(),
+            contour_thickness: default_one_f32(),
+            rotation_deg: 0.0,
+            aspect_mode: ShapeAspectMode::Fit,
+            pulse_strength: default_one_f32(),
+            preserve_svg_colors: false,
+            max_contours: default_max_contours(),
         }
     }
 }
@@ -117,6 +167,18 @@ pub struct WidgetStyle {
     pub lyrics_reveal_mode: LyricsRevealMode,
     pub shape_mode: ShapeMode,
     pub custom_shape: CustomShapeDef,
+    #[serde(default = "default_one_f32")]
+    pub bar_width: f32,
+    #[serde(default = "default_one_f32")]
+    pub bar_spacing: f32,
+    #[serde(default)]
+    pub bar_shape: BarShape,
+    #[serde(default)]
+    pub bar_direction: BarDirection,
+    #[serde(default)]
+    pub bar_style_script: String,
+    #[serde(default)]
+    pub lyrics_style_script: String,
 }
 
 impl Default for WidgetStyle {
@@ -140,6 +202,12 @@ impl Default for WidgetStyle {
             lyrics_reveal_mode: LyricsRevealMode::PacedWords,
             shape_mode: ShapeMode::RadialCircle,
             custom_shape: CustomShapeDef::default(),
+            bar_width: 1.0,
+            bar_spacing: 1.0,
+            bar_shape: BarShape::Capsule,
+            bar_direction: BarDirection::Outward,
+            bar_style_script: String::new(),
+            lyrics_style_script: String::new(),
         }
     }
 }
@@ -336,6 +404,167 @@ pub fn default_profile_path() -> PathBuf {
     } else {
         PathBuf::from("musicrobo-profile.json")
     }
+}
+
+/// Resolves the per-user custom presets directory (`%APPDATA%\Musicrobo\presets` on Windows).
+pub fn default_presets_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("Musicrobo").join("presets")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join(".config")
+            .join("musicrobo")
+            .join("presets")
+    } else {
+        PathBuf::from("musicrobo-presets")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPresetMeta {
+    pub name: String,
+    pub file_stem: String,
+}
+
+fn sanitize_preset_stem(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Preset name cannot be empty".to_string());
+    }
+    let mut stem = String::with_capacity(trimmed.len());
+    let mut last_sep = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            stem.push(ch.to_ascii_lowercase());
+            last_sep = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !last_sep && !stem.is_empty() {
+            stem.push('-');
+            last_sep = true;
+        }
+    }
+    let stem = stem.trim_matches('-').to_string();
+    if stem.is_empty() {
+        return Err("Preset name must contain at least one letter or digit".to_string());
+    }
+    Ok(stem)
+}
+
+fn resolve_preset_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let target_stem = sanitize_preset_stem(name)?;
+    let direct = dir.join(format!("{target_stem}.json"));
+    if direct.exists() {
+        return Ok(direct);
+    }
+    if dir.exists()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "json")
+                && let Ok(raw) = fs::read_to_string(&p)
+                && let Ok(prof) = serde_json::from_str::<WidgetProfile>(&raw)
+                && prof.profile_name.eq_ignore_ascii_case(name.trim())
+            {
+                return Ok(p);
+            }
+        }
+    }
+    Err(format!("User preset '{name}' not found"))
+}
+
+pub fn list_user_presets(dir: &Path) -> Result<Vec<UserPresetMeta>, String> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read presets dir '{}': {e}", dir.display()))?;
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if stem.is_empty() {
+            continue;
+        }
+        let display = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<WidgetProfile>(&raw).ok())
+            .map(|p| p.profile_name)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| stem.clone());
+        items.push(UserPresetMeta {
+            name: display,
+            file_stem: stem,
+        });
+    }
+    items.sort_by_key(|a| a.name.to_ascii_lowercase());
+    Ok(items)
+}
+
+pub fn save_user_preset(
+    dir: &Path,
+    name: &str,
+    profile: &WidgetProfile,
+) -> Result<UserPresetMeta, String> {
+    let display = name.trim();
+    if display.is_empty() {
+        return Err("Preset name cannot be empty".to_string());
+    }
+    let stem = sanitize_preset_stem(display)?;
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create presets dir '{}': {e}", dir.display()))?;
+    let mut stored = profile.clone();
+    stored.profile_name = display.to_string();
+    let path = dir.join(format!("{stem}.json"));
+    save_profile(&path, &stored)?;
+    Ok(UserPresetMeta {
+        name: display.to_string(),
+        file_stem: stem,
+    })
+}
+
+pub fn load_user_preset(dir: &Path, name: &str) -> Result<WidgetProfile, String> {
+    let path = resolve_preset_path(dir, name)?;
+    load_or_create_profile(&path)
+}
+
+pub fn rename_user_preset(
+    dir: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Result<UserPresetMeta, String> {
+    let new_display = new_name.trim();
+    if new_display.is_empty() {
+        return Err("New preset name cannot be empty".to_string());
+    }
+    let new_stem = sanitize_preset_stem(new_display)?;
+    let old_path = resolve_preset_path(dir, old_name)?;
+    let mut profile = load_or_create_profile(&old_path)?;
+    profile.profile_name = new_display.to_string();
+    let new_path = dir.join(format!("{new_stem}.json"));
+    if new_path != old_path && new_path.exists() {
+        return Err(format!("Preset '{new_display}' already exists"));
+    }
+    save_profile(&new_path, &profile)?;
+    if new_path != old_path {
+        let _ = fs::remove_file(&old_path);
+    }
+    Ok(UserPresetMeta {
+        name: new_display.to_string(),
+        file_stem: new_stem,
+    })
+}
+
+pub fn delete_user_preset(dir: &Path, name: &str) -> Result<(), String> {
+    let path = resolve_preset_path(dir, name)?;
+    fs::remove_file(&path)
+        .map_err(|e| format!("Failed to delete preset '{}': {e}", path.display()))
 }
 
 pub fn load_or_create_profile(path: &Path) -> Result<WidgetProfile, String> {
@@ -573,5 +802,40 @@ mod tests {
             spread_sum < spread_union / 2,
             "expected corner-spread pixel sum ({spread_sum}) to be under half of union ({spread_union})"
         );
+    }
+
+    #[test]
+    fn user_presets_crud_roundtrip_and_sanitization() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "musicrobo-preset-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        assert!(save_user_preset(&temp_dir, "../bad", &WidgetProfile::default_cosmic_clarity()).is_ok());
+        assert!(save_user_preset(&temp_dir, "   ", &WidgetProfile::default_cosmic_clarity()).is_err());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+        let mut prof = WidgetProfile::default_cosmic_clarity();
+        prof.widgets[0].style.bar_shape = BarShape::Needle;
+        prof.widgets[0].style.bar_direction = BarDirection::Mirror;
+        prof.widgets[0].style.custom_shape.contour_thickness = 1.75;
+
+        let meta = save_user_preset(&temp_dir, "My Neon Club", &prof).unwrap();
+        assert_eq!(meta.file_stem, "my-neon-club");
+        assert_eq!(list_user_presets(&temp_dir).unwrap().len(), 1);
+
+        let loaded = load_user_preset(&temp_dir, "My Neon Club").unwrap();
+        assert_eq!(loaded.widgets[0].style.bar_shape, BarShape::Needle);
+        assert_eq!(loaded.widgets[0].style.bar_direction, BarDirection::Mirror);
+
+        let renamed = rename_user_preset(&temp_dir, "My Neon Club", "Midnight Drive").unwrap();
+        assert_eq!(renamed.file_stem, "midnight-drive");
+        assert!(load_user_preset(&temp_dir, "Midnight Drive").is_ok());
+
+        delete_user_preset(&temp_dir, "Midnight Drive").unwrap();
+        assert!(list_user_presets(&temp_dir).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
