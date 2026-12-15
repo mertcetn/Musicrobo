@@ -1,4 +1,4 @@
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight, fontdb};
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight, fontdb};
 use fdsm::bezier::scanline::FillRule;
 use fdsm::correct_error::{ErrorCorrectionConfig, correct_error_msdf};
 use fdsm::generate::generate_msdf;
@@ -43,6 +43,33 @@ pub struct ShapedWordEm {
     pub glyphs: Vec<ShapedGlyphEm>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TextShapeOptions {
+    pub font_family: Option<String>,
+    pub weight: u16,
+    pub italic: bool,
+    pub letter_spacing_q: i16,
+}
+
+impl TextShapeOptions {
+    pub fn from_style(
+        font_family: Option<&str>,
+        weight: u16,
+        italic: bool,
+        letter_spacing_em: f32,
+    ) -> Self {
+        Self {
+            font_family: font_family
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            weight: weight.clamp(100, 900),
+            italic,
+            letter_spacing_q: (letter_spacing_em.clamp(-0.5, 2.0) * 100.0).round() as i16,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
     font_id: fontdb::ID,
@@ -62,7 +89,7 @@ pub struct MsdfAtlas {
     bind_group: wgpu::BindGroup,
     glyphs: HashMap<GlyphKey, Option<AtlasEntry>>,
     inflight: HashSet<GlyphKey>,
-    word_cache: HashMap<(String, bool), ShapedWordEm>,
+    word_cache: HashMap<(String, TextShapeOptions), ShapedWordEm>,
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
@@ -169,7 +196,13 @@ impl MsdfAtlas {
 
     /// Shapes a single word at canonical scale (`em` units) and caches the glyph sequence.
     pub fn shape_word_em(&mut self, word: &str, bold: bool) -> ShapedWordEm {
-        let key = (word.to_string(), bold);
+        let opts = TextShapeOptions::from_style(None, if bold { 700 } else { 400 }, false, 0.0);
+        self.shape_word_em_styled(word, &opts)
+    }
+
+    /// Shapes a single word with custom font family, weight, italic, and letter spacing.
+    pub fn shape_word_em_styled(&mut self, word: &str, opts: &TextShapeOptions) -> ShapedWordEm {
+        let key = (word.to_string(), opts.clone());
         if let Some(cached) = self.word_cache.get(&key) {
             return cached.clone();
         }
@@ -179,9 +212,22 @@ impl MsdfAtlas {
         {
             let mut borrowed = buffer.borrow_with(&mut self.font_system);
             borrowed.set_size(Some(4000.0), Some(120.0));
-            let mut attrs = Attrs::new().family(Family::SansSerif);
-            if bold {
-                attrs = attrs.weight(Weight::BOLD);
+            let family = opts
+                .font_family
+                .as_deref()
+                .map(Family::Name)
+                .unwrap_or(Family::SansSerif);
+            let mut attrs = Attrs::new()
+                .family(family)
+                .weight(Weight(opts.weight.clamp(100, 900)))
+                .style(if opts.italic {
+                    Style::Italic
+                } else {
+                    Style::Normal
+                });
+            let ls_em = opts.letter_spacing_q as f32 / 100.0;
+            if ls_em.abs() > 0.001 {
+                attrs = attrs.letter_spacing(ls_em);
             }
             borrowed.set_text(word, &attrs, Shaping::Advanced, None);
             borrowed.shape_until_scroll(true);

@@ -4,18 +4,22 @@ pub mod shape;
 pub mod text;
 
 use bytemuck::{Pod, Zeroable};
-use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas};
+use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas, TextShapeOptions};
 use musicrobo_core::{
-    CustomShapeDef, LyricsRevealMode, PaletteMode, PixelRect, ShapeMode, SnapGuides, WidgetConfig,
-    WidgetKind, WidgetProfile, compute_widget_surface_rect,
+    CustomShapeDef, EvalContext, EvaluatedStyle, LyricsRevealMode, PaletteMode, ParsedStyleScript,
+    PixelRect, ShapeMode, SnapGuides, WidgetConfig, WidgetKind, WidgetProfile,
+    compute_widget_surface_rect, evaluate_script, parse_style_script,
 };
 use musicrobo_lyrics::planner::{
-    KineticPhraseLayout, WordTier, active_line_at, evaluate_word_motion, plan_kinetic_phrase,
+    KineticPhraseLayout, PlannedWord, WordTier, active_line_at, evaluate_word_motion,
+    plan_kinetic_phrase,
 };
 use musicrobo_lyrics::{LyricsTrack, parse_elrc_or_lrc};
 use palette::{DecodedAlbumArt, decode_album_art_and_palette};
 use shape::{SHAPE_CONTOUR_COUNT, SHAPE_SAMPLE_COUNT, ShapeSampleSet};
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use text::{LabelSpec, TextRasterizer};
 use wgpu::util::DeviceExt;
@@ -84,6 +88,10 @@ struct LyricsInstance {
     uv_rect: [f32; 4],
     color: [f32; 4],
     glow_color: [f32; 4],
+    outline_color: [f32; 4],
+    style_params: [f32; 4],
+    xform: [f32; 4],
+    pivot: [f32; 2],
 }
 
 impl LyricsInstance {
@@ -111,6 +119,26 @@ impl LyricsInstance {
                     offset: 48,
                     shader_location: 3,
                     format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 80,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 96,
+                    shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 112,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x2,
                 },
             ],
         }
@@ -310,6 +338,8 @@ struct LyricsDirtyInfo {
     phrase_key: String,
     line_idx: usize,
     words: Vec<(u8, u16, u8)>,
+    script_hash: u64,
+    dynamic_tick: u32,
 }
 
 struct CachedLabel {
@@ -544,6 +574,8 @@ enum WidgetDirtySignature {
         font_bits: u32,
         emphasis_bits: u32,
         glow_bits: u32,
+        script_hash: u64,
+        dynamic_tick: u32,
         rect: (i32, i32, u32, u32),
         scale_bits: u32,
     },
@@ -630,6 +662,7 @@ pub struct VisualizerSceneRenderer {
     lyrics_uniform_bind_group: wgpu::BindGroup,
     msdf_atlas: MsdfAtlas,
     cached_phrase: Option<CachedPhrase>,
+    cached_lyrics_script: (String, ParsedStyleScript),
     preview_line: musicrobo_lyrics::SyncedLine,
     lyrics_vertex_buf: wgpu::Buffer,
     lyrics_vertex_cap: usize,
@@ -1125,6 +1158,7 @@ impl VisualizerSceneRenderer {
             lyrics_uniform_bind_group,
             msdf_atlas,
             cached_phrase: None,
+            cached_lyrics_script: (String::new(), ParsedStyleScript::default()),
             preview_line,
             lyrics_vertex_buf,
             lyrics_vertex_cap: initial_lyrics_cap,
@@ -1322,7 +1356,8 @@ impl VisualizerSceneRenderer {
         let screen_h = self.config.height as f32;
         self.write_screen_uniforms(screen_w, screen_h);
 
-        // Collect UI draw batches: (instances, optional_label_key)
+        // Collect UI draw batches: (bg_solids before lyrics, post_solids + labels after lyrics)
+        let mut bg_solid_instances: Vec<UiInstance> = Vec::new();
         let mut solid_instances: Vec<UiInstance> = Vec::new();
         let mut label_draws: Vec<(String, UiInstance)> = Vec::new();
         let mut lyrics_instances: Vec<LyricsInstance> = Vec::new();
@@ -1440,6 +1475,8 @@ impl VisualizerSceneRenderer {
                         state,
                         accent,
                         accent_hi,
+                        &mut bg_solid_instances,
+                        &mut solid_instances,
                         &mut lyrics_instances,
                     );
                 }
@@ -1499,9 +1536,11 @@ impl VisualizerSceneRenderer {
             );
         }
 
-        // Build unified instance buffer: [solid_instances..., label_instances...]
-        let solid_count = solid_instances.len() as u32;
-        let mut all_instances = solid_instances;
+        // Build unified instance buffer: [bg_solids..., post_solids..., label_instances...]
+        let bg_solid_count = bg_solid_instances.len() as u32;
+        let mut all_instances = bg_solid_instances;
+        all_instances.extend(solid_instances);
+        let solid_count = all_instances.len() as u32;
         let mut label_ranges: Vec<(String, u32)> = Vec::with_capacity(label_draws.len());
         for (key, inst) in label_draws {
             let start = all_instances.len() as u32;
@@ -1544,6 +1583,7 @@ impl VisualizerSceneRenderer {
             has_shape,
             lyrics_count,
             ui_count,
+            bg_solid_count,
             solid_count,
             &label_ranges,
         );
@@ -1770,6 +1810,8 @@ impl VisualizerSceneRenderer {
         state: &SceneRenderState<'_>,
         accent: [f32; 3],
         accent_hi: [f32; 3],
+        bg_solid_instances: &mut Vec<UiInstance>,
+        post_solid_instances: &mut Vec<UiInstance>,
         lyrics_instances: &mut Vec<LyricsInstance>,
     ) -> Option<LyricsDirtyInfo> {
         let adjusted_pos = state.position_ms + widget.style.lyrics_offset_ms;
@@ -1792,6 +1834,46 @@ impl VisualizerSceneRenderer {
             )
         } else {
             return None;
+        };
+
+        let raw_script = widget.style.lyrics_style_script.as_str();
+        if self.cached_lyrics_script.0 != raw_script {
+            self.cached_lyrics_script = (
+                raw_script.to_string(),
+                parse_style_script(raw_script),
+            );
+        }
+        let mut h = DefaultHasher::new();
+        raw_script.hash(&mut h);
+        let script_hash = h.finish();
+
+        let bass: f32 = state.bands[..8].iter().sum::<f32>() / 8.0;
+        let mid: f32 = state.bands[8..28].iter().sum::<f32>() / 20.0;
+        let high: f32 = state.bands[28..64].iter().sum::<f32>() / 36.0;
+        let beat = (bass * 1.4 - state.rms * 0.6).clamp(0.0, 1.5);
+        let time_sec = (state.position_ms.max(0) as f32) / 1000.0;
+        let album_p4 = [accent[0], accent[1], accent[2], 1.0];
+        let album_s4 = [accent_hi[0], accent_hi[1], accent_hi[2], 1.0];
+
+        let line_ctx = EvalContext {
+            seed_a: line_idx as u64,
+            seed_b: 0,
+            line_idx,
+            rms: state.rms,
+            bass,
+            mid,
+            high,
+            beat,
+            time: time_sec,
+            album_primary: album_p4,
+            album_secondary: album_s4,
+            ..Default::default()
+        };
+        let has_script = !self.cached_lyrics_script.1.is_empty();
+        let line_eval = if has_script {
+            evaluate_script(&self.cached_lyrics_script.1, &line_ctx)
+        } else {
+            Default::default()
         };
 
         let scaled_font = widget.style.lyrics_font_size * ui_scale;
@@ -1830,26 +1912,159 @@ impl VisualizerSceneRenderer {
             let instant_line = !line_ref.has_word_timings
                 && widget.style.lyrics_reveal_mode == LyricsRevealMode::InstantLine;
 
-            for (word_idx, word) in layout.words.iter().enumerate() {
-                let (anim_scale, alpha, glow_boost) = if instant_line {
-                    let mut quick_word = word.clone();
-                    quick_word.start_ms = layout.line_start_ms + (word_idx as i64 * 40).min(320);
-                    quick_word.end_ms = layout.line_end_ms;
-                    evaluate_word_motion(&quick_word, layout.line_end_ms, effective_pos)
+            let is_rtl = match line_eval.get_ident("direction").map(str::to_ascii_lowercase).as_deref() {
+                Some("rtl") => true,
+                Some("ltr") => false,
+                _ => line_ref.words.iter().any(|w| {
+                    w.text.chars().any(|c| {
+                        ('\u{0590}'..='\u{08FF}').contains(&c)
+                            || ('\u{FB1D}'..='\u{FEFF}').contains(&c)
+                    })
+                }),
+            };
+
+            // Optional phrase box background & border.
+            let bg_col_opt = line_eval.get_color("background_color");
+            let bg_trans_opt = line_eval.get_f32("background_transparency");
+            let border_w = line_eval.get_f32("border").unwrap_or(0.0).clamp(0.0, 12.0) * ui_scale;
+            let border_col = line_eval
+                .get_color("border_color")
+                .unwrap_or([accent[0], accent[1], accent[2], 0.75]);
+            if bg_col_opt.is_some() || bg_trans_opt.is_some() || border_w > 0.05 {
+                let base_bg = bg_col_opt.unwrap_or([0.05, 0.07, 0.11, 0.55]);
+                let bg_alpha = if let Some(t) = bg_trans_opt {
+                    (1.0 - t).clamp(0.0, 1.0)
                 } else {
-                    evaluate_word_motion(word, layout.line_end_ms, effective_pos)
+                    base_bg[3].clamp(0.0, 1.0)
                 };
+                let pad = line_eval.get_f32("padding").unwrap_or(10.0).clamp(0.0, 48.0) * ui_scale;
+                let radius = line_eval
+                    .get_f32("border_radius")
+                    .unwrap_or(14.0)
+                    .clamp(0.0, 64.0)
+                    * ui_scale;
+                let box_h = (layout.total_height + pad * 2.0).min(rect.height());
+                let box_y = rect.top + (rect.height() - box_h) * 0.5;
+                bg_solid_instances.push(UiInstance {
+                    rect: [rect.left, box_y, rect.width(), box_h],
+                    color: [base_bg[0], base_bg[1], base_bg[2], bg_alpha],
+                    border_color: if border_w > 0.05 { border_col } else { [0.0; 4] },
+                    params: [radius, border_w, 0.0, 0.0],
+                });
+            }
+
+            let word_count = layout.words.len();
+            for (word_idx, word) in layout.words.iter().enumerate() {
+                let eff_start = if instant_line {
+                    layout.line_start_ms + (word_idx as i64 * 40).min(320)
+                } else {
+                    word.start_ms
+                };
+                let eff_end = if instant_line {
+                    layout.line_end_ms
+                } else {
+                    word.end_ms
+                };
+                let is_past = effective_pos > eff_end;
+                let is_upcoming = effective_pos < eff_start;
+                let is_active = !is_past && !is_upcoming;
+
+                let word_eval = if has_script {
+                    let ctx = EvalContext {
+                        seed_a: line_idx as u64,
+                        seed_b: word_idx as u64,
+                        connector: word.tier == WordTier::Connector,
+                        emphasis: word.tier == WordTier::Emphasis,
+                        normal: word.tier == WordTier::Normal,
+                        active: is_active,
+                        past: is_past,
+                        upcoming: is_upcoming,
+                        first: word_idx == 0,
+                        last: word_idx + 1 == word_count,
+                        word_idx,
+                        line_idx,
+                        rms: state.rms,
+                        bass,
+                        mid,
+                        high,
+                        beat,
+                        time: time_sec,
+                        album_primary: album_p4,
+                        album_secondary: album_s4,
+                        ..Default::default()
+                    };
+                    evaluate_script(&self.cached_lyrics_script.1, &ctx)
+                } else {
+                    Default::default()
+                };
+
+                let anim_mode = word_eval
+                    .get_ident("anim")
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| "spring".to_string());
+                let (anim_scale, mut alpha, glow_boost, anim_y_off) =
+                    eval_scripted_word_motion(
+                        &anim_mode,
+                        word,
+                        eff_start,
+                        eff_end,
+                        layout.line_end_ms,
+                        effective_pos,
+                        ui_scale,
+                    );
+
+                if let Some(tr) = word_eval.get_f32("transparency") {
+                    alpha *= (1.0 - tr).clamp(0.0, 1.0);
+                } else if let Some(op) = word_eval.get_f32("opacity") {
+                    alpha *= op.clamp(0.0, 1.0);
+                }
                 if alpha <= 0.01 {
                     continue;
                 }
 
-                let font_px = base_font * word.scale * anim_scale;
-                let shaped = self.msdf_atlas.shape_word_em(&word.text, word.bold);
-                let word_w_px = shaped.advance_em * font_px;
-                let baseline_x = rect.left + word.rel_x - word_w_px * 0.5;
-                let baseline_y = rect.top + vert_pad + word.rel_y + font_px * 0.25;
+                let word_scale = match word_eval.get_f32("size") {
+                    Some(s) if s > 4.0 => (s * ui_scale / base_font.max(1.0)).clamp(0.1, 4.0),
+                    Some(s) => s.clamp(0.1, 4.0),
+                    None => word.scale,
+                };
+                let font_px = base_font * word_scale * anim_scale;
 
-                let (color_rgb, glow_rgb) = match word.tier {
+                let display_word = apply_text_case(
+                    &word.text,
+                    word_eval.get_ident("text_case"),
+                );
+
+                let deco_str = word_eval
+                    .get_ident("text_decoration")
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let italic = word_eval.get_bool("italic").unwrap_or(false)
+                    || deco_str.contains("italic");
+                let weight = parse_weight_value(&word_eval, word.bold);
+                let letter_spacing = word_eval.get_f32("letter_spacing").unwrap_or(0.0);
+                let shape_opts = TextShapeOptions::from_style(
+                    word_eval.get_ident("font_family"),
+                    weight,
+                    italic,
+                    letter_spacing,
+                );
+                let shaped = self.msdf_atlas.shape_word_em_styled(&display_word, &shape_opts);
+                let word_w_px = shaped.advance_em * font_px;
+
+                let rel_x = if is_rtl {
+                    (rect.width() - word.rel_x).max(0.0)
+                } else {
+                    word.rel_x
+                };
+                let off_x = word_eval.get_f32("offset_x").unwrap_or(0.0) * ui_scale;
+                let off_y = (word_eval.get_f32("offset_y").unwrap_or(0.0)
+                    + word_eval.get_f32("position").unwrap_or(0.0))
+                    * ui_scale;
+                let baseline_x = rect.left + rel_x - word_w_px * 0.5 + off_x;
+                let baseline_y =
+                    rect.top + vert_pad + word.rel_y + font_px * 0.25 + off_y + anim_y_off;
+
+                let (default_rgb, default_glow_rgb) = match word.tier {
                     WordTier::Connector => ([0.84, 0.88, 0.94], accent),
                     WordTier::Normal => ([0.95, 0.96, 0.98], accent),
                     WordTier::Emphasis => (
@@ -1861,13 +2076,52 @@ impl VisualizerSceneRenderer {
                         accent_hi,
                     ),
                 };
-                let glow_alpha = ((word.glow_weight + glow_boost + state.rms * 0.45)
-                    * widget.style.glow_intensity)
-                    .clamp(0.0, 1.5);
+                let (color_rgb, color_a) = match word_eval.get_color("color") {
+                    Some(c) => ([c[0], c[1], c[2]], alpha * c[3]),
+                    None => (default_rgb, alpha),
+                };
+                let (glow_rgb, glow_script_mult) = match word_eval.get_color("glow_color") {
+                    Some(c) => ([c[0], c[1], c[2]], c[3]),
+                    None => (default_glow_rgb, 1.0),
+                };
+                let glow_base = word_eval
+                    .get_f32("glow")
+                    .unwrap_or((word.glow_weight + glow_boost + state.rms * 0.45) * widget.style.glow_intensity);
+                let glow_alpha = (glow_base * glow_script_mult).clamp(0.0, 2.0);
+
+                let render_mode = match word_eval.get_ident("type").map(str::to_ascii_lowercase).as_deref() {
+                    Some("hollow") => 1.0,
+                    Some("neon") => 2.0,
+                    Some("gradient") => 3.0,
+                    _ => 0.0,
+                };
+                let outline_color = word_eval.get_color("outline_color").unwrap_or([0.0; 4]);
+                let outline_width = word_eval
+                    .get_f32("outline_width")
+                    .unwrap_or(if render_mode == 1.0 { 1.5 } else { 0.0 })
+                    .clamp(0.0, 8.0);
+                let shadow_strength = word_eval.get_f32("shadow").unwrap_or(1.0).clamp(0.0, 2.0);
+                let blur_softness = word_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
+
+                let rot_rad = word_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
+                let skew_x = word_eval.get_f32("skew").unwrap_or(0.0).clamp(-1.5, 1.5);
+                let (mirror_x, mirror_y) = match word_eval
+                    .get_ident("mirrored")
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("x") | Some("horizontal") => (-1.0, 1.0),
+                    Some("y") | Some("vertical") => (1.0, -1.0),
+                    Some("xy") | Some("both") => (-1.0, -1.0),
+                    _ if word_eval.get_bool("mirrored").unwrap_or(false) => (-1.0, 1.0),
+                    _ => (1.0, 1.0),
+                };
+
+                let pivot = [baseline_x + word_w_px * 0.5, baseline_y - font_px * 0.30];
 
                 word_sig.push((
-                    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (anim_scale * 1000.0).round().clamp(0.0, u16::MAX as f32) as u16,
+                    (color_a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (anim_scale * word_scale * 500.0).round().clamp(0.0, u16::MAX as f32) as u16,
                     (glow_alpha * 30.0).round().clamp(0.0, 255.0) as u8,
                 ));
 
@@ -1889,8 +2143,39 @@ impl VisualizerSceneRenderer {
                     lyrics_instances.push(LyricsInstance {
                         rect: [quad_left, quad_top, quad_w, quad_h],
                         uv_rect: entry.uv_rect,
-                        color: [color_rgb[0], color_rgb[1], color_rgb[2], alpha],
+                        color: [color_rgb[0], color_rgb[1], color_rgb[2], color_a],
                         glow_color: [glow_rgb[0], glow_rgb[1], glow_rgb[2], glow_alpha],
+                        outline_color,
+                        style_params: [render_mode, outline_width, shadow_strength, blur_softness],
+                        xform: [rot_rad, skew_x, mirror_x, mirror_y],
+                        pivot,
+                    });
+                }
+
+                // Optional text-decoration lines (underline, overline, strike).
+                let deco_thickness = (font_px * 0.065).max(1.5 * ui_scale);
+                if deco_str.contains("underline") {
+                    post_solid_instances.push(UiInstance {
+                        rect: [baseline_x, baseline_y + font_px * 0.14, word_w_px, deco_thickness],
+                        color: [color_rgb[0], color_rgb[1], color_rgb[2], color_a],
+                        border_color: [0.0; 4],
+                        params: [0.0; 4],
+                    });
+                }
+                if deco_str.contains("overline") {
+                    post_solid_instances.push(UiInstance {
+                        rect: [baseline_x, baseline_y - font_px * 0.86, word_w_px, deco_thickness],
+                        color: [color_rgb[0], color_rgb[1], color_rgb[2], color_a],
+                        border_color: [0.0; 4],
+                        params: [0.0; 4],
+                    });
+                }
+                if deco_str.contains("strike") {
+                    post_solid_instances.push(UiInstance {
+                        rect: [baseline_x, baseline_y - font_px * 0.30, word_w_px, deco_thickness],
+                        color: [color_rgb[0], color_rgb[1], color_rgb[2], color_a],
+                        border_color: [0.0; 4],
+                        params: [0.0; 4],
                     });
                 }
             }
@@ -1899,10 +2184,24 @@ impl VisualizerSceneRenderer {
         if lyrics_instances.is_empty() {
             None
         } else {
+            let dynamic_tick = if has_script
+                && (raw_script.contains("rms")
+                    || raw_script.contains("bass")
+                    || raw_script.contains("mid")
+                    || raw_script.contains("high")
+                    || raw_script.contains("beat")
+                    || raw_script.contains("time"))
+            {
+                ((state.rms * 64.0).round() as u32) ^ ((state.position_ms / 50) as u32 & 0xffff)
+            } else {
+                0
+            };
             Some(LyricsDirtyInfo {
                 phrase_key,
                 line_idx,
                 words: word_sig,
+                script_hash,
+                dynamic_tick,
             })
         }
     }
@@ -2027,6 +2326,7 @@ impl VisualizerSceneRenderer {
         has_shape: bool,
         lyrics_count: u32,
         ui_count: u32,
+        bg_solid_count: u32,
         solid_count: u32,
         label_ranges: &[(String, u32)],
     ) {
@@ -2068,6 +2368,14 @@ impl VisualizerSceneRenderer {
                 pass.draw(0..6, 0..193);
             }
 
+            if ui_count > 0 && bg_solid_count > 0 {
+                pass.set_pipeline(&self.ui_pipeline);
+                pass.set_bind_group(0, &self.ui_uniform_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.ui_vertex_buf.slice(..));
+                pass.set_bind_group(1, &self.dummy_label_bind_group, &[]);
+                pass.draw(0..6, 0..bg_solid_count);
+            }
+
             if lyrics_count > 0 {
                 pass.set_pipeline(&self.lyrics_pipeline);
                 pass.set_bind_group(0, &self.lyrics_uniform_bind_group, &[]);
@@ -2076,14 +2384,14 @@ impl VisualizerSceneRenderer {
                 pass.draw(0..6, 0..lyrics_count);
             }
 
-            if ui_count > 0 {
+            if ui_count > bg_solid_count {
                 pass.set_pipeline(&self.ui_pipeline);
                 pass.set_bind_group(0, &self.ui_uniform_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.ui_vertex_buf.slice(..));
 
-                if solid_count > 0 {
+                if solid_count > bg_solid_count {
                     pass.set_bind_group(1, &self.dummy_label_bind_group, &[]);
-                    pass.draw(0..6, 0..solid_count);
+                    pass.draw(0..6, bg_solid_count..solid_count);
                 }
 
                 for (key, inst_idx) in label_ranges {
@@ -2153,6 +2461,7 @@ impl VisualizerSceneRenderer {
                 bottom: (phys_widget.bottom - wy as f32) * sy,
             };
 
+            let mut bg_solid_instances: Vec<UiInstance> = Vec::new();
             let mut solid_instances: Vec<UiInstance> = Vec::new();
             let mut label_draws: Vec<(String, UiInstance)> = Vec::new();
             let mut lyrics_instances: Vec<LyricsInstance> = Vec::new();
@@ -2247,6 +2556,8 @@ impl VisualizerSceneRenderer {
                         state,
                         accent,
                         accent_hi,
+                        &mut bg_solid_instances,
+                        &mut solid_instances,
                         &mut lyrics_instances,
                     ) else {
                         // Detach empty Lyrics visual during instrumental breaks / no lyrics.
@@ -2261,6 +2572,8 @@ impl VisualizerSceneRenderer {
                         font_bits: widget.style.lyrics_font_size.to_bits(),
                         emphasis_bits: widget.style.lyrics_emphasis_scale.to_bits(),
                         glow_bits: widget.style.glow_intensity.to_bits(),
+                        script_hash: info.script_hash,
+                        dynamic_tick: info.dynamic_tick,
                         rect: phys_vp,
                         scale_bits,
                     }
@@ -2343,8 +2656,10 @@ impl VisualizerSceneRenderer {
                 );
             }
 
-            let solid_count = solid_instances.len() as u32;
-            let mut all_instances = solid_instances;
+            let bg_solid_count = bg_solid_instances.len() as u32;
+            let mut all_instances = bg_solid_instances;
+            all_instances.extend(solid_instances);
+            let solid_count = all_instances.len() as u32;
             let mut label_ranges: Vec<(String, u32)> = Vec::with_capacity(label_draws.len());
             for (key, inst) in label_draws {
                 let start = all_instances.len() as u32;
@@ -2376,6 +2691,7 @@ impl VisualizerSceneRenderer {
                         has_shape,
                         lyrics_count,
                         ui_count,
+                        bg_solid_count,
                         solid_count,
                         &label_ranges,
                     );
@@ -2505,6 +2821,86 @@ fn create_radial_bind_group(
             },
         ],
     })
+}
+
+fn eval_scripted_word_motion(
+    anim_mode: &str,
+    word: &PlannedWord,
+    eff_start: i64,
+    eff_end: i64,
+    line_end_ms: i64,
+    effective_pos: i64,
+    ui_scale: f32,
+) -> (f32, f32, f32, f32) {
+    let mut temp = word.clone();
+    temp.start_ms = eff_start;
+    temp.end_ms = eff_end;
+    let (spring_scale, spring_alpha, spring_glow) =
+        evaluate_word_motion(&temp, line_end_ms, effective_pos);
+
+    let elapsed = effective_pos - eff_start;
+    if elapsed < 0 {
+        return (spring_scale, 0.0, 0.0, 0.0);
+    }
+
+    let t = (elapsed as f32 / 240.0).clamp(0.0, 1.0);
+    match anim_mode {
+        "fade" => (1.0, spring_alpha, spring_glow * 0.5, 0.0),
+        "slide-up" | "slide_up" => {
+            let y_off = (1.0 - t) * (1.0 - t) * 18.0 * ui_scale;
+            (1.0, spring_alpha, spring_glow * 0.6, y_off)
+        }
+        "typewriter" => {
+            let fade_out = if effective_pos > line_end_ms {
+                spring_alpha
+            } else {
+                1.0
+            };
+            (1.0, fade_out, spring_glow * 0.4, 0.0)
+        }
+        "bounce" => {
+            let bounce_y =
+                -(t * std::f32::consts::PI * 2.0).sin().abs() * (1.0 - t) * 14.0 * ui_scale;
+            (spring_scale, spring_alpha, spring_glow, bounce_y)
+        }
+        _ => (spring_scale, spring_alpha, spring_glow, 0.0),
+    }
+}
+
+fn apply_text_case(text: &str, mode: Option<&str>) -> String {
+    match mode.map(str::to_ascii_lowercase).as_deref() {
+        Some("upper" | "uppercase") => text.to_uppercase(),
+        Some("lower" | "lowercase") => text.to_lowercase(),
+        Some("capitalize") => {
+            let mut chars = text.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase(),
+                None => String::new(),
+            }
+        }
+        _ => text.to_string(),
+    }
+}
+
+fn parse_weight_value(eval: &EvaluatedStyle, default_bold: bool) -> u16 {
+    if let Some(num) = eval.get_f32("weight") {
+        return num.round().clamp(100.0, 900.0) as u16;
+    }
+    if let Some(ident) = eval.get_ident("weight") {
+        return match ident.to_ascii_lowercase().as_str() {
+            "thin" => 100,
+            "extralight" => 200,
+            "light" => 300,
+            "normal" | "regular" => 400,
+            "medium" => 500,
+            "semibold" => 600,
+            "bold" => 700,
+            "extrabold" => 800,
+            "black" => 900,
+            _ => if default_bold { 700 } else { 400 },
+        };
+    }
+    if default_bold { 700 } else { 400 }
 }
 
 fn create_tex_bind_group(

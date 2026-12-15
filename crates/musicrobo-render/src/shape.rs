@@ -628,6 +628,7 @@ mod tests {
             closed: true,
             show_contour: true,
             scale: 1.0,
+            ..Default::default()
         };
         let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom)
             .expect("full SVG document should parse with usvg");
@@ -664,6 +665,7 @@ mod tests {
             closed: false,
             show_contour: true,
             scale: 1.0,
+            ..Default::default()
         };
         let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom)
             .expect("React SVG should parse cleanly");
