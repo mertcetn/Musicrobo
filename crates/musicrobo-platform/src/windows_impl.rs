@@ -18,9 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
     IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -367,11 +368,17 @@ pub fn attach_behind_desktop_icons_on_monitor(
 
     let parent_hwnd_val = unsafe {
         let mut style = GetWindowLongPtrW(overlay, GWL_STYLE) as u32;
-        style &= !WS_POPUP.0;
+        style &= !(WS_POPUP.0
+            | WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_SYSMENU.0);
         style |= WS_CHILD.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0;
         SetWindowLongPtrW(overlay, GWL_STYLE, style as isize);
 
         let mut ex_style = get_ex_style(overlay);
+        ex_style &= !(WS_EX_APPWINDOW.0 | WS_EX_WINDOWEDGE.0 | WS_EX_CLIENTEDGE.0);
         ex_style |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
         if use_layered_style {
             ex_style |= WS_EX_LAYERED.0;
@@ -381,6 +388,23 @@ pub fn attach_behind_desktop_icons_on_monitor(
         if hierarchy.is_raised_desktop {
             SetParent(overlay, Some(progman))
                 .map_err(|e| format!("SetParent(overlay, Progman) failed: {e}"))?;
+            if let Some(dv_val) = hierarchy.shelldll_defview {
+                let dv = isize_to_hwnd(dv_val);
+                if GetWindow(dv, GW_HWNDPREV)
+                    .ok()
+                    .is_some_and(|h| !h.0.is_null())
+                {
+                    let _ = SetWindowPos(
+                        dv,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                    );
+                }
+            }
             let insert_after = hierarchy.shelldll_defview.map(isize_to_hwnd);
             apply_monitor_bounds_on_parent(overlay, progman, insert_after, true, &monitor, None)?;
             hierarchy.progman
@@ -526,22 +550,75 @@ pub fn ensure_z_order_above_wallpaper(attachment: &mut DesktopAttachment, edit_m
 
             if let Some(dv) = live_defview {
                 attachment.shelldll_defview = Some(hwnd_to_isize(dv));
-                let prev = GetWindow(overlay, GW_HWNDPREV).ok();
-                if prev != Some(dv) {
+                let dv_prev = GetWindow(dv, GW_HWNDPREV).ok().filter(|h| !h.0.is_null());
+                if dv_prev.is_some() {
+                    // A wallpaper app (e.g. frame-rust / Wallpaper Engine) inserted itself above
+                    // SHELLDLL_DefView at index [0]; restore desktop icons to [0] first.
                     let _ = SetWindowPos(
-                        overlay,
-                        Some(dv),
+                        dv,
+                        Some(HWND_TOP),
                         0,
                         0,
                         0,
                         0,
-                        SWP_NOMOVE
-                            | SWP_NOSIZE
-                            | SWP_NOACTIVATE
-                            | SWP_SHOWWINDOW
-                            | SWP_NOSENDCHANGING,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
                     );
-                    return true;
+                    let dv_still_covered =
+                        GetWindow(dv, GW_HWNDPREV).ok().is_some_and(|h| !h.0.is_null());
+                    if !dv_still_covered {
+                        let _ = SetWindowPos(
+                            overlay,
+                            Some(dv),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOACTIVATE
+                                | SWP_SHOWWINDOW
+                                | SWP_NOSENDCHANGING,
+                        );
+                        return true;
+                    } else if GetWindow(overlay, GW_HWNDPREV)
+                        .ok()
+                        .is_some_and(|h| !h.0.is_null())
+                    {
+                        // Explorer blocked raising SHELLDLL_DefView; keep Musicrobo at top so it
+                        // remains visible above the wallpaper window.
+                        let _ = SetWindowPos(
+                            overlay,
+                            Some(HWND_TOP),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOACTIVATE
+                                | SWP_SHOWWINDOW
+                                | SWP_NOSENDCHANGING,
+                        );
+                        return true;
+                    }
+                } else {
+                    let prev = GetWindow(overlay, GW_HWNDPREV).ok();
+                    if prev != Some(dv) || !IsWindowVisible(overlay).as_bool() {
+                        let _ = SetWindowPos(
+                            overlay,
+                            Some(dv),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOACTIVATE
+                                | SWP_SHOWWINDOW
+                                | SWP_NOSENDCHANGING,
+                        );
+                        return true;
+                    }
                 }
             }
         } else {

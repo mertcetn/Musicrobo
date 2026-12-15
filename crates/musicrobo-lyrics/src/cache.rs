@@ -16,7 +16,7 @@ pub fn default_lyrics_cache_dir() -> PathBuf {
     }
 }
 
-const LYRICS_CACHE_VERSION: u32 = 2;
+const LYRICS_CACHE_VERSION: u32 = 3;
 
 fn cache_filename(cache_key: &str) -> String {
     // FNV-1a 64-bit hash + ASCII slug keeps filenames short and Windows-safe.

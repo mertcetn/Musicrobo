@@ -903,8 +903,11 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
 
         if !self.edit_mode {
             if self.last_zorder_check.elapsed() >= Duration::from_millis(500) {
-                if let Some(ref mut att) = self.attachment {
-                    let _ = ensure_z_order_above_wallpaper(att, self.edit_mode);
+                if let Some(ref mut att) = self.attachment
+                    && ensure_z_order_above_wallpaper(att, self.edit_mode)
+                    && let Some(ref window) = self.window
+                {
+                    window.request_redraw();
                 }
                 self.last_zorder_check = Instant::now();
             }

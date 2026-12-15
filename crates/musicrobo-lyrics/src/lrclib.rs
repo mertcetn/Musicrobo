@@ -212,7 +212,7 @@ impl LrcLibClient {
         title: &str,
         album: &str,
         duration_secs: Option<u64>,
-        allow_title_only_fallback: bool,
+        scoring_artist_hint: &str,
     ) -> Result<Option<LrcLibRecord>, String> {
         let exact = self.get_exact(artist, title, album, duration_secs)?;
         if exact
@@ -231,7 +231,7 @@ impl LrcLibClient {
             if let Ok(mut list) = self.search_q(&format!("{artist} {title}")) {
                 candidates.append(&mut list);
             }
-        } else if allow_title_only_fallback {
+        } else {
             if let Ok(mut list) = self.search_structured("", title) {
                 candidates.append(&mut list);
             }
@@ -240,13 +240,14 @@ impl LrcLibClient {
             }
         }
 
-        if let Some(scored_best) = pick_best_candidate(
-            candidates,
-            artist,
-            title,
-            duration_secs,
-            !allow_title_only_fallback,
-        ) && (best.is_none() || (!has_synced(best.as_ref().unwrap()) && has_synced(&scored_best)))
+        let effective_artist = if scoring_artist_hint.trim().is_empty() {
+            artist
+        } else {
+            scoring_artist_hint
+        };
+        if let Some(scored_best) =
+            pick_best_candidate(candidates, effective_artist, title, duration_secs)
+            && (best.is_none() || (!has_synced(best.as_ref().unwrap()) && has_synced(&scored_best)))
         {
             best = Some(scored_best);
         }
@@ -257,36 +258,57 @@ impl LrcLibClient {
         &self,
         q: &NormalizedTrackQuery,
     ) -> Result<Option<LyricsLookupResult>, String> {
-        let mut pairs: Vec<(String, String, bool)> = vec![(q.artist.clone(), q.title.clone(), false)];
-        let stripped = strip_artist_decorations(&q.artist);
-        if !stripped.is_empty() && stripped != q.artist {
-            pairs.push((stripped.clone(), q.title.clone(), false));
+        let mut hint_parts = vec![q.artist.clone()];
+        hint_parts.extend(q.artist_aliases.iter().cloned());
+        if let Some((ref alt_a, _)) = q.alt_split {
+            hint_parts.push(alt_a.clone());
+        }
+        let all_artist_hint = hint_parts.join(" ");
+
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut push_pair = |a: &str, t: &str| {
+            let a_t = a.trim().to_string();
+            let t_t = t.trim().to_string();
+            if t_t.is_empty() {
+                return;
+            }
+            if !pairs.iter().any(|(pa, pt)| pa == &a_t && pt == &t_t) {
+                pairs.push((a_t, t_t));
+            }
+        };
+
+        push_pair(&q.artist, &q.title);
+        if let Some(ref qt) = q.quoted_title {
+            for alias in &q.artist_aliases {
+                push_pair(alias, qt);
+            }
+            push_pair(&q.artist, qt);
+        }
+        for alias in &q.artist_aliases {
+            push_pair(alias, &q.title);
         }
         if let Some((ref alt_a, ref alt_t)) = q.alt_split {
-            pairs.push((alt_a.clone(), alt_t.clone(), false));
+            push_pair(alt_a, alt_t);
             let alt_s = strip_artist_decorations(alt_a);
-            if !alt_s.is_empty() && &alt_s != alt_a {
-                pairs.push((alt_s, alt_t.clone(), false));
+            if !alt_s.is_empty() {
+                push_pair(&alt_s, alt_t);
             }
         }
         if let Some(ref qt) = q.quoted_title {
-            if !stripped.is_empty() {
-                pairs.push((stripped.clone(), qt.clone(), false));
-            }
-            if !q.artist.is_empty() && q.artist != stripped {
-                pairs.push((q.artist.clone(), qt.clone(), false));
-            }
-            pairs.push((String::new(), qt.clone(), true));
+            push_pair("", qt);
         }
-        if !q.artist.is_empty() {
-            pairs.push((String::new(), q.title.clone(), true));
-        }
+        push_pair("", &q.title);
 
         let mut fallback_plain: Option<LrcLibRecord> = None;
-        for (idx, (cand_a, cand_t, title_only)) in pairs.into_iter().enumerate() {
+        for (idx, (cand_a, cand_t)) in pairs.into_iter().enumerate() {
             let album_arg = if idx == 0 { q.album.as_str() } else { "" };
-            let Some(rec) =
-                self.lookup_candidate_pair(&cand_a, &cand_t, album_arg, q.duration_secs, title_only)?
+            let Some(rec) = self.lookup_candidate_pair(
+                &cand_a,
+                &cand_t,
+                album_arg,
+                q.duration_secs,
+                &all_artist_hint,
+            )?
             else {
                 continue;
             };
@@ -350,16 +372,16 @@ fn pick_best_candidate(
     expected_artist: &str,
     expected_title: &str,
     duration_secs: Option<u64>,
-    require_artist_or_duration: bool,
 ) -> Option<LrcLibRecord> {
     let exp_title_l = expected_title.trim().to_lowercase();
     let exp_artist_tokens = normalize_tokens(expected_artist);
+    let has_artist_hint = !exp_artist_tokens.is_empty();
 
     results
         .into_iter()
         .filter(|r| !r.instrumental.unwrap_or(false) && (has_synced(r) || has_plain(r)))
         .filter(|r| {
-            if require_artist_or_duration {
+            if has_artist_hint {
                 true
             } else if let (Some(target), Some(cand)) = (duration_secs, r.duration) {
                 (target as f64 - cand).abs() <= 12.0
@@ -377,7 +399,7 @@ fn pick_best_candidate(
                 } else if diff <= 8.0 {
                     score += 200;
                 } else {
-                    score -= (diff as i64).min(400);
+                    score -= (diff as i64).min(300);
                 }
             }
 
@@ -389,19 +411,21 @@ fn pick_best_candidate(
                 .to_lowercase();
             if !exp_title_l.is_empty() && !cand_title_l.is_empty() {
                 if cand_title_l == exp_title_l {
-                    score += 400;
+                    score += 450;
                 } else if cand_title_l.contains(&exp_title_l) || exp_title_l.contains(&cand_title_l) {
                     score += 200;
                 }
             }
 
-            if !exp_artist_tokens.is_empty() {
+            if has_artist_hint {
                 let cand_artist_tokens = normalize_tokens(r.artist_name.as_deref().unwrap_or(""));
-                if exp_artist_tokens
+                let matches_artist = exp_artist_tokens
                     .iter()
-                    .any(|t| cand_artist_tokens.iter().any(|ct| ct == t || ct.contains(t)))
-                {
-                    score += 300;
+                    .any(|t| cand_artist_tokens.iter().any(|ct| ct == t || ct.contains(t)));
+                if matches_artist {
+                    score += 900;
+                } else {
+                    score -= 900;
                 }
             }
 
@@ -424,6 +448,7 @@ impl LyricsProvider for LrcLibClient {
             duration_secs,
             alt_split: None,
             quoted_title: None,
+            artist_aliases: vec![artist.to_string()],
         };
         self.lookup_query(&q)
     }
@@ -486,4 +511,40 @@ pub fn fetch_lyrics_for_track(
     }
 
     Ok(Some(track))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artist_match_beats_unrelated_duration_match() {
+        let wrong_english = LrcLibRecord {
+            id: Some(1),
+            track_name: Some("Avid".to_string()),
+            artist_name: Some("Unrelated English Band".to_string()),
+            duration: Some(186.0),
+            instrumental: Some(false),
+            plain_lyrics: Some("Can you wait?".to_string()),
+            synced_lyrics: Some("[00:05.00] Can you wait?".to_string()),
+        };
+        let real_japanese = LrcLibRecord {
+            id: Some(2),
+            track_name: Some("Avid".to_string()),
+            artist_name: Some("SawanoHiroyuki[nZk]:mizuki".to_string()),
+            duration: Some(249.0),
+            instrumental: Some(false),
+            plain_lyrics: Some("か弱い光が指差す先".to_string()),
+            synced_lyrics: Some("[00:12.68] か弱い光が指差す先".to_string()),
+        };
+
+        let chosen = pick_best_candidate(
+            vec![wrong_english, real_japanese],
+            "澤野弘之 SawanoHiroyuki mizuki",
+            "Avid",
+            Some(186),
+        )
+        .expect("should pick a candidate");
+        assert_eq!(chosen.artist_name.as_deref(), Some("SawanoHiroyuki[nZk]:mizuki"));
+    }
 }
