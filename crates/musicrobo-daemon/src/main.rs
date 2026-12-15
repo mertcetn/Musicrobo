@@ -1,8 +1,8 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource, SpectrumSnapshot};
 use musicrobo_core::{
     AudioSourcePreference, DragHandle, PixelRect, SnapGuides, WidgetKind, WidgetProfile,
-    apply_drag_and_snap, compute_locked_viewport_rect, default_profile_path, hit_test_widgets,
-    load_or_create_profile, save_profile,
+    apply_drag_and_snap, default_profile_path, hit_test_widgets, load_or_create_profile,
+    save_profile,
 };
 use musicrobo_lyrics::lrclib::SidecarForcedAligner;
 use musicrobo_lyrics::{LyricsTrack, default_lyrics_cache_dir, fetch_lyrics_for_track};
@@ -12,7 +12,7 @@ use musicrobo_media::{
 };
 use musicrobo_platform::{
     DesktopAttachment, TrayCommand, TrayHandle, attach_behind_desktop_icons_on_monitor,
-    enumerate_display_monitors, find_pids_by_name, is_foreground_fullscreen, local_clock_hhmm,
+    enumerate_display_monitors, find_pids_by_name, is_desktop_monitor_occluded, local_clock_hhmm,
     reposition_desktop_overlay_rect, set_edit_mode,
 };
 use musicrobo_render::{
@@ -28,6 +28,8 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
+#[cfg(target_os = "windows")]
+use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowAttributes, WindowId};
 
 #[derive(Debug, Clone)]
@@ -211,8 +213,6 @@ fn main() {
         duration_secs,
         playback_clock: PlaybackClock::default(),
         last_prewarmed_lyrics_key: String::new(),
-        current_viewport: (0, 0, 1920, 1080),
-        current_render_scale: 1.0,
     };
 
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -409,8 +409,6 @@ struct DaemonApp {
     duration_secs: u64,
     playback_clock: PlaybackClock,
     last_prewarmed_lyrics_key: String,
-    current_viewport: (i32, i32, u32, u32),
-    current_render_scale: f32,
 }
 
 impl DaemonApp {
@@ -436,82 +434,21 @@ impl DaemonApp {
         }
     }
 
-    fn active_render_scale(&self) -> f32 {
-        if self.edit_mode {
-            1.0
-        } else {
-            self.profile.render_scale.clamp(0.5, 1.0)
-        }
-    }
-
     fn sync_overlay_viewport(&mut self, force_monitor_rebind: bool) {
-        let rscale = self.active_render_scale();
-        let scale_changed = (rscale - self.current_render_scale).abs() > 0.005;
+        if !force_monitor_rebind {
+            return;
+        }
         let Some(ref mut att) = self.attachment else {
             return;
         };
-        let (_, _, mon_w, mon_h) = att.monitor_rect;
-        let (sub_rect, desired_vp) = if self.edit_mode {
-            (None, (0, 0, mon_w, mon_h))
-        } else {
-            let r = compute_locked_viewport_rect(&self.profile, mon_w, mon_h);
-            (Some(r), r)
-        };
-        if (force_monitor_rebind || desired_vp != self.current_viewport)
-            && let Ok((w, h)) = reposition_desktop_overlay_rect(
-                att,
-                self.profile.target_monitor.as_deref(),
-                sub_rect,
-                self.edit_mode,
-            )
+        if let Ok((w, h)) = reposition_desktop_overlay_rect(
+            att,
+            self.profile.target_monitor.as_deref(),
+            None,
+            self.edit_mode,
+        ) && let Some(ref mut renderer) = self.renderer
         {
-            // Re-evaluate locked bounds if target monitor resolution changed.
-            let (_, _, new_mon_w, new_mon_h) = att.monitor_rect;
-            if force_monitor_rebind
-                && !self.edit_mode
-                && (new_mon_w != mon_w || new_mon_h != mon_h)
-            {
-                let r2 = compute_locked_viewport_rect(&self.profile, new_mon_w, new_mon_h);
-                if let Ok((w2, h2)) = reposition_desktop_overlay_rect(
-                    att,
-                    self.profile.target_monitor.as_deref(),
-                    Some(r2),
-                    false,
-                ) {
-                    self.current_viewport = (r2.0, r2.1, w2, h2);
-                    self.current_render_scale = rscale;
-                    if let Some(ref mut renderer) = self.renderer {
-                        renderer.resize_scaled(
-                            ((w2 as f32) * rscale).round().max(32.0) as u32,
-                            ((h2 as f32) * rscale).round().max(32.0) as u32,
-                            w2,
-                            h2,
-                        );
-                    }
-                    return;
-                }
-            }
-            self.current_viewport = (desired_vp.0, desired_vp.1, w, h);
-            self.current_render_scale = rscale;
-            if let Some(ref mut renderer) = self.renderer {
-                renderer.resize_scaled(
-                    ((w as f32) * rscale).round().max(32.0) as u32,
-                    ((h as f32) * rscale).round().max(32.0) as u32,
-                    w,
-                    h,
-                );
-            }
-        } else if scale_changed {
-            self.current_render_scale = rscale;
-            let (_, _, w, h) = self.current_viewport;
-            if let Some(ref mut renderer) = self.renderer {
-                renderer.resize_scaled(
-                    ((w as f32) * rscale).round().max(32.0) as u32,
-                    ((h as f32) * rscale).round().max(32.0) as u32,
-                    w,
-                    h,
-                );
-            }
+            renderer.resize(w, h);
         }
     }
 
@@ -670,12 +607,16 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             .map(|m| m.size())
             .unwrap_or_else(|| winit::dpi::PhysicalSize::new(1920, 1080));
 
-        let attrs = WindowAttributes::default()
+        let mut attrs = WindowAttributes::default()
             .with_title("Musicrobo")
             .with_decorations(false)
             .with_transparent(true)
             .with_inner_size(size)
             .with_position(winit::dpi::PhysicalPosition::new(0, 0));
+        #[cfg(target_os = "windows")]
+        {
+            attrs = attrs.with_no_redirection_bitmap(true);
+        }
 
         let window = Arc::new(
             event_loop
@@ -700,7 +641,6 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         )
         .expect("Failed to attach overlay behind desktop icons");
 
-        self.current_viewport = (0, 0, attachment.monitor_rect.2, attachment.monitor_rect.3);
         renderer.resize(attachment.monitor_rect.2, attachment.monitor_rect.3);
 
         self.window = Some(window);
@@ -779,14 +719,8 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
-                let rscale = self.active_render_scale();
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.resize_scaled(
-                        ((new_size.width as f32) * rscale).round().max(32.0) as u32,
-                        ((new_size.height as f32) * rscale).round().max(32.0) as u32,
-                        new_size.width,
-                        new_size.height,
-                    );
+                    renderer.resize(new_size.width, new_size.height);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -859,14 +793,6 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if self.last_fullscreen_check.elapsed() >= Duration::from_millis(250) {
-                    self.is_occluded = is_foreground_fullscreen(
-                        self.self_pid,
-                        self.attachment.as_ref().map(|a| a.overlay_hwnd),
-                    );
-                    self.last_fullscreen_check = Instant::now();
-                }
-
                 let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.0, 0.1);
                 self.last_frame = Instant::now();
 
@@ -950,11 +876,8 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             hovered_control: self.hovered_control,
                             snap_guides: self.snap_guides,
                             lyrics_track: lyrics_track.as_deref(),
-                            monitor_size: (mon_w * rscale, mon_h * rscale),
-                            viewport_origin: (
-                                (self.current_viewport.0 as f32) * rscale,
-                                (self.current_viewport.1 as f32) * rscale,
-                            ),
+                            monitor_size: (mon_w, mon_h),
+                            viewport_origin: (0.0, 0.0),
                             render_scale: rscale,
                         };
                         if let Err(e) = renderer.render(&scene) {
@@ -977,10 +900,25 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
 
         self.maybe_reload_profile();
 
-        if self.is_occluded {
-            self.next_frame_at = Instant::now() + Duration::from_millis(250);
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
-            return;
+        if !self.edit_mode {
+            let was_occluded = self.is_occluded;
+            if self.last_fullscreen_check.elapsed() >= Duration::from_millis(250) {
+                self.is_occluded = is_desktop_monitor_occluded(
+                    self.self_pid,
+                    self.attachment.as_ref().map(|a| a.overlay_hwnd),
+                );
+                self.last_fullscreen_check = Instant::now();
+            }
+            if self.is_occluded {
+                self.next_frame_at = Instant::now() + Duration::from_millis(250);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+                return;
+            }
+            if was_occluded {
+                self.next_frame_at = Instant::now();
+            }
+        } else {
+            self.is_occluded = false;
         }
 
         let (is_playing, is_silent) = self

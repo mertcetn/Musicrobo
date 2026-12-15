@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas};
 use musicrobo_core::{
     CustomShapeDef, LyricsRevealMode, PaletteMode, PixelRect, ShapeMode, SnapGuides, WidgetConfig,
-    WidgetKind, WidgetProfile,
+    WidgetKind, WidgetProfile, compute_widget_surface_rect,
 };
 use musicrobo_lyrics::planner::{
     KineticPhraseLayout, WordTier, active_line_at, evaluate_word_motion, plan_kinetic_phrase,
@@ -305,6 +305,13 @@ struct CachedPhrase {
     layout: KineticPhraseLayout,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct LyricsDirtyInfo {
+    phrase_key: String,
+    line_idx: usize,
+    words: Vec<(u8, u16, u8)>,
+}
+
 struct CachedLabel {
     text: String,
     width: u32,
@@ -323,17 +330,53 @@ struct CachedShape {
 struct DCompVisualState {
     device: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
     _target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
-    visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
-    scale_transform: windows::Win32::Graphics::DirectComposition::IDCompositionScaleTransform,
+    root_visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+    edit_visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+    edit_scale: windows::Win32::Graphics::DirectComposition::IDCompositionScaleTransform,
+    mode_is_edit: bool,
+    attached_widget_ids: Vec<String>,
 }
 
 #[cfg(target_os = "windows")]
 impl DCompVisualState {
+    fn create_child_visual_on(
+        device: &windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
+    ) -> Result<
+        (
+            windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+            windows::Win32::Graphics::DirectComposition::IDCompositionScaleTransform,
+        ),
+        String,
+    > {
+        use windows::Win32::Graphics::DirectComposition::DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR;
+
+        unsafe {
+            let visual = device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual failed: {e}"))?;
+            visual
+                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)
+                .map_err(|e| format!("SetBitmapInterpolationMode failed: {e}"))?;
+            let scale_transform = device
+                .CreateScaleTransform()
+                .map_err(|e| format!("CreateScaleTransform failed: {e}"))?;
+            scale_transform
+                .SetScaleX2(1.0)
+                .map_err(|e| format!("SetScaleX2 failed: {e}"))?;
+            scale_transform
+                .SetScaleY2(1.0)
+                .map_err(|e| format!("SetScaleY2 failed: {e}"))?;
+            visual
+                .SetTransform(&scale_transform)
+                .map_err(|e| format!("SetTransform failed: {e}"))?;
+            Ok((visual, scale_transform))
+        }
+    }
+
     fn new(window: &Window) -> Result<Self, String> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::DirectComposition::{
-            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCompositionCreateDevice,
-            IDCompositionDevice,
+            DCompositionCreateDevice, IDCompositionDevice,
         };
         use windows::Win32::Graphics::Dxgi::IDXGIDevice;
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -355,47 +398,91 @@ impl DCompVisualState {
             let target = device
                 .CreateTargetForHwnd(hwnd, true)
                 .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
-            let visual = device
+            let root_visual = device
                 .CreateVisual()
-                .map_err(|e| format!("CreateVisual failed: {e}"))?;
-            visual
-                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)
-                .map_err(|e| format!("SetBitmapInterpolationMode failed: {e}"))?;
-            let scale_transform = device
-                .CreateScaleTransform()
-                .map_err(|e| format!("CreateScaleTransform failed: {e}"))?;
-            scale_transform
-                .SetScaleX2(1.0)
-                .map_err(|e| format!("SetScaleX2 failed: {e}"))?;
-            scale_transform
-                .SetScaleY2(1.0)
-                .map_err(|e| format!("SetScaleY2 failed: {e}"))?;
-            visual
-                .SetTransform(&scale_transform)
-                .map_err(|e| format!("SetTransform failed: {e}"))?;
+                .map_err(|e| format!("CreateVisual (root) failed: {e}"))?;
             target
-                .SetRoot(&visual)
+                .SetRoot(&root_visual)
                 .map_err(|e| format!("SetRoot failed: {e}"))?;
+
+            let (edit_visual, edit_scale) = Self::create_child_visual_on(&device)?;
+            root_visual
+                .AddVisual(&edit_visual, false, None)
+                .map_err(|e| format!("AddVisual (edit) failed: {e}"))?;
 
             Ok(Self {
                 device,
                 _target: target,
-                visual,
-                scale_transform,
+                root_visual,
+                edit_visual,
+                edit_scale,
+                mode_is_edit: true,
+                attached_widget_ids: Vec::new(),
             })
         }
     }
 
-    fn visual_raw(&self) -> *mut core::ffi::c_void {
-        windows_core::Interface::as_raw(&self.visual)
+    fn edit_visual_raw(&self) -> *mut core::ffi::c_void {
+        windows_core::Interface::as_raw(&self.edit_visual)
     }
 
-    fn set_scale_and_commit(&self, scale_x: f32, scale_y: f32) {
+    fn create_child_visual(
+        &self,
+    ) -> Result<
+        (
+            windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+            windows::Win32::Graphics::DirectComposition::IDCompositionScaleTransform,
+        ),
+        String,
+    > {
+        Self::create_child_visual_on(&self.device)
+    }
+
+    fn set_edit_scale_and_commit(&self, scale_x: f32, scale_y: f32) {
         unsafe {
-            let _ = self.scale_transform.SetScaleX2(scale_x);
-            let _ = self.scale_transform.SetScaleY2(scale_y);
+            let _ = self.edit_scale.SetScaleX2(scale_x);
+            let _ = self.edit_scale.SetScaleY2(scale_y);
             let _ = self.device.Commit();
         }
+    }
+
+    fn attach_edit_mode(&mut self) {
+        if self.mode_is_edit {
+            return;
+        }
+        unsafe {
+            let _ = self.root_visual.RemoveAllVisuals();
+            let _ = self.root_visual.AddVisual(&self.edit_visual, false, None);
+        }
+        self.mode_is_edit = true;
+        self.attached_widget_ids.clear();
+        self.commit();
+    }
+
+    fn sync_locked_visuals(
+        &mut self,
+        ordered: &[(&str, &windows::Win32::Graphics::DirectComposition::IDCompositionVisual)],
+    ) -> bool {
+        let same_tree = !self.mode_is_edit
+            && self.attached_widget_ids.len() == ordered.len()
+            && self
+                .attached_widget_ids
+                .iter()
+                .zip(ordered.iter())
+                .all(|(a, (b, _))| a == b);
+        if same_tree {
+            return false;
+        }
+
+        unsafe {
+            let _ = self.root_visual.RemoveAllVisuals();
+            for (_, vis) in ordered {
+                let _ = self.root_visual.AddVisual(*vis, false, None);
+            }
+        }
+        self.mode_is_edit = false;
+        self.attached_widget_ids = ordered.iter().map(|(id, _)| (*id).to_string()).collect();
+        true
     }
 
     fn commit(&self) {
@@ -405,13 +492,109 @@ impl DCompVisualState {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[derive(Clone, PartialEq)]
+struct VisualizerStaticKey {
+    rect: (i32, i32, u32, u32),
+    scale_bits: u32,
+    shape_mode: ShapeMode,
+    palette_mode: PaletteMode,
+    primary_bits: [u32; 3],
+    secondary_bits: [u32; 3],
+    has_album_art: bool,
+    show_album_art: bool,
+    inner_radius_bits: u32,
+    sensitivity_bits: u32,
+    glow_bits: u32,
+    spin_bits: u32,
+    custom_shape: CustomShapeDef,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, PartialEq)]
+enum WidgetDirtySignature {
+    Visualizer {
+        idle_static: bool,
+        key: VisualizerStaticKey,
+    },
+    Clock {
+        text: String,
+        rect: (i32, i32, u32, u32),
+        scale_bits: u32,
+    },
+    PlaybackControls {
+        title: String,
+        artist: String,
+        timer: String,
+        is_playing: bool,
+        progress_px: i32,
+        show_timer: bool,
+        show_progress_bar: bool,
+        glass_bits: u32,
+        accent_bits: [u32; 3],
+        rect: (i32, i32, u32, u32),
+        scale_bits: u32,
+    },
+    Lyrics {
+        phrase_key: String,
+        line_idx: usize,
+        words: Vec<(u8, u16, u8)>,
+        accent_bits: [u32; 3],
+        accent_hi_bits: [u32; 3],
+        font_bits: u32,
+        emphasis_bits: u32,
+        glow_bits: u32,
+        rect: (i32, i32, u32, u32),
+        scale_bits: u32,
+    },
+}
+
+#[cfg(target_os = "windows")]
+impl WidgetDirtySignature {
+    fn matches_cached(&self, prev: Option<&Self>) -> bool {
+        let Some(prev) = prev else {
+            return false;
+        };
+        match (prev, self) {
+            (
+                Self::Visualizer {
+                    idle_static: true,
+                    key: prev_key,
+                },
+                Self::Visualizer {
+                    idle_static: true,
+                    key: curr_key,
+                },
+            ) => prev_key == curr_key,
+            (Self::Visualizer { .. }, _) | (_, Self::Visualizer { .. }) => false,
+            _ => prev == self,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WidgetSurfaceSlot {
+    // Declare `surface` before `visual` so `surface` drops before its DComp visual.
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+    scale_transform: windows::Win32::Graphics::DirectComposition::IDCompositionScaleTransform,
+    physical_rect: (i32, i32, u32, u32),
+    render_scale_bits: u32,
+    last_dirty: Option<WidgetDirtySignature>,
+}
+
 /// Unified single-device `wgpu` renderer for modular desktop widgets.
 pub struct VisualizerSceneRenderer {
+    // Drop child surfaces before `dcomp` and `device`/`instance`.
+    #[cfg(target_os = "windows")]
+    widget_surfaces: HashMap<String, WidgetSurfaceSlot>,
     surface: wgpu::Surface<'static>,
     #[cfg(target_os = "windows")]
     dcomp: DCompVisualState,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    instance: wgpu::Instance,
     config: wgpu::SurfaceConfiguration,
     alpha_mode: wgpu::CompositeAlphaMode,
     backend: wgpu::Backend,
@@ -476,7 +659,7 @@ impl VisualizerSceneRenderer {
         #[cfg(target_os = "windows")]
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                dcomp.visual_raw(),
+                dcomp.edit_visual_raw(),
             ))
         }
         .map_err(|e| format!("create_surface_unsafe failed: {e}"))?;
@@ -902,11 +1085,14 @@ impl VisualizerSceneRenderer {
             .expect("preview phrase must parse");
 
         Ok(Self {
+            #[cfg(target_os = "windows")]
+            widget_surfaces: HashMap::new(),
             surface,
             #[cfg(target_os = "windows")]
             dcomp,
             device,
             queue,
+            instance,
             config,
             alpha_mode,
             backend,
@@ -982,10 +1168,14 @@ impl VisualizerSceneRenderer {
         {
             let scale_x = (display_w.max(1) as f32) / (sw as f32);
             let scale_y = (display_h.max(1) as f32) / (sh as f32);
-            self.dcomp.set_scale_and_commit(scale_x, scale_y);
+            self.dcomp.set_edit_scale_and_commit(scale_x, scale_y);
         }
 
-        let screen = [sw as f32, sh as f32];
+        self.write_screen_uniforms(sw as f32, sh as f32);
+    }
+
+    fn write_screen_uniforms(&self, width: f32, height: f32) {
+        let screen = [width, height];
         let ui_uniforms = UiUniforms {
             screen_size: screen,
             _pad: [0.0; 2],
@@ -1102,8 +1292,6 @@ impl VisualizerSceneRenderer {
 
     pub fn render(&mut self, state: &SceneRenderState<'_>) -> Result<(), String> {
         self.msdf_atlas.drain_baked(&self.queue, 16);
-        let screen_w = self.config.width as f32;
-        let screen_h = self.config.height as f32;
 
         // Smooth palette transition when switching tracks.
         for c in 0..3 {
@@ -1121,6 +1309,18 @@ impl VisualizerSceneRenderer {
                 state.bands[i * 4 + 3],
             ];
         }
+
+        #[cfg(target_os = "windows")]
+        if !state.edit_mode {
+            return self.render_locked_multi_visual(state, packed);
+        }
+
+        #[cfg(target_os = "windows")]
+        self.dcomp.attach_edit_mode();
+
+        let screen_w = self.config.width as f32;
+        let screen_h = self.config.height as f32;
+        self.write_screen_uniforms(screen_w, screen_h);
 
         // Collect UI draw batches: (instances, optional_label_key)
         let mut solid_instances: Vec<UiInstance> = Vec::new();
@@ -1218,320 +1418,30 @@ impl VisualizerSceneRenderer {
                     radial_widget = Some(widget);
                 }
                 WidgetKind::PlaybackControls => {
-                    let layout = controls_layout_scaled(rect, ui_scale);
-                    let glass_a = widget.style.glass_opacity.clamp(0.15, 0.92);
-                    // Frosted dark glass card.
-                    solid_instances.push(UiInstance {
-                        rect: [rect.left, rect.top, rect.width(), rect.height()],
-                        color: [0.05, 0.07, 0.11, glass_a],
-                        border_color: [1.0, 1.0, 1.0, 0.16],
-                        params: [18.0, 1.2, 0.0, 0.0],
-                    });
-
-                    // Track title & artist text.
-                    let display_title = if state.track_title.is_empty() {
-                        "No Active Media Session".to_string()
-                    } else if state.track_artist.is_empty() {
-                        state.track_title.to_string()
-                    } else {
-                        format!("{} — {}", state.track_artist, state.track_title)
-                    };
-                    self.ensure_label_bind_group(
-                        "track_title",
-                        &display_title,
-                        LabelSpec {
-                            width: layout.title_area.width() as u32,
-                            height: layout.title_area.height() as u32,
-                            font_size: 15.0 * ui_scale,
-                            bold: true,
-                            color_rgba: [255, 255, 255, 255],
-                            centered: false,
-                        },
+                    self.prepare_playback_controls(
+                        widget,
+                        rect,
+                        ui_scale,
+                        state,
+                        accent,
+                        accent_hi,
+                        &mut solid_instances,
+                        &mut label_draws,
                     );
-                    label_draws.push((
-                        "track_title".to_string(),
-                        UiInstance {
-                            rect: [
-                                layout.title_area.left,
-                                layout.title_area.top,
-                                layout.title_area.width(),
-                                layout.title_area.height(),
-                            ],
-                            color: [0.95, 0.97, 1.0, 0.96],
-                            border_color: [0.0; 4],
-                            params: [0.0, 0.0, 1.0, 0.0],
-                        },
-                    ));
-
-                    // Timer text.
-                    if widget.style.show_timer {
-                        self.ensure_label_bind_group(
-                            "timer",
-                            state.timer_text,
-                            LabelSpec {
-                                width: layout.timer_area.width() as u32,
-                                height: layout.timer_area.height() as u32,
-                                font_size: 13.0 * ui_scale,
-                                bold: false,
-                                color_rgba: [255, 255, 255, 255],
-                                centered: true,
-                            },
-                        );
-                        label_draws.push((
-                            "timer".to_string(),
-                            UiInstance {
-                                rect: [
-                                    layout.timer_area.left,
-                                    layout.timer_area.top + 1.0,
-                                    layout.timer_area.width(),
-                                    layout.timer_area.height(),
-                                ],
-                                color: [0.76, 0.84, 0.92, 0.88],
-                                border_color: [0.0; 4],
-                                params: [0.0, 0.0, 1.0, 0.0],
-                            },
-                        ));
-                    }
-
-                    // Progress bar.
-                    if widget.style.show_progress_bar {
-                        let pb = layout.progress_bar;
-                        solid_instances.push(UiInstance {
-                            rect: [pb.left, pb.top, pb.width(), pb.height()],
-                            color: [1.0, 1.0, 1.0, 0.14],
-                            border_color: [0.0; 4],
-                            params: [3.0, 0.0, 0.0, 0.0],
-                        });
-                        let progress = if state.duration_ms > 0 {
-                            (state.position_ms as f32 / state.duration_ms as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let fill_w = (pb.width() * progress).max(4.0);
-                        solid_instances.push(UiInstance {
-                            rect: [pb.left, pb.top, fill_w, pb.height()],
-                            color: [accent[0], accent[1], accent[2], 0.95],
-                            border_color: [0.0; 4],
-                            params: [3.0, 0.0, 0.0, 0.0],
-                        });
-                    }
-
-                    // Transport buttons (Prev, Play/Pause, Next).
-                    let prev_hover = state.hovered_control == Some(ControlButton::Previous);
-                    let play_hover = state.hovered_control == Some(ControlButton::PlayPause);
-                    let next_hover = state.hovered_control == Some(ControlButton::Next);
-
-                    solid_instances.push(UiInstance {
-                        rect: [
-                            layout.prev_btn.left,
-                            layout.prev_btn.top,
-                            layout.prev_btn.width(),
-                            layout.prev_btn.height(),
-                        ],
-                        color: if prev_hover {
-                            [accent_hi[0], accent_hi[1], accent_hi[2], 1.0]
-                        } else {
-                            [0.88, 0.92, 0.98, 0.85]
-                        },
-                        border_color: [0.0; 4],
-                        params: [0.0, 0.0, 4.0, 0.0],
-                    });
-
-                    // Play/Pause pill backdrop + icon.
-                    solid_instances.push(UiInstance {
-                        rect: [
-                            layout.play_btn.left,
-                            layout.play_btn.top,
-                            layout.play_btn.width(),
-                            layout.play_btn.height(),
-                        ],
-                        color: if play_hover {
-                            [accent[0], accent[1], accent[2], 0.35]
-                        } else {
-                            [1.0, 1.0, 1.0, 0.12]
-                        },
-                        border_color: [accent[0], accent[1], accent[2], 0.55],
-                        params: [17.0, 1.0, 0.0, 0.0],
-                    });
-                    solid_instances.push(UiInstance {
-                        rect: [
-                            layout.play_btn.left + 4.0,
-                            layout.play_btn.top + 4.0,
-                            layout.play_btn.width() - 8.0,
-                            layout.play_btn.height() - 8.0,
-                        ],
-                        color: [0.97, 0.99, 1.0, 1.0],
-                        border_color: [0.0; 4],
-                        params: [0.0, 0.0, if state.is_playing { 3.0 } else { 2.0 }, 0.0],
-                    });
-
-                    solid_instances.push(UiInstance {
-                        rect: [
-                            layout.next_btn.left,
-                            layout.next_btn.top,
-                            layout.next_btn.width(),
-                            layout.next_btn.height(),
-                        ],
-                        color: if next_hover {
-                            [accent_hi[0], accent_hi[1], accent_hi[2], 1.0]
-                        } else {
-                            [0.88, 0.92, 0.98, 0.85]
-                        },
-                        border_color: [0.0; 4],
-                        params: [0.0, 0.0, 5.0, 0.0],
-                    });
                 }
                 WidgetKind::ClockInfo => {
-                    let cw = rect.width().max(80.0);
-                    let ch = rect.height().max(40.0);
-                    self.ensure_label_bind_group(
-                        "clock",
-                        state.clock_text,
-                        LabelSpec {
-                            width: cw as u32,
-                            height: ch as u32,
-                            font_size: (ch * 0.58).clamp(12.0, 48.0),
-                            bold: false,
-                            color_rgba: [255, 255, 255, 255],
-                            centered: true,
-                        },
-                    );
-                    label_draws.push((
-                        "clock".to_string(),
-                        UiInstance {
-                            rect: [rect.left, rect.top, cw, ch],
-                            color: [0.92, 0.96, 1.0, 0.92],
-                            border_color: [0.0; 4],
-                            params: [0.0, 0.0, 1.0, 0.0],
-                        },
-                    ));
+                    self.prepare_clock(widget, rect, ui_scale, state.clock_text, &mut label_draws);
                 }
                 WidgetKind::KineticLyrics => {
-                    let adjusted_pos = state.position_ms + widget.style.lyrics_offset_ms;
-                    let active = state
-                        .lyrics_track
-                        .and_then(|t| active_line_at(t, adjusted_pos));
-
-                    let (phrase_key, line_idx, line_ref, effective_pos) =
-                        if let Some((idx, line)) = active {
-                            let key = state
-                                .lyrics_track
-                                .map(|t| t.cache_key.as_str())
-                                .unwrap_or("");
-                            (key.to_string(), idx, line.clone(), adjusted_pos)
-                        } else if state.edit_mode {
-                            // Preview phrase in Edit Mode so users can position/resize while paused.
-                            (
-                                "__edit_preview__".to_string(),
-                                0,
-                                self.preview_line.clone(),
-                                4_000,
-                            )
-                        } else {
-                            continue;
-                        };
-
-                    let scaled_font = widget.style.lyrics_font_size * ui_scale;
-                    let width_px = rect.width().round() as i32;
-                    let font_bits = scaled_font.to_bits();
-                    let emph_bits = widget.style.lyrics_emphasis_scale.to_bits();
-                    let cache_hit = self.cached_phrase.as_ref().is_some_and(|c| {
-                        c.cache_key == phrase_key
-                            && c.line_index == line_idx
-                            && c.width_px == width_px
-                            && c.font_bits == font_bits
-                            && c.emphasis_bits == emph_bits
-                    });
-                    if !cache_hit {
-                        let layout = plan_kinetic_phrase(
-                            &line_ref,
-                            rect.width(),
-                            scaled_font,
-                            widget.style.lyrics_emphasis_scale,
-                        );
-                        self.cached_phrase = Some(CachedPhrase {
-                            cache_key: phrase_key,
-                            line_index: line_idx,
-                            width_px,
-                            font_bits,
-                            emphasis_bits: emph_bits,
-                            layout,
-                        });
-                    }
-
-                    if let Some(ref cached) = self.cached_phrase {
-                        let layout = &cached.layout;
-                        let vert_pad = ((rect.height() - layout.total_height) * 0.5).max(8.0);
-                        let base_font = scaled_font;
-                        let instant_line = !line_ref.has_word_timings
-                            && widget.style.lyrics_reveal_mode == LyricsRevealMode::InstantLine;
-
-                        for (word_idx, word) in layout.words.iter().enumerate() {
-                            let (anim_scale, alpha, glow_boost) = if instant_line {
-                                let mut quick_word = word.clone();
-                                quick_word.start_ms =
-                                    layout.line_start_ms + (word_idx as i64 * 40).min(320);
-                                quick_word.end_ms = layout.line_end_ms;
-                                evaluate_word_motion(&quick_word, layout.line_end_ms, effective_pos)
-                            } else {
-                                evaluate_word_motion(word, layout.line_end_ms, effective_pos)
-                            };
-                            if alpha <= 0.01 {
-                                continue;
-                            }
-
-                            let font_px = base_font * word.scale * anim_scale;
-                            let shaped = self.msdf_atlas.shape_word_em(&word.text, word.bold);
-                            let word_w_px = shaped.advance_em * font_px;
-                            let baseline_x = rect.left + word.rel_x - word_w_px * 0.5;
-                            let baseline_y = rect.top + vert_pad + word.rel_y + font_px * 0.25;
-
-                            let (color_rgb, glow_rgb) = match word.tier {
-                                WordTier::Connector => ([0.84, 0.88, 0.94], accent),
-                                WordTier::Normal => ([0.95, 0.96, 0.98], accent),
-                                WordTier::Emphasis => (
-                                    [
-                                        (0.95 + accent_hi[0] * 0.15).min(1.0),
-                                        (0.92 + accent_hi[1] * 0.12).min(1.0),
-                                        (0.86 + accent_hi[2] * 0.14).min(1.0),
-                                    ],
-                                    accent_hi,
-                                ),
-                            };
-                            let glow_alpha = ((word.glow_weight + glow_boost + state.rms * 0.45)
-                                * widget.style.glow_intensity)
-                                .clamp(0.0, 1.5);
-
-                            for g in &shaped.glyphs {
-                                let Some(entry) = self.msdf_atlas.get_or_insert_glyph(
-                                    &self.queue,
-                                    g.font_id,
-                                    g.glyph_id,
-                                ) else {
-                                    continue;
-                                };
-
-                                let quad_left = baseline_x
-                                    + (g.x_em + entry.bbox_x_min_em - entry.pad_em) * font_px;
-                                let quad_top =
-                                    baseline_y - (entry.bbox_y_max_em + entry.pad_em) * font_px;
-                                let quad_w = entry.tile_w * entry.em_per_tile_px * font_px;
-                                let quad_h = entry.tile_h * entry.em_per_tile_px * font_px;
-
-                                lyrics_instances.push(LyricsInstance {
-                                    rect: [quad_left, quad_top, quad_w, quad_h],
-                                    uv_rect: entry.uv_rect,
-                                    color: [color_rgb[0], color_rgb[1], color_rgb[2], alpha],
-                                    glow_color: [
-                                        glow_rgb[0],
-                                        glow_rgb[1],
-                                        glow_rgb[2],
-                                        glow_alpha,
-                                    ],
-                                });
-                            }
-                        }
-                    }
+                    let _ = self.prepare_lyrics(
+                        widget,
+                        rect,
+                        ui_scale,
+                        state,
+                        accent,
+                        accent_hi,
+                        &mut lyrics_instances,
+                    );
                 }
             }
 
@@ -1563,101 +1473,18 @@ impl VisualizerSceneRenderer {
         let mut has_shape = false;
         if let Some(vis) = radial_widget {
             let r = to_viewport_rect(vis.bounds);
-            let (p_col, s_col) = match vis.style.palette_mode {
-                PaletteMode::AlbumArt => (self.current_primary, self.current_secondary),
-                PaletteMode::Custom => (vis.style.primary_color, vis.style.secondary_color),
-            };
-            let spin = if vis.style.spin_album_art {
-                state.spin_angle
-            } else {
-                0.0
-            };
-
-            if vis.style.shape_mode == ShapeMode::RadialCircle {
-                let half = (r.width().min(r.height()) * 0.5).max(40.0);
-                let uniforms = RadialUniforms {
-                    screen_size: [screen_w, screen_h],
-                    widget_center: [r.center_x(), r.center_y()],
-                    widget_half_size: half,
-                    inner_radius_ratio: vis.style.inner_radius_ratio,
-                    sensitivity: vis.style.sensitivity,
-                    glow_intensity: vis.style.glow_intensity,
-                    primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
-                    secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
-                    rms: state.rms,
-                    spin_angle: spin,
-                    has_album_art: if self.has_album_art && vis.style.show_album_art {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    _pad: 0.0,
-                    bands: packed,
-                };
-                self.queue
-                    .write_buffer(&self.radial_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-                has_radial = true;
-            } else {
-                let cache_hit = self.cached_shape.as_ref().is_some_and(|c| {
-                    c.mode == vis.style.shape_mode && c.custom == vis.style.custom_shape
-                });
-                if !cache_hit {
-                    let sample_set = match ShapeSampleSet::from_style(
-                        vis.style.shape_mode,
-                        &vis.style.custom_shape,
-                    ) {
-                        Ok(set) => set,
-                        Err(_) => ShapeSampleSet::from_style(
-                            ShapeMode::RadialCircle,
-                            &vis.style.custom_shape,
-                        )
-                        .expect("circle shape fallback must succeed"),
-                    };
-                    self.cached_shape = Some(CachedShape {
-                        mode: vis.style.shape_mode,
-                        custom: vis.style.custom_shape.clone(),
-                        sample_set,
-                    });
-                }
-
-                let sample_set = &self
-                    .cached_shape
-                    .as_ref()
-                    .expect("cached_shape populated above")
-                    .sample_set;
-
-                let half_min = (r.width().min(r.height()) * 0.5).max(40.0);
-                let scale = if sample_set.is_linear_wave {
-                    [(r.width() * 0.5).max(80.0), (r.height() * 0.5).max(40.0)]
-                } else {
-                    [half_min, half_min]
-                };
-
-                let show_center_art = vis.style.show_album_art && !sample_set.is_linear_wave;
-                let uniforms = ShapeUniforms {
-                    screen_size: [screen_w, screen_h],
-                    widget_center: [r.center_x(), r.center_y()],
-                    widget_scale: scale,
-                    sensitivity: vis.style.sensitivity,
-                    glow_intensity: vis.style.glow_intensity,
-                    primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
-                    secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
-                    rms: state.rms,
-                    spin_angle: spin,
-                    has_album_art: if self.has_album_art { 1.0 } else { 0.0 },
-                    show_center_art: if show_center_art { 1.0 } else { 0.0 },
-                    is_closed: if sample_set.closed { 1.0 } else { 0.0 },
-                    show_contour: if sample_set.show_contour { 1.0 } else { 0.0 },
-                    is_linear_wave: if sample_set.is_linear_wave { 1.0 } else { 0.0 },
-                    _pad: 0.0,
-                    bands: packed,
-                    samples: sample_set.samples,
-                    contours: sample_set.contours,
-                };
-                self.queue
-                    .write_buffer(&self.shape_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-                has_shape = true;
-            }
+            let (rad, shp, _, _) = self.prepare_visualizer(
+                vis,
+                r,
+                screen_w,
+                screen_h,
+                ui_scale,
+                packed,
+                state.rms,
+                state.spin_angle,
+            );
+            has_radial = rad;
+            has_shape = shp;
         }
 
         let lyrics_count = lyrics_instances.len() as u32;
@@ -1711,6 +1538,498 @@ impl VisualizerSceneRenderer {
             }
         };
 
+        self.encode_and_present_frame(
+            frame,
+            has_radial,
+            has_shape,
+            lyrics_count,
+            ui_count,
+            solid_count,
+            &label_ranges,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_playback_controls(
+        &mut self,
+        widget: &WidgetConfig,
+        rect: PixelRect,
+        ui_scale: f32,
+        state: &SceneRenderState<'_>,
+        accent: [f32; 3],
+        accent_hi: [f32; 3],
+        solid_instances: &mut Vec<UiInstance>,
+        label_draws: &mut Vec<(String, UiInstance)>,
+    ) -> i32 {
+        let layout = controls_layout_scaled(rect, ui_scale);
+        let glass_a = widget.style.glass_opacity.clamp(0.15, 0.92);
+        solid_instances.push(UiInstance {
+            rect: [rect.left, rect.top, rect.width(), rect.height()],
+            color: [0.05, 0.07, 0.11, glass_a],
+            border_color: [1.0, 1.0, 1.0, 0.16],
+            params: [18.0 * ui_scale, 1.2 * ui_scale, 0.0, 0.0],
+        });
+
+        let display_title = if state.track_title.is_empty() {
+            "No Active Media Session".to_string()
+        } else if state.track_artist.is_empty() {
+            state.track_title.to_string()
+        } else {
+            format!("{} — {}", state.track_artist, state.track_title)
+        };
+        let title_slot = format!("{}:track_title", widget.id);
+        self.ensure_label_bind_group(
+            &title_slot,
+            &display_title,
+            LabelSpec {
+                width: layout.title_area.width() as u32,
+                height: layout.title_area.height() as u32,
+                font_size: 15.0 * ui_scale,
+                bold: true,
+                color_rgba: [255, 255, 255, 255],
+                centered: false,
+            },
+        );
+        label_draws.push((
+            title_slot,
+            UiInstance {
+                rect: [
+                    layout.title_area.left,
+                    layout.title_area.top,
+                    layout.title_area.width(),
+                    layout.title_area.height(),
+                ],
+                color: [0.95, 0.97, 1.0, 0.96],
+                border_color: [0.0; 4],
+                params: [0.0, 0.0, 1.0, 0.0],
+            },
+        ));
+
+        if widget.style.show_timer {
+            let timer_slot = format!("{}:timer", widget.id);
+            self.ensure_label_bind_group(
+                &timer_slot,
+                state.timer_text,
+                LabelSpec {
+                    width: layout.timer_area.width() as u32,
+                    height: layout.timer_area.height() as u32,
+                    font_size: 13.0 * ui_scale,
+                    bold: false,
+                    color_rgba: [255, 255, 255, 255],
+                    centered: true,
+                },
+            );
+            label_draws.push((
+                timer_slot,
+                UiInstance {
+                    rect: [
+                        layout.timer_area.left,
+                        layout.timer_area.top + 1.0 * ui_scale,
+                        layout.timer_area.width(),
+                        layout.timer_area.height(),
+                    ],
+                    color: [0.76, 0.84, 0.92, 0.88],
+                    border_color: [0.0; 4],
+                    params: [0.0, 0.0, 1.0, 0.0],
+                },
+            ));
+        }
+
+        let mut progress_px = 0;
+        if widget.style.show_progress_bar {
+            let pb = layout.progress_bar;
+            solid_instances.push(UiInstance {
+                rect: [pb.left, pb.top, pb.width(), pb.height()],
+                color: [1.0, 1.0, 1.0, 0.14],
+                border_color: [0.0; 4],
+                params: [3.0 * ui_scale, 0.0, 0.0, 0.0],
+            });
+            let progress = if state.duration_ms > 0 {
+                (state.position_ms as f32 / state.duration_ms as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let fill_w = (pb.width() * progress).max(4.0 * ui_scale);
+            progress_px = fill_w.round() as i32;
+            solid_instances.push(UiInstance {
+                rect: [pb.left, pb.top, fill_w, pb.height()],
+                color: [accent[0], accent[1], accent[2], 0.95],
+                border_color: [0.0; 4],
+                params: [3.0 * ui_scale, 0.0, 0.0, 0.0],
+            });
+        }
+
+        let prev_hover = state.hovered_control == Some(ControlButton::Previous);
+        let play_hover = state.hovered_control == Some(ControlButton::PlayPause);
+        let next_hover = state.hovered_control == Some(ControlButton::Next);
+
+        solid_instances.push(UiInstance {
+            rect: [
+                layout.prev_btn.left,
+                layout.prev_btn.top,
+                layout.prev_btn.width(),
+                layout.prev_btn.height(),
+            ],
+            color: if prev_hover {
+                [accent_hi[0], accent_hi[1], accent_hi[2], 1.0]
+            } else {
+                [0.88, 0.92, 0.98, 0.85]
+            },
+            border_color: [0.0; 4],
+            params: [0.0, 0.0, 4.0, 0.0],
+        });
+
+        solid_instances.push(UiInstance {
+            rect: [
+                layout.play_btn.left,
+                layout.play_btn.top,
+                layout.play_btn.width(),
+                layout.play_btn.height(),
+            ],
+            color: if play_hover {
+                [accent[0], accent[1], accent[2], 0.35]
+            } else {
+                [1.0, 1.0, 1.0, 0.12]
+            },
+            border_color: [accent[0], accent[1], accent[2], 0.55],
+            params: [17.0 * ui_scale, 1.0 * ui_scale, 0.0, 0.0],
+        });
+        let inset = 4.0 * ui_scale;
+        solid_instances.push(UiInstance {
+            rect: [
+                layout.play_btn.left + inset,
+                layout.play_btn.top + inset,
+                layout.play_btn.width() - inset * 2.0,
+                layout.play_btn.height() - inset * 2.0,
+            ],
+            color: [0.97, 0.99, 1.0, 1.0],
+            border_color: [0.0; 4],
+            params: [0.0, 0.0, if state.is_playing { 3.0 } else { 2.0 }, 0.0],
+        });
+
+        solid_instances.push(UiInstance {
+            rect: [
+                layout.next_btn.left,
+                layout.next_btn.top,
+                layout.next_btn.width(),
+                layout.next_btn.height(),
+            ],
+            color: if next_hover {
+                [accent_hi[0], accent_hi[1], accent_hi[2], 1.0]
+            } else {
+                [0.88, 0.92, 0.98, 0.85]
+            },
+            border_color: [0.0; 4],
+            params: [0.0, 0.0, 5.0, 0.0],
+        });
+
+        progress_px
+    }
+
+    fn prepare_clock(
+        &mut self,
+        widget: &WidgetConfig,
+        rect: PixelRect,
+        ui_scale: f32,
+        clock_text: &str,
+        label_draws: &mut Vec<(String, UiInstance)>,
+    ) {
+        let cw = rect.width().max(80.0 * ui_scale);
+        let ch = rect.height().max(40.0 * ui_scale);
+        let clock_slot = format!("{}:clock", widget.id);
+        self.ensure_label_bind_group(
+            &clock_slot,
+            clock_text,
+            LabelSpec {
+                width: cw as u32,
+                height: ch as u32,
+                font_size: (ch * 0.58).clamp(12.0 * ui_scale, 48.0 * ui_scale),
+                bold: false,
+                color_rgba: [255, 255, 255, 255],
+                centered: true,
+            },
+        );
+        label_draws.push((
+            clock_slot,
+            UiInstance {
+                rect: [rect.left, rect.top, cw, ch],
+                color: [0.92, 0.96, 1.0, 0.92],
+                border_color: [0.0; 4],
+                params: [0.0, 0.0, 1.0, 0.0],
+            },
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_lyrics(
+        &mut self,
+        widget: &WidgetConfig,
+        rect: PixelRect,
+        ui_scale: f32,
+        state: &SceneRenderState<'_>,
+        accent: [f32; 3],
+        accent_hi: [f32; 3],
+        lyrics_instances: &mut Vec<LyricsInstance>,
+    ) -> Option<LyricsDirtyInfo> {
+        let adjusted_pos = state.position_ms + widget.style.lyrics_offset_ms;
+        let active = state
+            .lyrics_track
+            .and_then(|t| active_line_at(t, adjusted_pos));
+
+        let (phrase_key, line_idx, line_ref, effective_pos) = if let Some((idx, line)) = active {
+            let key = state
+                .lyrics_track
+                .map(|t| t.cache_key.as_str())
+                .unwrap_or("");
+            (format!("{}:{key}", widget.id), idx, line.clone(), adjusted_pos)
+        } else if state.edit_mode {
+            (
+                format!("{}:__edit_preview__", widget.id),
+                0,
+                self.preview_line.clone(),
+                4_000,
+            )
+        } else {
+            return None;
+        };
+
+        let scaled_font = widget.style.lyrics_font_size * ui_scale;
+        let width_px = rect.width().round() as i32;
+        let font_bits = scaled_font.to_bits();
+        let emph_bits = widget.style.lyrics_emphasis_scale.to_bits();
+        let cache_hit = self.cached_phrase.as_ref().is_some_and(|c| {
+            c.cache_key == phrase_key
+                && c.line_index == line_idx
+                && c.width_px == width_px
+                && c.font_bits == font_bits
+                && c.emphasis_bits == emph_bits
+        });
+        if !cache_hit {
+            let layout = plan_kinetic_phrase(
+                &line_ref,
+                rect.width(),
+                scaled_font,
+                widget.style.lyrics_emphasis_scale,
+            );
+            self.cached_phrase = Some(CachedPhrase {
+                cache_key: phrase_key.clone(),
+                line_index: line_idx,
+                width_px,
+                font_bits,
+                emphasis_bits: emph_bits,
+                layout,
+            });
+        }
+
+        let mut word_sig: Vec<(u8, u16, u8)> = Vec::new();
+        if let Some(ref cached) = self.cached_phrase {
+            let layout = &cached.layout;
+            let vert_pad = ((rect.height() - layout.total_height) * 0.5).max(8.0 * ui_scale);
+            let base_font = scaled_font;
+            let instant_line = !line_ref.has_word_timings
+                && widget.style.lyrics_reveal_mode == LyricsRevealMode::InstantLine;
+
+            for (word_idx, word) in layout.words.iter().enumerate() {
+                let (anim_scale, alpha, glow_boost) = if instant_line {
+                    let mut quick_word = word.clone();
+                    quick_word.start_ms = layout.line_start_ms + (word_idx as i64 * 40).min(320);
+                    quick_word.end_ms = layout.line_end_ms;
+                    evaluate_word_motion(&quick_word, layout.line_end_ms, effective_pos)
+                } else {
+                    evaluate_word_motion(word, layout.line_end_ms, effective_pos)
+                };
+                if alpha <= 0.01 {
+                    continue;
+                }
+
+                let font_px = base_font * word.scale * anim_scale;
+                let shaped = self.msdf_atlas.shape_word_em(&word.text, word.bold);
+                let word_w_px = shaped.advance_em * font_px;
+                let baseline_x = rect.left + word.rel_x - word_w_px * 0.5;
+                let baseline_y = rect.top + vert_pad + word.rel_y + font_px * 0.25;
+
+                let (color_rgb, glow_rgb) = match word.tier {
+                    WordTier::Connector => ([0.84, 0.88, 0.94], accent),
+                    WordTier::Normal => ([0.95, 0.96, 0.98], accent),
+                    WordTier::Emphasis => (
+                        [
+                            (0.95 + accent_hi[0] * 0.15).min(1.0),
+                            (0.92 + accent_hi[1] * 0.12).min(1.0),
+                            (0.86 + accent_hi[2] * 0.14).min(1.0),
+                        ],
+                        accent_hi,
+                    ),
+                };
+                let glow_alpha = ((word.glow_weight + glow_boost + state.rms * 0.45)
+                    * widget.style.glow_intensity)
+                    .clamp(0.0, 1.5);
+
+                word_sig.push((
+                    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (anim_scale * 1000.0).round().clamp(0.0, u16::MAX as f32) as u16,
+                    (glow_alpha * 30.0).round().clamp(0.0, 255.0) as u8,
+                ));
+
+                for g in &shaped.glyphs {
+                    let Some(entry) = self.msdf_atlas.get_or_insert_glyph(
+                        &self.queue,
+                        g.font_id,
+                        g.glyph_id,
+                    ) else {
+                        continue;
+                    };
+
+                    let quad_left =
+                        baseline_x + (g.x_em + entry.bbox_x_min_em - entry.pad_em) * font_px;
+                    let quad_top = baseline_y - (entry.bbox_y_max_em + entry.pad_em) * font_px;
+                    let quad_w = entry.tile_w * entry.em_per_tile_px * font_px;
+                    let quad_h = entry.tile_h * entry.em_per_tile_px * font_px;
+
+                    lyrics_instances.push(LyricsInstance {
+                        rect: [quad_left, quad_top, quad_w, quad_h],
+                        uv_rect: entry.uv_rect,
+                        color: [color_rgb[0], color_rgb[1], color_rgb[2], alpha],
+                        glow_color: [glow_rgb[0], glow_rgb[1], glow_rgb[2], glow_alpha],
+                    });
+                }
+            }
+        }
+
+        if lyrics_instances.is_empty() {
+            None
+        } else {
+            Some(LyricsDirtyInfo {
+                phrase_key,
+                line_idx,
+                words: word_sig,
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_visualizer(
+        &mut self,
+        vis: &WidgetConfig,
+        r: PixelRect,
+        screen_w: f32,
+        screen_h: f32,
+        ui_scale: f32,
+        packed: [[f32; 4]; 16],
+        rms: f32,
+        spin_angle: f32,
+    ) -> (bool, bool, [f32; 3], [f32; 3]) {
+        let (p_col, s_col) = match vis.style.palette_mode {
+            PaletteMode::AlbumArt => (self.current_primary, self.current_secondary),
+            PaletteMode::Custom => (vis.style.primary_color, vis.style.secondary_color),
+        };
+        let spin = if vis.style.spin_album_art {
+            spin_angle
+        } else {
+            0.0
+        };
+
+        if vis.style.shape_mode == ShapeMode::RadialCircle {
+            let half = (r.width().min(r.height()) * 0.5).max(40.0 * ui_scale);
+            let uniforms = RadialUniforms {
+                screen_size: [screen_w, screen_h],
+                widget_center: [r.center_x(), r.center_y()],
+                widget_half_size: half,
+                inner_radius_ratio: vis.style.inner_radius_ratio,
+                sensitivity: vis.style.sensitivity,
+                glow_intensity: vis.style.glow_intensity,
+                primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
+                secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
+                rms,
+                spin_angle: spin,
+                has_album_art: if self.has_album_art && vis.style.show_album_art {
+                    1.0
+                } else {
+                    0.0
+                },
+                _pad: 0.0,
+                bands: packed,
+            };
+            self.queue
+                .write_buffer(&self.radial_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            (true, false, p_col, s_col)
+        } else {
+            let cache_hit = self.cached_shape.as_ref().is_some_and(|c| {
+                c.mode == vis.style.shape_mode && c.custom == vis.style.custom_shape
+            });
+            if !cache_hit {
+                let sample_set = match ShapeSampleSet::from_style(
+                    vis.style.shape_mode,
+                    &vis.style.custom_shape,
+                ) {
+                    Ok(set) => set,
+                    Err(_) => ShapeSampleSet::from_style(
+                        ShapeMode::RadialCircle,
+                        &vis.style.custom_shape,
+                    )
+                    .expect("circle shape fallback must succeed"),
+                };
+                self.cached_shape = Some(CachedShape {
+                    mode: vis.style.shape_mode,
+                    custom: vis.style.custom_shape.clone(),
+                    sample_set,
+                });
+            }
+
+            let sample_set = &self
+                .cached_shape
+                .as_ref()
+                .expect("cached_shape populated above")
+                .sample_set;
+
+            let half_min = (r.width().min(r.height()) * 0.5).max(40.0 * ui_scale);
+            let scale = if sample_set.is_linear_wave {
+                [
+                    (r.width() * 0.5).max(80.0 * ui_scale),
+                    (r.height() * 0.5).max(40.0 * ui_scale),
+                ]
+            } else {
+                [half_min, half_min]
+            };
+
+            let show_center_art = vis.style.show_album_art && !sample_set.is_linear_wave;
+            let uniforms = ShapeUniforms {
+                screen_size: [screen_w, screen_h],
+                widget_center: [r.center_x(), r.center_y()],
+                widget_scale: scale,
+                sensitivity: vis.style.sensitivity,
+                glow_intensity: vis.style.glow_intensity,
+                primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
+                secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
+                rms,
+                spin_angle: spin,
+                has_album_art: if self.has_album_art { 1.0 } else { 0.0 },
+                show_center_art: if show_center_art { 1.0 } else { 0.0 },
+                is_closed: if sample_set.closed { 1.0 } else { 0.0 },
+                show_contour: if sample_set.show_contour { 1.0 } else { 0.0 },
+                is_linear_wave: if sample_set.is_linear_wave { 1.0 } else { 0.0 },
+                _pad: 0.0,
+                bands: packed,
+                samples: sample_set.samples,
+                contours: sample_set.contours,
+            };
+            self.queue
+                .write_buffer(&self.shape_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            (false, true, p_col, s_col)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_and_present_frame(
+        &self,
+        frame: wgpu::SurfaceTexture,
+        has_radial: bool,
+        has_shape: bool,
+        lyrics_count: u32,
+        ui_count: u32,
+        solid_count: u32,
+        label_ranges: &[(String, u32)],
+    ) {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1767,7 +2086,7 @@ impl VisualizerSceneRenderer {
                     pass.draw(0..6, 0..solid_count);
                 }
 
-                for (key, inst_idx) in &label_ranges {
+                for (key, inst_idx) in label_ranges {
                     if let Some(cached) = self.label_cache.get(key) {
                         pass.set_bind_group(1, &cached.bind_group, &[]);
                         pass.draw(0..6, *inst_idx..(*inst_idx + 1));
@@ -1778,6 +2097,321 @@ impl VisualizerSceneRenderer {
 
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_locked_multi_visual(
+        &mut self,
+        state: &SceneRenderState<'_>,
+        packed: [[f32; 4]; 16],
+    ) -> Result<(), String> {
+        let mon_w = if state.monitor_size.0 > 1.0 {
+            state.monitor_size.0.round() as u32
+        } else {
+            self.config.width.max(32)
+        };
+        let mon_h = if state.monitor_size.1 > 1.0 {
+            state.monitor_size.1.round() as u32
+        } else {
+            self.config.height.max(32)
+        };
+        let rscale = state.render_scale.clamp(0.5, 1.0);
+        let scale_bits = rscale.to_bits();
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+
+        // Drop slots for widgets removed from the profile (surface drops before visual).
+        self.widget_surfaces
+            .retain(|id, _| state.profile.widgets.iter().any(|w| w.visible && &w.id == id));
+
+        let mut sorted_indices: Vec<usize> = (0..state.profile.widgets.len()).collect();
+        sorted_indices.sort_by_key(|&i| state.profile.widgets[i].z_index);
+
+        let accent = self.current_primary;
+        let accent_hi = self.current_secondary;
+        let mut ordered_active_ids: Vec<String> = Vec::with_capacity(sorted_indices.len());
+        let mut needs_commit = false;
+
+        for idx in sorted_indices {
+            let widget = &state.profile.widgets[idx];
+            if !widget.visible {
+                continue;
+            }
+
+            let phys_vp = compute_widget_surface_rect(widget, mon_w, mon_h);
+            let (wx, wy, ww, wh) = phys_vp;
+            let sw = ((ww as f32 * rscale).round().max(32.0) as u32).min(max_dim);
+            let sh = ((wh as f32 * rscale).round().max(32.0) as u32).min(max_dim);
+            let sx = (sw as f32) / (ww as f32);
+            let sy = (sh as f32) / (wh as f32);
+            let local_ui_scale = sx.min(sy).clamp(0.5, 1.0);
+
+            let phys_widget = PixelRect::from_normalized(widget.bounds, mon_w as f32, mon_h as f32);
+            let local_rect = PixelRect {
+                left: (phys_widget.left - wx as f32) * sx,
+                top: (phys_widget.top - wy as f32) * sy,
+                right: (phys_widget.right - wx as f32) * sx,
+                bottom: (phys_widget.bottom - wy as f32) * sy,
+            };
+
+            let mut solid_instances: Vec<UiInstance> = Vec::new();
+            let mut label_draws: Vec<(String, UiInstance)> = Vec::new();
+            let mut lyrics_instances: Vec<LyricsInstance> = Vec::new();
+            let mut has_radial = false;
+            let mut has_shape = false;
+
+            let sig = match widget.kind {
+                WidgetKind::Visualizer => {
+                    let (rad, shp, p_col, s_col) = self.prepare_visualizer(
+                        widget,
+                        local_rect,
+                        sw as f32,
+                        sh as f32,
+                        local_ui_scale,
+                        packed,
+                        state.rms,
+                        state.spin_angle,
+                    );
+                    has_radial = rad;
+                    has_shape = shp;
+
+                    let is_quiet =
+                        state.rms < 0.0015 && state.bands.iter().all(|&b| b < 0.0015);
+                    let idle_static = !state.is_playing && is_quiet;
+                    WidgetDirtySignature::Visualizer {
+                        idle_static,
+                        key: VisualizerStaticKey {
+                            rect: phys_vp,
+                            scale_bits,
+                            shape_mode: widget.style.shape_mode,
+                            palette_mode: widget.style.palette_mode,
+                            primary_bits: p_col.map(f32::to_bits),
+                            secondary_bits: s_col.map(f32::to_bits),
+                            has_album_art: self.has_album_art,
+                            show_album_art: widget.style.show_album_art,
+                            inner_radius_bits: widget.style.inner_radius_ratio.to_bits(),
+                            sensitivity_bits: widget.style.sensitivity.to_bits(),
+                            glow_bits: widget.style.glow_intensity.to_bits(),
+                            spin_bits: if widget.style.spin_album_art {
+                                state.spin_angle.to_bits()
+                            } else {
+                                0
+                            },
+                            custom_shape: widget.style.custom_shape.clone(),
+                        },
+                    }
+                }
+                WidgetKind::ClockInfo => {
+                    self.prepare_clock(
+                        widget,
+                        local_rect,
+                        local_ui_scale,
+                        state.clock_text,
+                        &mut label_draws,
+                    );
+                    WidgetDirtySignature::Clock {
+                        text: state.clock_text.to_string(),
+                        rect: phys_vp,
+                        scale_bits,
+                    }
+                }
+                WidgetKind::PlaybackControls => {
+                    let progress_px = self.prepare_playback_controls(
+                        widget,
+                        local_rect,
+                        local_ui_scale,
+                        state,
+                        accent,
+                        accent_hi,
+                        &mut solid_instances,
+                        &mut label_draws,
+                    );
+                    WidgetDirtySignature::PlaybackControls {
+                        title: state.track_title.to_string(),
+                        artist: state.track_artist.to_string(),
+                        timer: state.timer_text.to_string(),
+                        is_playing: state.is_playing,
+                        progress_px,
+                        show_timer: widget.style.show_timer,
+                        show_progress_bar: widget.style.show_progress_bar,
+                        glass_bits: widget.style.glass_opacity.to_bits(),
+                        accent_bits: accent.map(f32::to_bits),
+                        rect: phys_vp,
+                        scale_bits,
+                    }
+                }
+                WidgetKind::KineticLyrics => {
+                    let Some(info) = self.prepare_lyrics(
+                        widget,
+                        local_rect,
+                        local_ui_scale,
+                        state,
+                        accent,
+                        accent_hi,
+                        &mut lyrics_instances,
+                    ) else {
+                        // Detach empty Lyrics visual during instrumental breaks / no lyrics.
+                        continue;
+                    };
+                    WidgetDirtySignature::Lyrics {
+                        phrase_key: info.phrase_key,
+                        line_idx: info.line_idx,
+                        words: info.words,
+                        accent_bits: accent.map(f32::to_bits),
+                        accent_hi_bits: accent_hi.map(f32::to_bits),
+                        font_bits: widget.style.lyrics_font_size.to_bits(),
+                        emphasis_bits: widget.style.lyrics_emphasis_scale.to_bits(),
+                        glow_bits: widget.style.glow_intensity.to_bits(),
+                        rect: phys_vp,
+                        scale_bits,
+                    }
+                }
+            };
+
+            let mut slot = if let Some(existing) = self.widget_surfaces.remove(&widget.id) {
+                existing
+            } else {
+                let (visual, scale_transform) = self.dcomp.create_child_visual()?;
+                let slot_surface = unsafe {
+                    self.instance.create_surface_unsafe(
+                        wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                            windows_core::Interface::as_raw(&visual),
+                        ),
+                    )
+                }
+                .map_err(|e| format!("create_surface_unsafe (widget '{}') failed: {e}", widget.id))?;
+                let slot_config = wgpu::SurfaceConfiguration {
+                    width: sw,
+                    height: sh,
+                    view_formats: vec![],
+                    ..self.config
+                };
+                slot_surface.configure(&self.device, &slot_config);
+                unsafe {
+                    let _ = visual.SetOffsetX2(wx as f32);
+                    let _ = visual.SetOffsetY2(wy as f32);
+                    let _ = scale_transform.SetScaleX2((ww as f32) / (sw as f32));
+                    let _ = scale_transform.SetScaleY2((wh as f32) / (sh as f32));
+                }
+                needs_commit = true;
+                WidgetSurfaceSlot {
+                    surface: slot_surface,
+                    config: slot_config,
+                    visual,
+                    scale_transform,
+                    physical_rect: phys_vp,
+                    render_scale_bits: scale_bits,
+                    last_dirty: None,
+                }
+            };
+
+            if slot.physical_rect != phys_vp
+                || slot.config.width != sw
+                || slot.config.height != sh
+                || slot.render_scale_bits != scale_bits
+            {
+                slot.config.width = sw;
+                slot.config.height = sh;
+                slot.surface.configure(&self.device, &slot.config);
+                unsafe {
+                    let _ = slot.visual.SetOffsetX2(wx as f32);
+                    let _ = slot.visual.SetOffsetY2(wy as f32);
+                    let _ = slot.scale_transform.SetScaleX2((ww as f32) / (sw as f32));
+                    let _ = slot.scale_transform.SetScaleY2((wh as f32) / (sh as f32));
+                }
+                slot.physical_rect = phys_vp;
+                slot.render_scale_bits = scale_bits;
+                slot.last_dirty = None;
+                needs_commit = true;
+            }
+
+            ordered_active_ids.push(widget.id.clone());
+
+            if sig.matches_cached(slot.last_dirty.as_ref()) {
+                self.widget_surfaces.insert(widget.id.clone(), slot);
+                continue;
+            }
+
+            let lyrics_count = lyrics_instances.len() as u32;
+            if lyrics_count > 0 {
+                upload_vertex_instances(
+                    &self.device,
+                    &self.queue,
+                    &mut self.lyrics_vertex_buf,
+                    &mut self.lyrics_vertex_cap,
+                    &lyrics_instances,
+                    "lyrics-instances",
+                );
+            }
+
+            let solid_count = solid_instances.len() as u32;
+            let mut all_instances = solid_instances;
+            let mut label_ranges: Vec<(String, u32)> = Vec::with_capacity(label_draws.len());
+            for (key, inst) in label_draws {
+                let start = all_instances.len() as u32;
+                all_instances.push(inst);
+                label_ranges.push((key, start));
+            }
+            let ui_count = all_instances.len() as u32;
+            if ui_count > 0 {
+                upload_vertex_instances(
+                    &self.device,
+                    &self.queue,
+                    &mut self.ui_vertex_buf,
+                    &mut self.ui_vertex_cap,
+                    &all_instances,
+                    "ui-instances",
+                );
+            }
+
+            self.write_screen_uniforms(sw as f32, sh as f32);
+
+            let frame_result = slot.surface.get_current_texture();
+            let mut render_err: Option<String> = None;
+            match frame_result {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                    self.encode_and_present_frame(
+                        frame,
+                        has_radial,
+                        has_shape,
+                        lyrics_count,
+                        ui_count,
+                        solid_count,
+                        &label_ranges,
+                    );
+                    slot.last_dirty = Some(sig);
+                }
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                    slot.surface.configure(&self.device, &slot.config);
+                    slot.last_dirty = None;
+                    needs_commit = true;
+                }
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {}
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    render_err = Some(format!(
+                        "Surface validation error for widget '{}'",
+                        widget.id
+                    ));
+                }
+            }
+
+            self.widget_surfaces.insert(widget.id.clone(), slot);
+            if let Some(err) = render_err {
+                return Err(err);
+            }
+        }
+
+        let ordered_refs: Vec<(
+            &str,
+            &windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
+        )> = ordered_active_ids
+            .iter()
+            .filter_map(|id| self.widget_surfaces.get(id).map(|s| (id.as_str(), &s.visual)))
+            .collect();
+        if self.dcomp.sync_locked_visuals(&ordered_refs) || needs_commit {
+            self.dcomp.commit();
+        }
+
         Ok(())
     }
 }

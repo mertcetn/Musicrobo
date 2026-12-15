@@ -377,6 +377,57 @@ pub fn save_profile(path: &Path, profile: &WidgetProfile) -> Result<(), String> 
         .map_err(|e| format!("Failed to write profile '{}': {e}", path.display()))
 }
 
+/// Computes a tight monitor-local pixel rectangle `(x, y, width, height)` for a single widget,
+/// including shader extrusion, glow, and scale margins, clamped to monitor bounds.
+pub fn compute_widget_surface_rect(
+    widget: &WidgetConfig,
+    monitor_w: u32,
+    monitor_h: u32,
+) -> (i32, i32, u32, u32) {
+    let mon_w = monitor_w.max(32) as i32;
+    let mon_h = monitor_h.max(32) as i32;
+    let mw = mon_w as f32;
+    let mh = mon_h as f32;
+
+    let cx = widget.bounds.x * mw;
+    let cy = widget.bounds.y * mh;
+    let hw = (widget.bounds.width * mw * 0.5).max(16.0);
+    let hh = (widget.bounds.height * mh * 0.5).max(16.0);
+
+    let (min_x, min_y, max_x, max_y) = match widget.kind {
+        WidgetKind::Visualizer => {
+            if widget.style.shape_mode == ShapeMode::RadialCircle {
+                let half = hw.min(hh);
+                let reach = half * 1.40 + 8.0;
+                (cx - reach, cy - reach, cx + reach, cy + reach)
+            } else {
+                let extra_scale = if widget.style.shape_mode == ShapeMode::CustomSvg {
+                    widget.style.custom_shape.scale.clamp(0.4, 2.5)
+                } else {
+                    1.0
+                };
+                let reach = hw.min(hh) * (0.38 + 0.80 * (extra_scale - 1.0).max(0.0));
+                let pad = reach + 28.0;
+                (cx - hw - pad, cy - hh - pad, cx + hw + pad, cy + hh + pad)
+            }
+        }
+        WidgetKind::KineticLyrics => (cx - hw - 36.0, cy - hh - 36.0, cx + hw + 36.0, cy + hh + 36.0),
+        WidgetKind::PlaybackControls => (cx - hw - 8.0, cy - hh - 8.0, cx + hw + 8.0, cy + hh + 8.0),
+        WidgetKind::ClockInfo => {
+            let chw = hw.max(40.0);
+            let chh = hh.max(20.0);
+            (cx - chw - 8.0, cy - chh - 8.0, cx + chw + 8.0, cy + chh + 8.0)
+        }
+    };
+
+    let x0 = (min_x.floor() as i32).clamp(0, mon_w - 32);
+    let y0 = (min_y.floor() as i32).clamp(0, mon_h - 32);
+    let x1 = (max_x.ceil() as i32).clamp(x0 + 32, mon_w);
+    let y1 = (max_y.ceil() as i32).clamp(y0 + 32, mon_h);
+
+    (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+}
+
 /// Computes a tight monitor-local pixel rectangle `(x, y, width, height)` enclosing all visible
 /// widgets (plus glow/extrusion margins) so DWM only alpha-composites the active region in Locked Mode.
 pub fn compute_locked_viewport_rect(
@@ -384,54 +435,32 @@ pub fn compute_locked_viewport_rect(
     monitor_w: u32,
     monitor_h: u32,
 ) -> (i32, i32, u32, u32) {
-    let mw = monitor_w.max(64) as f32;
-    let mh = monitor_h.max(64) as f32;
-
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
 
     for w in &profile.widgets {
         if !w.visible {
             continue;
         }
-        let cx = w.bounds.x * mw;
-        let cy = w.bounds.y * mh;
-        let hw = (w.bounds.width * mw * 0.5).max(16.0);
-        let hh = (w.bounds.height * mh * 0.5).max(16.0);
-
-        let (pad_x, pad_y) = match w.kind {
-            WidgetKind::Visualizer => {
-                // Account for radial/custom-shape bar extrusion, glow aura, and custom SVG scale.
-                let extra_scale = if w.style.shape_mode == ShapeMode::CustomSvg {
-                    w.style.custom_shape.scale.clamp(0.4, 2.5)
-                } else {
-                    1.0
-                };
-                let reach = hw.min(hh) * (0.38 + 0.80 * (extra_scale - 1.0).max(0.0));
-                (reach + 28.0, reach + 28.0)
-            }
-            WidgetKind::KineticLyrics => (36.0, 36.0),
-            WidgetKind::PlaybackControls | WidgetKind::ClockInfo => (18.0, 18.0),
-        };
-
-        min_x = min_x.min(cx - hw - pad_x);
-        min_y = min_y.min(cy - hh - pad_y);
-        max_x = max_x.max(cx + hw + pad_x);
-        max_y = max_y.max(cy + hh + pad_y);
+        let (x, y, rw, rh) = compute_widget_surface_rect(w, monitor_w, monitor_h);
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + rw as i32);
+        max_y = max_y.max(y + rh as i32);
     }
 
-    if !min_x.is_finite() {
+    if min_x == i32::MAX {
         return (0, 0, 64, 64);
     }
 
-    let x0 = (min_x.floor() as i32).clamp(0, (monitor_w as i32) - 64);
-    let y0 = (min_y.floor() as i32).clamp(0, (monitor_h as i32) - 64);
-    let x1 = (max_x.ceil() as i32).clamp(x0 + 64, monitor_w as i32);
-    let y1 = (max_y.ceil() as i32).clamp(y0 + 64, monitor_h as i32);
-
-    (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+    (
+        min_x,
+        min_y,
+        (max_x - min_x).max(64) as u32,
+        (max_y - min_y).max(64) as u32,
+    )
 }
 
 #[cfg(test)]
@@ -487,5 +516,62 @@ mod tests {
             let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, preset);
         }
+    }
+
+    #[test]
+    fn per_widget_surfaces_cover_less_area_than_union() {
+        let profile = WidgetProfile::default_cosmic_clarity();
+        let (_, _, uw, uh) = compute_locked_viewport_rect(&profile, 1920, 1080);
+        let union_area = (uw as u64) * (uh as u64);
+        let widget_area: u64 = profile
+            .widgets
+            .iter()
+            .filter(|w| w.visible)
+            .map(|w| {
+                let (_, _, ww, wh) = compute_widget_surface_rect(w, 1920, 1080);
+                (ww as u64) * (wh as u64)
+            })
+            .sum();
+        let vis_area = profile
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::Visualizer)
+            .map(|w| {
+                let (_, _, ww, wh) = compute_widget_surface_rect(w, 1920, 1080);
+                (ww as u64) * (wh as u64)
+            })
+            .unwrap();
+        assert!(
+            widget_area < union_area,
+            "expected per-widget pixel sum ({widget_area}) to be smaller than union ({union_area})"
+        );
+        assert!(
+            vis_area * 100 < union_area * 60,
+            "expected per-frame visualizer area ({vis_area}) to be under 60% of union ({union_area})"
+        );
+
+        // With wide corner placement, per-widget sum eliminates >50% empty middle space.
+        let mut spread = profile.clone();
+        if let Some(vis) = spread.widgets.iter_mut().find(|w| w.kind == WidgetKind::Visualizer) {
+            vis.bounds.x = 0.85;
+            vis.bounds.y = 0.78;
+            vis.bounds.width = 0.20;
+            vis.bounds.height = 0.30;
+        }
+        let (_, _, suw, suh) = compute_locked_viewport_rect(&spread, 1920, 1080);
+        let spread_union = (suw as u64) * (suh as u64);
+        let spread_sum: u64 = spread
+            .widgets
+            .iter()
+            .filter(|w| w.visible)
+            .map(|w| {
+                let (_, _, ww, wh) = compute_widget_surface_rect(w, 1920, 1080);
+                (ww as u64) * (wh as u64)
+            })
+            .sum();
+        assert!(
+            spread_sum < spread_union / 2,
+            "expected corner-spread pixel sum ({spread_sum}) to be under half of union ({spread_union})"
+        );
     }
 }

@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::core::BOOL;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
@@ -13,7 +14,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOP, IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOP, IsIconic, IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
     SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
@@ -512,6 +513,126 @@ pub fn is_foreground_fullscreen(self_pid: u32, target_overlay_hwnd: Option<isize
             && win_rect.top <= mon.top + 1
             && win_rect.right >= mon.right - 1
             && win_rect.bottom >= mon.bottom - 1
+    }
+}
+
+/// Returns `true` if any visible, uncloaked, non-overlay window covers the entire work area
+/// (`rcWork`) of the target monitor (catches both maximized apps and fullscreen windows).
+pub fn is_desktop_monitor_occluded(self_pid: u32, target_overlay_hwnd: Option<isize>) -> bool {
+    struct OcclusionSearch {
+        self_pid: u32,
+        work: RECT,
+        occluded: bool,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut OcclusionSearch) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == state.self_pid {
+            return BOOL(1);
+        }
+
+        let mut cloaked = 0u32;
+        if unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+
+        let ex_style = get_ex_style(hwnd);
+        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0)) != 0 {
+            return BOOL(1);
+        }
+
+        let class_name = get_class_name(hwnd);
+        if matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "DummyDWMListenerWindow"
+                | "EdgeUiInputTopWndClass"
+                | "MultitaskingViewFrame"
+        ) {
+            return BOOL(1);
+        }
+
+        let mut rect = RECT::default();
+        let got_bounds = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast::<core::ffi::c_void>(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok()
+            || unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
+
+        if !got_bounds {
+            return BOOL(1);
+        }
+
+        let work = state.work;
+        if rect.left <= work.left + 8
+            && rect.top <= work.top + 8
+            && rect.right >= work.right - 8
+            && rect.bottom >= work.bottom - 8
+        {
+            state.occluded = true;
+            return BOOL(0);
+        }
+
+        BOOL(1)
+    }
+
+    unsafe {
+        let target_monitor = if let Some(overlay_val) = target_overlay_hwnd {
+            MonitorFromWindow(isize_to_hwnd(overlay_val), MONITOR_DEFAULTTONEAREST)
+        } else {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        };
+
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(target_monitor, &mut mi).as_bool() {
+            return false;
+        }
+        if mi.rcWork.right <= mi.rcWork.left || mi.rcWork.bottom <= mi.rcWork.top {
+            return false;
+        }
+
+        let mut search = OcclusionSearch {
+            self_pid,
+            work: mi.rcWork,
+            occluded: false,
+        };
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut search as *mut OcclusionSearch as isize),
+        );
+        search.occluded
     }
 }
 
