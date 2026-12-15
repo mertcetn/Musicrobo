@@ -11,13 +11,16 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOP, IsIconic, IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
-    SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GW_HWNDPREV,
+    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
+    IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -363,6 +366,11 @@ pub fn attach_behind_desktop_icons_on_monitor(
     let monitor = resolve_target_monitor(target_monitor)?;
 
     let parent_hwnd_val = unsafe {
+        let mut style = GetWindowLongPtrW(overlay, GWL_STYLE) as u32;
+        style &= !WS_POPUP.0;
+        style |= WS_CHILD.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0;
+        SetWindowLongPtrW(overlay, GWL_STYLE, style as isize);
+
         let mut ex_style = get_ex_style(overlay);
         ex_style |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
         if use_layered_style {
@@ -380,7 +388,7 @@ pub fn attach_behind_desktop_icons_on_monitor(
             let workerw = isize_to_hwnd(workerw_val);
             SetParent(overlay, Some(workerw))
                 .map_err(|e| format!("SetParent(overlay, WorkerW) failed: {e}"))?;
-            apply_monitor_bounds_on_parent(overlay, workerw, None, false, &monitor, None)?;
+            apply_monitor_bounds_on_parent(overlay, workerw, Some(HWND_TOP), true, &monitor, None)?;
             workerw_val
         } else {
             return Err("Could not find SHELLDLL_DefView or WorkerW target".to_string());
@@ -440,6 +448,121 @@ pub fn reposition_desktop_overlay_rect(
     attachment.monitor_id = monitor.id;
     attachment.monitor_rect = (monitor.x, monitor.y, monitor.width, monitor.height);
     Ok((w, h))
+}
+
+/// Ensures the locked overlay remains positioned immediately behind desktop icons (`SHELLDLL_DefView`)
+/// and above third-party wallpaper windows (e.g. Wallpaper Engine, Lively, `frame-rust`).
+///
+/// Returns `true` if Win32 Z-order or parent attachment had to be repaired; `false` when already optimal.
+pub fn ensure_z_order_above_wallpaper(attachment: &mut DesktopAttachment, edit_mode: bool) -> bool {
+    if edit_mode {
+        return false;
+    }
+
+    let overlay = isize_to_hwnd(attachment.overlay_hwnd);
+    let parent = isize_to_hwnd(attachment.parent_hwnd);
+    unsafe {
+        if !IsWindow(Some(overlay)).as_bool() {
+            return false;
+        }
+
+        let parent_ok = IsWindow(Some(parent)).as_bool() && GetAncestor(overlay, GA_PARENT) == parent;
+        if !parent_ok {
+            if let Ok(hierarchy) = inspect_desktop_hierarchy()
+                && let Ok(monitor) = resolve_target_monitor(Some(&attachment.monitor_id))
+            {
+                if hierarchy.is_raised_desktop {
+                    let progman = isize_to_hwnd(hierarchy.progman);
+                    if SetParent(overlay, Some(progman)).is_ok() {
+                        let insert_after = hierarchy.shelldll_defview.map(isize_to_hwnd);
+                        let _ = apply_monitor_bounds_on_parent(
+                            overlay,
+                            progman,
+                            insert_after,
+                            true,
+                            &monitor,
+                            None,
+                        );
+                        attachment.parent_hwnd = hierarchy.progman;
+                        attachment.progman_hwnd = hierarchy.progman;
+                        attachment.shelldll_defview = hierarchy.shelldll_defview;
+                        attachment.is_raised_desktop = true;
+                        attachment.monitor_id = monitor.id;
+                        attachment.monitor_rect =
+                            (monitor.x, monitor.y, monitor.width, monitor.height);
+                        return true;
+                    }
+                } else if let Some(workerw_val) = hierarchy.legacy_sibling_workerw {
+                    let workerw = isize_to_hwnd(workerw_val);
+                    if SetParent(overlay, Some(workerw)).is_ok() {
+                        let _ = apply_monitor_bounds_on_parent(
+                            overlay,
+                            workerw,
+                            Some(HWND_TOP),
+                            true,
+                            &monitor,
+                            None,
+                        );
+                        attachment.parent_hwnd = workerw_val;
+                        attachment.progman_hwnd = hierarchy.progman;
+                        attachment.shelldll_defview = hierarchy.shelldll_defview;
+                        attachment.is_raised_desktop = false;
+                        attachment.monitor_id = monitor.id;
+                        attachment.monitor_rect =
+                            (monitor.x, monitor.y, monitor.width, monitor.height);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if attachment.is_raised_desktop {
+            let progman = isize_to_hwnd(attachment.progman_hwnd);
+            let live_defview = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                .ok()
+                .filter(|h| !h.0.is_null())
+                .or_else(|| attachment.shelldll_defview.map(isize_to_hwnd));
+
+            if let Some(dv) = live_defview {
+                attachment.shelldll_defview = Some(hwnd_to_isize(dv));
+                let prev = GetWindow(overlay, GW_HWNDPREV).ok();
+                if prev != Some(dv) {
+                    let _ = SetWindowPos(
+                        overlay,
+                        Some(dv),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOACTIVATE
+                            | SWP_SHOWWINDOW
+                            | SWP_NOSENDCHANGING,
+                    );
+                    return true;
+                }
+            }
+        } else {
+            let prev = GetWindow(overlay, GW_HWNDPREV)
+                .ok()
+                .filter(|h| !h.0.is_null());
+            if prev.is_some() {
+                let _ = SetWindowPos(
+                    overlay,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
+                );
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Applies non-intrusive click-through flags without parenting (useful for side-by-side comparison).
@@ -793,7 +916,8 @@ pub fn set_edit_mode(attachment: &DesktopAttachment, enabled: bool) -> Result<()
             SetWindowPos(overlay, insert_after, 0, 0, 0, 0, flags)
                 .map_err(|e| format!("SetWindowPos(edit_mode={enabled}) failed: {e}"))?;
             if enabled {
-                let _ = SetForegroundWindow(overlay);
+                let _ = SetForegroundWindow(isize_to_hwnd(attachment.progman_hwnd));
+                let _ = SetFocus(Some(overlay));
             }
         } else {
             SetWindowPos(

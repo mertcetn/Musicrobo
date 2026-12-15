@@ -105,8 +105,12 @@ pub fn plan_kinetic_phrase(
 
     for (idx, item) in scored.iter().enumerate() {
         let font_px = base_font_size * item.2;
-        let char_count = item.0.chars().count().max(1) as f32;
-        let est_w = char_count * font_px * 0.62;
+        let em_units: f32 = item
+            .0
+            .chars()
+            .map(|c| if is_cjk_char(c) { 1.0 } else { 0.62 })
+            .sum();
+        let est_w = (em_units * font_px).max(font_px * 0.5);
         let est_h = font_px * 1.15;
         let gap = if rows.last().is_some_and(|r| !r.is_empty()) {
             space_base * item.2.max(0.8)
@@ -217,7 +221,17 @@ pub fn evaluate_word_motion(
     (pop, fade_in * fade_out * base_alpha, glow_boost)
 }
 
+fn is_cjk_char(c: char) -> bool {
+    ('\u{2E80}'..='\u{9FFF}').contains(&c)
+        || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+        || ('\u{F900}'..='\u{FAFF}').contains(&c)
+        || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+}
+
 fn classify_word_tier(raw: &str, index: usize, total: usize, dur_ms: i64) -> WordTier {
+    if total == 1 && raw.chars().any(is_cjk_char) {
+        return WordTier::Normal;
+    }
     let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
     let lower = trimmed.to_ascii_lowercase();
     let has_drama_punct = raw.ends_with('!') || raw.ends_with('?') || raw.ends_with(',');

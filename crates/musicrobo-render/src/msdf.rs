@@ -552,4 +552,35 @@ mod tests {
         let has_low = rgba.iter().step_by(4).any(|&v| v < 80);
         assert!(has_high && has_low);
     }
+
+    #[test]
+    fn generates_valid_msdf_for_turkish_and_japanese_glyphs() {
+        let mut fs = FontSystem::new();
+        for sample in ["Arkadaşım Eşek", "か弱い光が指差す先"] {
+            let mut buf = Buffer::new(&mut fs, Metrics::new(32.0, 40.0));
+            {
+                let mut b = buf.borrow_with(&mut fs);
+                b.set_size(Some(500.0), Some(100.0));
+                b.set_text(sample, &Attrs::new().family(Family::SansSerif), Shaping::Advanced, None);
+                b.shape_until_scroll(true);
+            }
+            let glyphs: Vec<_> = buf
+                .layout_runs()
+                .flat_map(|r| r.glyphs.iter().cloned())
+                .collect();
+            assert!(!glyphs.is_empty(), "should shape glyphs for '{sample}'");
+            for g in glyphs.into_iter().take(4) {
+                let (tw, th, rgba, _) = fs
+                    .db()
+                    .with_face_data(g.font_id, |data, idx| {
+                        let face = Face::parse(data, idx).ok()?;
+                        rasterize_face_glyph_msdf(&face, g.glyph_id)
+                    })
+                    .flatten()
+                    .unwrap_or_else(|| panic!("should rasterize MSDF glyph for '{sample}'"));
+                assert!(tw >= 8 && th >= 8);
+                assert_eq!(rgba.len(), (tw * th * 4) as usize);
+            }
+        }
+    }
 }

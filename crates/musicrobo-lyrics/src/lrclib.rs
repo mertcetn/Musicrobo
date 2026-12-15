@@ -1,5 +1,5 @@
 use crate::cache::{load_cached_lyrics, save_cached_lyrics};
-use crate::normalize::normalize_track_query;
+use crate::normalize::{NormalizedTrackQuery, normalize_track_query, strip_artist_decorations};
 use crate::parser::parse_elrc_or_lrc;
 use crate::types::{LyricsSource, LyricsTrack, SyncedLine};
 use serde::Deserialize;
@@ -168,58 +168,245 @@ impl LrcLibClient {
         }
     }
 
-    fn search_best(
+    fn search_structured(
         &self,
         artist: &str,
         title: &str,
-        duration_secs: Option<u64>,
-    ) -> Result<Option<LrcLibRecord>, String> {
-        let query = if artist.is_empty() {
-            title.to_string()
-        } else {
-            format!("{artist} {title}")
-        };
-        if query.trim().is_empty() {
-            return Ok(None);
+    ) -> Result<Vec<LrcLibRecord>, String> {
+        if title.trim().is_empty() {
+            return Ok(Vec::new());
         }
+        let mut req = self
+            .agent
+            .get("https://lrclib.net/api/search")
+            .query("track_name", title);
+        if !artist.trim().is_empty() {
+            req = req.query("artist_name", artist);
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| format!("LRCLIB /api/search request error: {e}"))?;
+        resp.body_mut()
+            .read_json()
+            .map_err(|e| format!("LRCLIB /api/search JSON parse error: {e}"))
+    }
 
+    fn search_q(&self, query: &str) -> Result<Vec<LrcLibRecord>, String> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let mut resp = self
             .agent
             .get("https://lrclib.net/api/search")
-            .query("q", &query)
+            .query("q", query)
             .call()
             .map_err(|e| format!("LRCLIB /api/search request error: {e}"))?;
-
-        let results: Vec<LrcLibRecord> = resp
-            .body_mut()
+        resp.body_mut()
             .read_json()
-            .map_err(|e| format!("LRCLIB /api/search JSON parse error: {e}"))?;
+            .map_err(|e| format!("LRCLIB /api/search JSON parse error: {e}"))
+    }
 
-        let best = results
-            .into_iter()
-            .filter(|r| !r.instrumental.unwrap_or(false))
-            .max_by_key(|r| {
-                let mut score: i64 = 0;
-                if r.synced_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    score += 1_000;
-                } else if r.plain_lyrics.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    score += 100;
-                }
-                if let (Some(target), Some(cand)) = (duration_secs, r.duration) {
-                    let diff = (target as f64 - cand).abs();
-                    if diff <= 3.0 {
-                        score += 500;
-                    } else if diff <= 8.0 {
-                        score += 150;
-                    } else {
-                        score -= (diff as i64).min(400);
-                    }
-                }
-                score
-            });
+    fn lookup_candidate_pair(
+        &self,
+        artist: &str,
+        title: &str,
+        album: &str,
+        duration_secs: Option<u64>,
+        allow_title_only_fallback: bool,
+    ) -> Result<Option<LrcLibRecord>, String> {
+        let exact = self.get_exact(artist, title, album, duration_secs)?;
+        if exact
+            .as_ref()
+            .is_some_and(|r| !r.instrumental.unwrap_or(false) && has_synced(r))
+        {
+            return Ok(exact);
+        }
 
+        let mut best = exact.filter(|r| !r.instrumental.unwrap_or(false));
+        let mut candidates = Vec::new();
+        if !artist.trim().is_empty() {
+            if let Ok(mut list) = self.search_structured(artist, title) {
+                candidates.append(&mut list);
+            }
+            if let Ok(mut list) = self.search_q(&format!("{artist} {title}")) {
+                candidates.append(&mut list);
+            }
+        } else if allow_title_only_fallback {
+            if let Ok(mut list) = self.search_structured("", title) {
+                candidates.append(&mut list);
+            }
+            if let Ok(mut list) = self.search_q(title) {
+                candidates.append(&mut list);
+            }
+        }
+
+        if let Some(scored_best) = pick_best_candidate(
+            candidates,
+            artist,
+            title,
+            duration_secs,
+            !allow_title_only_fallback,
+        ) && (best.is_none() || (!has_synced(best.as_ref().unwrap()) && has_synced(&scored_best)))
+        {
+            best = Some(scored_best);
+        }
         Ok(best)
     }
+
+    pub fn lookup_query(
+        &self,
+        q: &NormalizedTrackQuery,
+    ) -> Result<Option<LyricsLookupResult>, String> {
+        let mut pairs: Vec<(String, String, bool)> = vec![(q.artist.clone(), q.title.clone(), false)];
+        let stripped = strip_artist_decorations(&q.artist);
+        if !stripped.is_empty() && stripped != q.artist {
+            pairs.push((stripped.clone(), q.title.clone(), false));
+        }
+        if let Some((ref alt_a, ref alt_t)) = q.alt_split {
+            pairs.push((alt_a.clone(), alt_t.clone(), false));
+            let alt_s = strip_artist_decorations(alt_a);
+            if !alt_s.is_empty() && &alt_s != alt_a {
+                pairs.push((alt_s, alt_t.clone(), false));
+            }
+        }
+        if let Some(ref qt) = q.quoted_title {
+            if !stripped.is_empty() {
+                pairs.push((stripped.clone(), qt.clone(), false));
+            }
+            if !q.artist.is_empty() && q.artist != stripped {
+                pairs.push((q.artist.clone(), qt.clone(), false));
+            }
+            pairs.push((String::new(), qt.clone(), true));
+        }
+        if !q.artist.is_empty() {
+            pairs.push((String::new(), q.title.clone(), true));
+        }
+
+        let mut fallback_plain: Option<LrcLibRecord> = None;
+        for (idx, (cand_a, cand_t, title_only)) in pairs.into_iter().enumerate() {
+            let album_arg = if idx == 0 { q.album.as_str() } else { "" };
+            let Some(rec) =
+                self.lookup_candidate_pair(&cand_a, &cand_t, album_arg, q.duration_secs, title_only)?
+            else {
+                continue;
+            };
+            if has_synced(&rec) {
+                return Ok(record_to_lookup_result(rec));
+            }
+            if fallback_plain.is_none() {
+                fallback_plain = Some(rec);
+            }
+        }
+
+        Ok(fallback_plain.and_then(record_to_lookup_result))
+    }
+}
+
+fn has_synced(r: &LrcLibRecord) -> bool {
+    r.synced_lyrics
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn has_plain(r: &LrcLibRecord) -> bool {
+    r.plain_lyrics
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn record_to_lookup_result(rec: LrcLibRecord) -> Option<LyricsLookupResult> {
+    if rec.instrumental.unwrap_or(false) {
+        return None;
+    }
+    if let Some(ref synced) = rec.synced_lyrics
+        && !synced.trim().is_empty()
+    {
+        let lines = parse_elrc_or_lrc(synced);
+        if !lines.is_empty() {
+            return Some(LyricsLookupResult {
+                lines,
+                plain_text: rec.plain_lyrics,
+                source: LyricsSource::LrcLib,
+            });
+        }
+    }
+    Some(LyricsLookupResult {
+        lines: Vec::new(),
+        plain_text: rec.plain_lyrics,
+        source: LyricsSource::LrcLib,
+    })
+}
+
+fn normalize_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.chars().count() >= 2)
+        .map(str::to_string)
+        .collect()
+}
+
+fn pick_best_candidate(
+    results: Vec<LrcLibRecord>,
+    expected_artist: &str,
+    expected_title: &str,
+    duration_secs: Option<u64>,
+    require_artist_or_duration: bool,
+) -> Option<LrcLibRecord> {
+    let exp_title_l = expected_title.trim().to_lowercase();
+    let exp_artist_tokens = normalize_tokens(expected_artist);
+
+    results
+        .into_iter()
+        .filter(|r| !r.instrumental.unwrap_or(false) && (has_synced(r) || has_plain(r)))
+        .filter(|r| {
+            if require_artist_or_duration {
+                true
+            } else if let (Some(target), Some(cand)) = (duration_secs, r.duration) {
+                (target as f64 - cand).abs() <= 12.0
+            } else {
+                true
+            }
+        })
+        .max_by_key(|r| {
+            let mut score: i64 = if has_synced(r) { 1_000 } else { 100 };
+
+            if let (Some(target), Some(cand)) = (duration_secs, r.duration) {
+                let diff = (target as f64 - cand).abs();
+                if diff <= 3.0 {
+                    score += 500;
+                } else if diff <= 8.0 {
+                    score += 200;
+                } else {
+                    score -= (diff as i64).min(400);
+                }
+            }
+
+            let cand_title_l = r
+                .track_name
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if !exp_title_l.is_empty() && !cand_title_l.is_empty() {
+                if cand_title_l == exp_title_l {
+                    score += 400;
+                } else if cand_title_l.contains(&exp_title_l) || exp_title_l.contains(&cand_title_l) {
+                    score += 200;
+                }
+            }
+
+            if !exp_artist_tokens.is_empty() {
+                let cand_artist_tokens = normalize_tokens(r.artist_name.as_deref().unwrap_or(""));
+                if exp_artist_tokens
+                    .iter()
+                    .any(|t| cand_artist_tokens.iter().any(|ct| ct == t || ct.contains(t)))
+                {
+                    score += 300;
+                }
+            }
+
+            score
+        })
 }
 
 impl LyricsProvider for LrcLibClient {
@@ -230,47 +417,15 @@ impl LyricsProvider for LrcLibClient {
         album: &str,
         duration_secs: Option<u64>,
     ) -> Result<Option<LyricsLookupResult>, String> {
-        let mut record = self.get_exact(artist, title, album, duration_secs)?;
-        let needs_search = record
-            .as_ref()
-            .is_none_or(|r| r.synced_lyrics.as_deref().unwrap_or("").trim().is_empty());
-
-        if needs_search
-            && let Some(searched) = self.search_best(artist, title, duration_secs)?
-            && (record.is_none()
-                || searched
-                    .synced_lyrics
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty()))
-        {
-            record = Some(searched);
-        }
-
-        let Some(rec) = record else {
-            return Ok(None);
+        let q = NormalizedTrackQuery {
+            artist: artist.to_string(),
+            title: title.to_string(),
+            album: album.to_string(),
+            duration_secs,
+            alt_split: None,
+            quoted_title: None,
         };
-        if rec.instrumental.unwrap_or(false) {
-            return Ok(None);
-        }
-
-        if let Some(ref synced) = rec.synced_lyrics
-            && !synced.trim().is_empty()
-        {
-            let lines = parse_elrc_or_lrc(synced);
-            if !lines.is_empty() {
-                return Ok(Some(LyricsLookupResult {
-                    lines,
-                    plain_text: rec.plain_lyrics,
-                    source: LyricsSource::LrcLib,
-                }));
-            }
-        }
-
-        Ok(Some(LyricsLookupResult {
-            lines: Vec::new(),
-            plain_text: rec.plain_lyrics,
-            source: LyricsSource::LrcLib,
-        }))
+        self.lookup_query(&q)
     }
 }
 
@@ -290,8 +445,8 @@ pub fn fetch_lyrics_for_track(
 
     let cache_key = format!(
         "{}|{}|{}",
-        q.artist.to_ascii_lowercase(),
-        q.title.to_ascii_lowercase(),
+        q.artist.to_lowercase(),
+        q.title.to_lowercase(),
         q.duration_secs.unwrap_or(0)
     );
 
@@ -305,7 +460,7 @@ pub fn fetch_lyrics_for_track(
         mut lines,
         plain_text,
         mut source,
-    }) = client.lookup(&q.artist, &q.title, &q.album, q.duration_secs)?
+    }) = client.lookup_query(&q)?
     else {
         return Ok(None);
     };

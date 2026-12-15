@@ -12,8 +12,8 @@ use musicrobo_media::{
 };
 use musicrobo_platform::{
     DesktopAttachment, TrayCommand, TrayHandle, attach_behind_desktop_icons_on_monitor,
-    enumerate_display_monitors, find_pids_by_name, is_desktop_monitor_occluded, local_clock_hhmm,
-    reposition_desktop_overlay_rect, set_edit_mode,
+    ensure_z_order_above_wallpaper, enumerate_display_monitors, find_pids_by_name,
+    is_desktop_monitor_occluded, local_clock_hhmm, reposition_desktop_overlay_rect, set_edit_mode,
 };
 use musicrobo_render::{
     ControlButton, SceneRenderState, VisualizerSceneRenderer, hit_test_controls,
@@ -206,6 +206,7 @@ fn main() {
         spin_angle: 0.0,
         last_frame: Instant::now(),
         last_fullscreen_check: Instant::now(),
+        last_zorder_check: Instant::now(),
         next_frame_at: Instant::now(),
         is_occluded: false,
         self_pid: std::process::id(),
@@ -402,6 +403,7 @@ struct DaemonApp {
     spin_angle: f32,
     last_frame: Instant,
     last_fullscreen_check: Instant,
+    last_zorder_check: Instant,
     next_frame_at: Instant,
     is_occluded: bool,
     self_pid: u32,
@@ -624,9 +626,6 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 .expect("Failed to create Musicrobo overlay window"),
         );
 
-        let mut renderer = VisualizerSceneRenderer::new(Arc::clone(&window))
-            .expect("Failed to initialize wgpu renderer");
-
         let monitors = enumerate_display_monitors().unwrap_or_default();
         let needs_monitor_prompt = self.profile.target_monitor.is_none() && monitors.len() > 1;
         if self.profile.target_monitor.is_none() && monitors.len() == 1 {
@@ -641,6 +640,8 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         )
         .expect("Failed to attach overlay behind desktop icons");
 
+        let mut renderer = VisualizerSceneRenderer::new(Arc::clone(&window))
+            .expect("Failed to initialize wgpu renderer");
         renderer.resize(attachment.monitor_rect.2, attachment.monitor_rect.3);
 
         self.window = Some(window);
@@ -901,6 +902,12 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         self.maybe_reload_profile();
 
         if !self.edit_mode {
+            if self.last_zorder_check.elapsed() >= Duration::from_millis(500) {
+                if let Some(ref mut att) = self.attachment {
+                    let _ = ensure_z_order_above_wallpaper(att, self.edit_mode);
+                }
+                self.last_zorder_check = Instant::now();
+            }
             let was_occluded = self.is_occluded;
             if self.last_fullscreen_check.elapsed() >= Duration::from_millis(250) {
                 self.is_occluded = is_desktop_monitor_occluded(
