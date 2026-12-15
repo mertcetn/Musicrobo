@@ -134,7 +134,7 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
             spellCheck={false}
             placeholder={
               target === 'lyrics'
-                ? 'type = hollow\ncolor = rgba(255, 255, 255, 255)\nsize = randfloat(0.6, 0.85) if connector; randfloat(1.2, 1.5) if emphasis; 1.0 else'
+                ? 'transparency = 1\nborder = 2\nborder-color = #38d6f5\nsize = randfloat(0.6, 0.85) if connector; randfloat(1.2, 1.5) if emphasis; 1.0 else'
                 : 'color = album_primary\ntip-color = #ffffff if freq > 0.5; album_secondary else\nshape = needle if beat > 0.35; capsule else'
             }
             value={activeScript}
@@ -184,16 +184,17 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
             <div>
               <strong>Supported Properties</strong>
               <p>
-                Lyrics: <code>type</code> (solid/hollow/neon/gradient), <code>color</code>,{' '}
-                <code>outline-color</code>, <code>outline-width</code>, <code>transparency</code>,{' '}
+                Lyrics: <code>type</code> (solid/neon/gradient), <code>color</code>,{' '}
+                <code>transparency</code> (1 + <code>border</code> gives crisp hollow outlines),{' '}
+                <code>border</code>, <code>border-color</code> (character contour border),{' '}
                 <code>glow</code>, <code>glow-color</code>, <code>shadow</code>, <code>blur</code>,{' '}
                 <code>size</code>, <code>font-family</code>, <code>weight</code>,{' '}
                 <code>italic</code>, <code>letter-spacing</code>, <code>text-case</code>,{' '}
                 <code>text-decoration</code>, <code>direction</code> (ltr/rtl/auto),{' '}
                 <code>rotation</code>, <code>skew</code>, <code>mirrored</code> (x/y/xy),{' '}
-                <code>background-color</code>, <code>background-transparency</code>,{' '}
-                <code>border</code>, <code>border-color</code>, <code>border-radius</code>,{' '}
-                <code>padding</code>, <code>anim</code> (spring/fade/slide-up/typewriter/bounce).
+                <code>background-color</code>, <code>background-transparency</code> (per-character
+                backdrop, 1 = transparent), <code>border-radius</code>, <code>padding</code>,{' '}
+                <code>anim</code> (spring/fade/slide-up/typewriter/bounce).
               </p>
               <p>
                 Bars: <code>color</code>, <code>tip-color</code>, <code>height</code>,{' '}

@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
-pub const MSDF_ATLAS_SIZE: u32 = 1024;
-pub const MSDF_RANGE_PX: f64 = 4.0;
-const INNER_GLYPH_PX: f64 = 36.0;
+pub const MSDF_ATLAS_SIZE: u32 = 2048;
+pub const MSDF_RANGE_PX: f64 = 12.0;
+const MSDF_PAD_PX: f64 = 8.0;
+const INNER_GLYPH_PX: f64 = 40.0;
 const CANONICAL_SHAPE_PX: f32 = 32.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -427,13 +428,13 @@ fn rasterize_face_glyph_msdf(
     let bbox_h = (bbox.y_max - bbox.y_min).max(1) as f64;
     let scale = INNER_GLYPH_PX / bbox_w.max(bbox_h);
 
-    let tile_w = (bbox_w * scale + 2.0 * MSDF_RANGE_PX).ceil().max(8.0) as u32;
-    let tile_h = (bbox_h * scale + 2.0 * MSDF_RANGE_PX).ceil().max(8.0) as u32;
+    let tile_w = (bbox_w * scale + 2.0 * MSDF_PAD_PX).ceil().max(8.0) as u32;
+    let tile_h = (bbox_h * scale + 2.0 * MSDF_PAD_PX).ceil().max(8.0) as u32;
 
     let transformation = nalgebra::convert::<_, Affine2<f64>>(Similarity2::new(
         Vector2::new(
-            MSDF_RANGE_PX - bbox.x_min as f64 * scale,
-            MSDF_RANGE_PX - bbox.y_min as f64 * scale,
+            MSDF_PAD_PX - bbox.x_min as f64 * scale,
+            MSDF_PAD_PX - bbox.y_min as f64 * scale,
         ),
         0.0,
         scale,
@@ -473,7 +474,7 @@ fn rasterize_face_glyph_msdf(
         bbox_x_min_em: (bbox.x_min as f64 / upem) as f32,
         bbox_y_max_em: (bbox.y_max as f64 / upem) as f32,
         em_per_tile_px,
-        pad_em: (MSDF_RANGE_PX as f32) * em_per_tile_px,
+        pad_em: (MSDF_PAD_PX as f32) * em_per_tile_px,
     };
     Some((tile_w, tile_h, rgba, meta))
 }

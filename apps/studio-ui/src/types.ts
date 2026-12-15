@@ -116,11 +116,11 @@ export const BAR_DIRECTION_OPTIONS: { value: BarDirection; label: string }[] = [
 
 export const LYRICS_SCRIPT_EXAMPLES: { name: string; script: string }[] = [
   {
-    name: 'Hollow Neon',
-    script: `type = hollow
-outline-color = #38d6f5 if emphasis; #ffffff else
-outline-width = 1.6 if emphasis; 1.2 else
-glow = 1.4 if active; 0.5 else`,
+    name: 'Hollow Outline',
+    script: `transparency = 1
+border = 2.0 if emphasis; 1.4 else
+border-color = #38d6f5 if emphasis; #ffffff else
+glow = 1.2 if active; 0.4 else`,
   },
   {
     name: 'Editorial Random',
@@ -130,15 +130,15 @@ color = album_secondary if emphasis; #f1f5f9 else
 text-decoration = underline if emphasis; none else`,
   },
   {
-    name: 'Gradient Box + Blur',
+    name: 'Gradient + Character Backdrop',
     script: `type = gradient
 color = #ffffff
-outline-color = album_primary
-background-color = rgba(8, 12, 20, 150)
+glow-color = album_primary
 border = 1.2
-border-color = rgba(56, 214, 245, 140)
-border-radius = 14
-padding = 12`,
+border-color = #0f172a
+background-color = rgba(10, 16, 28, 220)
+background-transparency = 0.45
+border-radius = 6`,
   },
   {
     name: 'RTL Arabic / Hebrew Glow',
