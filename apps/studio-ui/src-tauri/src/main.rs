@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use musicrobo_core::{
-    WidgetProfile, default_profile_path, load_or_create_profile, save_profile,
+    StyleDiagnostic, SvgComplexityReport, UserPresetMeta, WidgetProfile, analyze_svg_complexity,
+    default_presets_dir, default_profile_path, delete_user_preset, list_user_presets,
+    load_or_create_profile, load_user_preset, rename_user_preset, save_profile, save_user_preset,
+    validate_style_script,
 };
 use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
@@ -118,6 +121,58 @@ fn list_audio_sources() -> Result<AudioSourcesPayload, String> {
     })
 }
 
+#[tauri::command]
+fn validate_style_script_cmd(script: String) -> Vec<StyleDiagnostic> {
+    validate_style_script(&script)
+}
+
+#[tauri::command]
+fn analyze_svg_gpu_impact(
+    svg_path_or_doc: String,
+    bar_count: u32,
+    max_contours: u32,
+) -> SvgComplexityReport {
+    analyze_svg_complexity(&svg_path_or_doc, bar_count, max_contours)
+}
+
+#[tauri::command]
+fn list_user_presets_cmd() -> Result<Vec<UserPresetMeta>, String> {
+    let dir = default_presets_dir();
+    list_user_presets(&dir)
+}
+
+#[tauri::command]
+fn load_user_preset_cmd(name: String) -> Result<WidgetProfile, String> {
+    let profile_path = default_profile_path();
+    let existing = load_or_create_profile(&profile_path).ok();
+    let dir = default_presets_dir();
+    let mut loaded = load_user_preset(&dir, &name)?;
+    if let Some(prev) = existing {
+        loaded.audio_source = prev.audio_source;
+        loaded.target_monitor = prev.target_monitor;
+    }
+    save_profile(&profile_path, &loaded)?;
+    Ok(loaded)
+}
+
+#[tauri::command]
+fn save_user_preset_cmd(name: String, profile: WidgetProfile) -> Result<UserPresetMeta, String> {
+    let dir = default_presets_dir();
+    save_user_preset(&dir, &name, &profile)
+}
+
+#[tauri::command]
+fn rename_user_preset_cmd(old_name: String, new_name: String) -> Result<UserPresetMeta, String> {
+    let dir = default_presets_dir();
+    rename_user_preset(&dir, &old_name, &new_name)
+}
+
+#[tauri::command]
+fn delete_user_preset_cmd(name: String) -> Result<(), String> {
+    let dir = default_presets_dir();
+    delete_user_preset(&dir, &name)
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -128,6 +183,13 @@ fn main() {
             list_monitors,
             is_monitor_picker_launch,
             clear_lyrics_cache,
+            validate_style_script_cmd,
+            analyze_svg_gpu_impact,
+            list_user_presets_cmd,
+            load_user_preset_cmd,
+            save_user_preset_cmd,
+            rename_user_preset_cmd,
+            delete_user_preset_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Musicrobo Studio");

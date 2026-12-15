@@ -10,7 +10,7 @@ Musicrobo runs as a lightweight native desktop widget daemon on Windows 10 (Buil
 
 ```text
 musicrobo-daemon (desktop widget daemon: tray, Edit Mode, profile hot-reload, media/audio/lyrics workers)
-├── musicrobo-core      (WidgetProfile JSON, ShapeMode, CustomShapeDef, AudioSourcePreference, presets, Edit Mode hit-testing & snapping)
+├── musicrobo-core      (WidgetProfile JSON, style_script CSS-like rule engine, svg_analyze GPU complexity check, user presets, Edit Mode hit-testing & snapping)
 ├── musicrobo-platform  (Win32 Progman/SHELLDLL_DefView layering, Edit Mode raise/lower, tray + Open Studio + Ctrl+Shift+E, process enumeration, fullscreen check)
 ├── musicrobo-audio     (WASAPI Process Loopback + Hann-windowed 64-band realfft DSP)
 ├── musicrobo-media     (Windows SMTC session reader, thumbnail bytes, transport commands, monotonic clock & timeline extrapolator)
@@ -41,16 +41,16 @@ musicrobo-poc (diagnostic CLI & Phase 0 validation runner: inspect, probe-smtc, 
    - `msdf.rs` (`cosmic-text` + `fdsm` + `ttf-parser`) caches linear `Rgba8Unorm` MSDF glyph tiles on demand into a `1024x1024` GPU atlas (pre-baked in the background when a track loads to prevent first-reveal frame drops), rendered via `lyrics.wgsl` with `fwidth` screen-space anti-aliasing, drop shadow, and beat-reactive glow.
    - In Edit Mode, `[` / `]` (or `Left` / `Right` arrows) adjust `lyrics_offset_ms` in 100 ms steps.
 4. **Custom Geometry & Per-Widget DirectComposition GPU Widgets (`musicrobo-render`):**
-   - **Visualizer Widget:** Supports `RadialCircle` (`radial.wgsl`) plus parametric and vector shapes (`LinearWave`, `StarPolygon`, `Heart`, `Hexagon`, and `CustomSvg`) sampled on CPU via `kurbo` + `usvg` into 64 equidistant `(position, outward_normal)` pairs and rendered via tight widget-bounded quads in `shape.wgsl`/`radial.wgsl` with neon contour glow and optional center album art disc.
-   - **Kinetic Lyrics Widget:** Editorial multi-scale MSDF phrase typography synchronized to a monotonic `PlaybackClock`.
+   - **Visualizer Widget:** Supports classic `RadialCircle` (`radial.wgsl`) plus instanced customizable shapes and bars (`shape.wgsl`) via `kurbo` + `usvg`: variable bar counts (`16..128`), 5 bar shapes (`Capsule`, `Sharp`, `Dots`, `Needle`, `Ribbon`), growth directions (`Outward`, `Inward`, `Mirror`), flexible SVG styling (`contour_thickness`, `rotation_deg`, `Fit`/`Stretch` aspect modes, `pulse_strength`, `preserve_svg_colors`), and per-bar Style Script rules.
+   - **Kinetic Lyrics Widget:** Editorial multi-scale MSDF phrase typography synchronized to a monotonic `PlaybackClock`, enhanced by the CSS-like Lyrics Style Script engine (`solid`/`hollow`/`neon`/`gradient` MSDF modes, deterministic `randint`/`randfloat`, outline/shadow/blur/rotation/skew/mirror, BiDi RTL row layout, custom fonts/weights/italics/letter-spacing/decorations, and optional box backgrounds/borders).
    - **Playback Controls Widget:** Frosted-glass card with `cosmic-text` track title/timer, progress/seek bar, and SDF Play/Pause/Next/Prev buttons.
    - **Clock Widget:** Minimal `HH:MM` local clock (`GetLocalTime`).
    - **Low-GPU Guards:** Uses reusable persistent GPU vertex buffers, tight widget-bounded quads (no fullscreen visualizer fragment pass), splits Locked Mode into per-widget `IDCompositionVisual` child swapchains sized strictly to each widget's `compute_widget_surface_rect` bounds with independent dirty-signature skipping (so Clock, Controls, and steady/idle Lyrics stay at 0–1 FPS while empty Lyrics visuals detach during breaks, expanding to a single interactive canvas in Edit Mode), supports internal swapchain resolution scaling (`50%`, `75%`, `100%` via `render_scale`) with hardware DirectComposition upscaling, enforces strict `ControlFlow::WaitUntil` FPS capping (`5–60` FPS in steps of 5, default `30`), pauses rendering completely when any maximized or fullscreen window covers the target monitor's work area (`is_desktop_monitor_occluded`), and drops to 1 FPS when paused/silent.
 5. **On-Demand Control Center & Hot-Reload (`apps/studio-ui`, `musicrobo-daemon`):**
-   - Choosing **Open Musicrobo Studio...** in the Win32 system tray spawns `musicrobo-studio.exe` (Tauri v2 + React/TypeScript over WebView2), which edits `%APPDATA%\Musicrobo\profile.json` directly for presets, colors, widget visibility, Bezier/SVG shape authoring, and WASAPI audio source selection, then exits completely when closed for zero idle memory overhead.
+   - Choosing **Open Musicrobo Studio...** in the Win32 system tray spawns `musicrobo-studio.exe` (Tauri v2 + React/TypeScript over WebView2), which manages built-in & custom user presets, flexible SVG/bar styling, pre-flight SVG GPU complexity warnings, live syntax-checked Style Script authoring, monitor targeting, and WASAPI audio source selection, then exits completely when closed for zero idle memory overhead.
    - `musicrobo-daemon` watches `%APPDATA%\Musicrobo\profile.json` timestamps every 300 ms and hot-reloads layout, shape, palette, lyrics, and audio source updates live without restarting.
 
 ## Platform Support Status
 
-- **Windows 10 (Build 20348+) / Windows 11 (24H2+ / 26H2):** Phase 0, Phase 1, and Phase 2 verified; Phase 3 Custom Shape Studio & Tauri v2 Control Center implemented and pending user interactive verification.
+- **Windows 10 (Build 20348+) / Windows 11 (24H2+ / 26H2):** Phases 0–3b implemented and unit/clippy verified; Studio visual verification in progress.
 - **Linux / macOS / Android:** Not yet implemented or tested (planned in Phases 4–5).

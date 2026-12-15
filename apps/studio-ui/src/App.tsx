@@ -4,10 +4,15 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   AudioSourcePreference,
   AudioSourcesPayload,
+  BAR_DIRECTION_OPTIONS,
+  BAR_SHAPE_OPTIONS,
   BUILTIN_SHAPES,
   DisplayMonitorItem,
   PRESET_LIST,
+  ShapeAspectMode,
   ShapeMode,
+  SvgComplexityReport,
+  UserPresetMeta,
   WidgetConfig,
   WidgetKind,
   WidgetProfile,
@@ -16,8 +21,9 @@ import {
 } from './types';
 import { MonitorPicker } from './components/MonitorPicker';
 import { ShapeStudioCanvas } from './components/ShapeStudioCanvas';
+import { StyleScriptEditor } from './components/StyleScriptEditor';
 
-type ActiveTab = 'presets' | 'shapes' | 'sources';
+type ActiveTab = 'presets' | 'shapes' | 'scripts' | 'sources';
 
 const WIDGET_LABELS: Record<WidgetKind, string> = {
   visualizer: 'Audio Visualizer',
@@ -52,21 +58,29 @@ export const App: React.FC = () => {
   });
   const [customProcessInput, setCustomProcessInput] = useState('');
   const [processFilter, setProcessFilter] = useState('');
+  const [userPresets, setUserPresets] = useState<UserPresetMeta[]>([]);
+  const [newPresetName, setNewPresetName] = useState('');
+  const [renamingPreset, setRenamingPreset] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [svgReport, setSvgReport] = useState<SvgComplexityReport | null>(null);
   const [statusText, setStatusText] = useState('Loading profile...');
   const [errorText, setErrorText] = useState<string | null>(null);
   const saveTimerRef = useRef<number | null>(null);
 
   const loadInitial = useCallback(async () => {
     try {
-      const [loadedProfile, sources, detectedMonitors, isPickerLaunch] = await Promise.all([
-        invoke<WidgetProfile>('get_profile'),
-        invoke<AudioSourcesPayload>('list_audio_sources'),
-        invoke<DisplayMonitorItem[]>('list_monitors'),
-        invoke<boolean>('is_monitor_picker_launch'),
-      ]);
+      const [loadedProfile, sources, detectedMonitors, isPickerLaunch, savedPresets] =
+        await Promise.all([
+          invoke<WidgetProfile>('get_profile'),
+          invoke<AudioSourcesPayload>('list_audio_sources'),
+          invoke<DisplayMonitorItem[]>('list_monitors'),
+          invoke<boolean>('is_monitor_picker_launch'),
+          invoke<UserPresetMeta[]>('list_user_presets_cmd').catch(() => [] as UserPresetMeta[]),
+        ]);
       setProfile(loadedProfile);
       setAudioSources(sources);
       setMonitors(detectedMonitors);
+      setUserPresets(savedPresets);
       if (isPickerLaunch || (!loadedProfile.target_monitor && detectedMonitors.length > 1)) {
         setShowMonitorModal(true);
       }
@@ -146,6 +160,101 @@ export const App: React.FC = () => {
     [profile],
   );
 
+  useEffect(() => {
+    if (!visWidget || visWidget.style.shape_mode !== 'custom_svg') {
+      setSvgReport(null);
+      return;
+    }
+    let cancelled = false;
+    const handle = window.setTimeout(() => {
+      void invoke<SvgComplexityReport>('analyze_svg_gpu_impact', {
+        svgPathOrDoc: visWidget.style.custom_shape.svg_path_or_doc,
+        barCount: visWidget.style.bar_count,
+        maxContours: visWidget.style.custom_shape.max_contours ?? 128,
+      })
+        .then((report) => {
+          if (!cancelled) {
+            setSvgReport(report);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSvgReport(null);
+          }
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [
+    visWidget?.style.shape_mode,
+    visWidget?.style.custom_shape.svg_path_or_doc,
+    visWidget?.style.bar_count,
+    visWidget?.style.custom_shape.max_contours,
+  ]);
+
+  const refreshUserPresets = async () => {
+    try {
+      const list = await invoke<UserPresetMeta[]>('list_user_presets_cmd');
+      setUserPresets(list);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  };
+
+  const handleSaveUserPreset = async () => {
+    if (!profile) return;
+    const name = newPresetName.trim();
+    if (!name) return;
+    try {
+      await invoke<UserPresetMeta>('save_user_preset_cmd', { name, profile });
+      setNewPresetName('');
+      await refreshUserPresets();
+      setStatusText(`Saved preset "${name}"`);
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  };
+
+  const handleLoadUserPreset = async (name: string) => {
+    try {
+      const loaded = await invoke<WidgetProfile>('load_user_preset_cmd', { name });
+      setProfile(loaded);
+      setStatusText(`Preset "${name}" applied`);
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  };
+
+  const handleRenameUserPreset = async (oldName: string) => {
+    const nextName = renameValue.trim();
+    if (!nextName) return;
+    try {
+      await invoke<UserPresetMeta>('rename_user_preset_cmd', { oldName, newName: nextName });
+      setRenamingPreset(null);
+      setRenameValue('');
+      await refreshUserPresets();
+      setStatusText(`Renamed preset to "${nextName}"`);
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  };
+
+  const handleDeleteUserPreset = async (name: string) => {
+    try {
+      await invoke('delete_user_preset_cmd', { name });
+      await refreshUserPresets();
+      setStatusText(`Deleted preset "${name}"`);
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  };
+
   const prioritizedProcesses = useMemo(() => {
     const query = processFilter.trim().toLowerCase();
     const list = audioSources.running_processes.filter((name) =>
@@ -201,6 +310,13 @@ export const App: React.FC = () => {
             onClick={() => setTab('shapes')}
           >
             Shape Studio
+          </button>
+          <button
+            type="button"
+            className={tab === 'scripts' ? 'nav-btn active' : 'nav-btn'}
+            onClick={() => setTab('scripts')}
+          >
+            Style Scripts
           </button>
           <button
             type="button"
@@ -337,6 +453,97 @@ export const App: React.FC = () => {
                       );
                     })}
                   </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header">
+                    <div>
+                      <h2>My Saved Presets</h2>
+                      <p>Save, apply, rename, or remove your own custom widget layouts &amp; styles.</p>
+                    </div>
+                  </div>
+                  <div className="custom-proc-form">
+                    <input
+                      type="text"
+                      placeholder="New preset name (e.g. Cyberpunk Hollow)..."
+                      value={newPresetName}
+                      onChange={(e) => setNewPresetName(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={!newPresetName.trim()}
+                      onClick={() => void handleSaveUserPreset()}
+                    >
+                      Save Current Preset
+                    </button>
+                  </div>
+                  {userPresets.length === 0 ? (
+                    <p className="muted-note">No custom presets saved yet.</p>
+                  ) : (
+                    <div className="user-preset-list">
+                      {userPresets.map((up) => (
+                        <div key={up.file_stem} className="user-preset-row">
+                          {renamingPreset === up.name ? (
+                            <div className="user-preset-rename">
+                              <input
+                                type="text"
+                                value={renameValue}
+                                onChange={(e) => setRenameValue(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                onClick={() => void handleRenameUserPreset(up.name)}
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-subtle"
+                                onClick={() => {
+                                  setRenamingPreset(null);
+                                  setRenameValue('');
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <strong>{up.name}</strong>
+                              <div className="user-preset-actions">
+                                <button
+                                  type="button"
+                                  className="btn-primary"
+                                  onClick={() => void handleLoadUserPreset(up.name)}
+                                >
+                                  Apply
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-subtle"
+                                  onClick={() => {
+                                    setRenamingPreset(up.name);
+                                    setRenameValue(up.name);
+                                  }}
+                                >
+                                  Rename
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-subtle"
+                                  onClick={() => void handleDeleteUserPreset(up.name)}
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </section>
 
                 {visWidget && (
@@ -804,8 +1011,380 @@ export const App: React.FC = () => {
                       }))
                     }
                   />
+
+                  {visWidget.style.shape_mode === 'custom_svg' && svgReport && (
+                    <div className={`svg-impact-banner ${svgReport.tier}`}>
+                      <div className="svg-impact-meta">
+                        <strong>
+                          SVG GPU Impact:{' '}
+                          {svgReport.tier === 'heavy'
+                            ? 'Heavy'
+                            : svgReport.tier === 'moderate'
+                              ? 'Moderate'
+                              : 'Safe'}
+                        </strong>
+                        <span className="mono">
+                          {svgReport.subpath_count} subpaths · {svgReport.segment_count} segments · ~
+                          {svgReport.estimated_instances} GPU instances
+                        </span>
+                        {svgReport.warning && <p>{svgReport.warning}</p>}
+                        {svgReport.error && <p>{svgReport.error}</p>}
+                      </div>
+                      {(svgReport.tier === 'heavy' || svgReport.tier === 'moderate') && (
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={() =>
+                            updateWidget(
+                              'visualizer',
+                              (w) => ({
+                                ...w,
+                                style: {
+                                  ...w.style,
+                                  bar_count: svgReport.suggested_bar_count,
+                                  custom_shape: {
+                                    ...w.style.custom_shape,
+                                    max_contours: svgReport.suggested_max_contours,
+                                  },
+                                },
+                              }),
+                              true,
+                            )
+                          }
+                        >
+                          Apply Safe GPU Budget
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                <section className="card">
+                  <div className="card-header">
+                    <div>
+                      <h2>Flexible Bar &amp; SVG Styling</h2>
+                      <p>
+                        Customize bar count, shape, growth direction, contour thickness, rotation,
+                        and SVG aspect/color behavior.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="controls-grid">
+                    <label className="slider-row">
+                      <div className="slider-meta">
+                        <span>Bar Count</span>
+                        <span className="mono">{visWidget.style.bar_count} bars</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={16}
+                        max={128}
+                        step={4}
+                        value={visWidget.style.bar_count}
+                        onChange={(e) =>
+                          updateWidget('visualizer', (w) => ({
+                            ...w,
+                            style: { ...w.style, bar_count: parseInt(e.target.value, 10) },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="slider-row">
+                      <div className="slider-meta">
+                        <span>Bar Width</span>
+                        <span className="mono">{(visWidget.style.bar_width ?? 1.0).toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.3}
+                        max={3.0}
+                        step={0.05}
+                        value={visWidget.style.bar_width ?? 1.0}
+                        onChange={(e) =>
+                          updateWidget('visualizer', (w) => ({
+                            ...w,
+                            style: { ...w.style, bar_width: parseFloat(e.target.value) },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="slider-row">
+                      <div className="slider-meta">
+                        <span>Bar Spacing</span>
+                        <span className="mono">{(visWidget.style.bar_spacing ?? 1.0).toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.4}
+                        max={2.5}
+                        step={0.05}
+                        value={visWidget.style.bar_spacing ?? 1.0}
+                        onChange={(e) =>
+                          updateWidget('visualizer', (w) => ({
+                            ...w,
+                            style: { ...w.style, bar_spacing: parseFloat(e.target.value) },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="slider-row">
+                      <div className="slider-meta">
+                        <span>Contour Thickness</span>
+                        <span className="mono">
+                          {(visWidget.style.custom_shape.contour_thickness ?? 1.0).toFixed(2)}x
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.25}
+                        max={4.0}
+                        step={0.05}
+                        value={visWidget.style.custom_shape.contour_thickness ?? 1.0}
+                        onChange={(e) =>
+                          updateWidget('visualizer', (w) => ({
+                            ...w,
+                            style: {
+                              ...w.style,
+                              custom_shape: {
+                                ...w.style.custom_shape,
+                                contour_thickness: parseFloat(e.target.value),
+                              },
+                            },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="slider-row">
+                      <div className="slider-meta">
+                        <span>Shape Rotation</span>
+                        <span className="mono">
+                          {Math.round(visWidget.style.custom_shape.rotation_deg ?? 0)}°
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={360}
+                        step={5}
+                        value={visWidget.style.custom_shape.rotation_deg ?? 0}
+                        onChange={(e) =>
+                          updateWidget('visualizer', (w) => ({
+                            ...w,
+                            style: {
+                              ...w.style,
+                              custom_shape: {
+                                ...w.style.custom_shape,
+                                rotation_deg: parseFloat(e.target.value),
+                              },
+                            },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="slider-row">
+                      <div className="slider-meta">
+                        <span>Bass Pulse Strength</span>
+                        <span className="mono">
+                          {(visWidget.style.custom_shape.pulse_strength ?? 1.0).toFixed(2)}x
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.0}
+                        max={3.0}
+                        step={0.05}
+                        value={visWidget.style.custom_shape.pulse_strength ?? 1.0}
+                        onChange={(e) =>
+                          updateWidget('visualizer', (w) => ({
+                            ...w,
+                            style: {
+                              ...w.style,
+                              custom_shape: {
+                                ...w.style.custom_shape,
+                                pulse_strength: parseFloat(e.target.value),
+                              },
+                            },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <label className="slider-row">
+                      <div className="slider-meta">
+                        <span>Contour Segment Budget</span>
+                        <span className="mono">
+                          {visWidget.style.custom_shape.max_contours ?? 128} segs
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={32}
+                        max={256}
+                        step={16}
+                        value={visWidget.style.custom_shape.max_contours ?? 128}
+                        onChange={(e) =>
+                          updateWidget('visualizer', (w) => ({
+                            ...w,
+                            style: {
+                              ...w.style,
+                              custom_shape: {
+                                ...w.style.custom_shape,
+                                max_contours: parseInt(e.target.value, 10),
+                              },
+                            },
+                          }))
+                        }
+                      />
+                    </label>
+
+                    <div className="flex-control-stack">
+                      <div className="offset-bar">
+                        <span>Bar Shape</span>
+                        <div className="segmented">
+                          {BAR_SHAPE_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              className={
+                                (visWidget.style.bar_shape ?? 'capsule') === opt.value
+                                  ? 'active'
+                                  : ''
+                              }
+                              onClick={() =>
+                                updateWidget(
+                                  'visualizer',
+                                  (w) => ({
+                                    ...w,
+                                    style: { ...w.style, bar_shape: opt.value },
+                                  }),
+                                  true,
+                                )
+                              }
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="offset-bar">
+                        <span>Growth Direction</span>
+                        <div className="segmented">
+                          {BAR_DIRECTION_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              className={
+                                (visWidget.style.bar_direction ?? 'outward') === opt.value
+                                  ? 'active'
+                                  : ''
+                              }
+                              onClick={() =>
+                                updateWidget(
+                                  'visualizer',
+                                  (w) => ({
+                                    ...w,
+                                    style: { ...w.style, bar_direction: opt.value },
+                                  }),
+                                  true,
+                                )
+                              }
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="toggle-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                    <label className="checkbox-pill">
+                      <input
+                        type="checkbox"
+                        checked={visWidget.style.custom_shape.preserve_svg_colors ?? false}
+                        onChange={(e) =>
+                          updateWidget(
+                            'visualizer',
+                            (w) => ({
+                              ...w,
+                              style: {
+                                ...w.style,
+                                custom_shape: {
+                                  ...w.style.custom_shape,
+                                  preserve_svg_colors: e.target.checked,
+                                },
+                              },
+                            }),
+                            true,
+                          )
+                        }
+                      />
+                      <span>Preserve Original SVG Colors</span>
+                    </label>
+
+                    <div className="offset-bar" style={{ marginTop: 0, gap: 10 }}>
+                      <span>SVG Aspect Mode</span>
+                      <div className="segmented">
+                        {(['fit', 'stretch'] as ShapeAspectMode[]).map((mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            className={
+                              (visWidget.style.custom_shape.aspect_mode ?? 'fit') === mode
+                                ? 'active'
+                                : ''
+                            }
+                            onClick={() =>
+                              updateWidget(
+                                'visualizer',
+                                (w) => ({
+                                  ...w,
+                                  style: {
+                                    ...w.style,
+                                    custom_shape: {
+                                      ...w.style.custom_shape,
+                                      aspect_mode: mode,
+                                    },
+                                  },
+                                }),
+                                true,
+                              )
+                            }
+                          >
+                            {mode === 'fit' ? 'Fit Aspect' : 'Stretch'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
                 </section>
               </div>
+            )}
+
+            {tab === 'scripts' && (
+              <StyleScriptEditor
+                lyricsScript={lyricsWidget?.style.lyrics_style_script ?? ''}
+                barScript={visWidget?.style.bar_style_script ?? ''}
+                onChangeLyricsScript={(next) =>
+                  updateWidget('kinetic_lyrics', (w) => ({
+                    ...w,
+                    style: { ...w.style, lyrics_style_script: next },
+                  }))
+                }
+                onChangeBarScript={(next) =>
+                  updateWidget('visualizer', (w) => ({
+                    ...w,
+                    style: { ...w.style, bar_style_script: next },
+                  }))
+                }
+              />
             )}
 
             {tab === 'sources' && (

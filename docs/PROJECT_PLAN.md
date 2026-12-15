@@ -297,11 +297,11 @@ Musicrobo/
 - [x] **Shape Studio:** `.svg` import + interactive Bezier curve editor -> live `usvg`/`kurbo` preview with live SVG scale control.
 - [x] **Audio Source Manager:** Automatic active SMTC session tracking plus manual process/master-output override.
 
-### Phase 3b: Scriptable Lyrics, Flexible SVG & Custom Bar Styling Engine (Planned Next)
-- [ ] **Lyrics Style Script Engine:** Zero-allocation CSS-like parser & evaluator supporting deterministic `randint`/`randfloat`, audio/tier conditionals (`connector`, `emphasis`, `normal`, `active`, `rms`, `beat`), `hollow`/`neon`/`gradient` MSDF modes, RTL `direction`, `rotation`, `mirrored`, `text-decoration`, `shadow`, `blur`, and box `background`/`border` styling.
-- [ ] **Flexible SVG & Visualizer Bar Customization:** Configurable `contour_thickness`, `rotation`, `aspect_mode` (fit/stretch), `pulse_strength`, optional SVG `fill`/color retention, variable bar count (`16..128`), bar width/shape (`capsule`, `sharp`, `dots`, `needle`, `ribbon`), growth direction (`outward`, `inward`, `mirror`), and custom per-bar Style Script overrides.
-- [ ] **SVG GPU Impact Warning:** Pre-flight complexity analyzer in Shape Studio inspecting subpaths, segment counts, and overdraw to warn users before heavy SVGs degrade GPU efficiency.
-- [ ] **User Presets Manager & Studio Editor:** Save/rename/delete custom user presets plus live syntax-checked Style Script editor tab in Studio UI.
+### Phase 3b: Scriptable Lyrics, Flexible SVG & Custom Bar Styling Engine (Completed on Windows 11)
+- [x] **Lyrics Style Script Engine:** Zero-allocation CSS-like parser & evaluator supporting deterministic `randint`/`randfloat`, audio/tier conditionals (`connector`, `emphasis`, `normal`, `active`, `rms`, `beat`), `hollow`/`neon`/`gradient` MSDF modes, RTL `direction`, `rotation`, `mirrored`, `text-decoration`, `shadow`, `blur`, and box `background`/`border` styling.
+- [x] **Flexible SVG & Visualizer Bar Customization:** Configurable `contour_thickness`, `rotation`, `aspect_mode` (fit/stretch), `pulse_strength`, optional SVG `fill`/color retention, variable bar count (`16..128`), bar width/shape (`capsule`, `sharp`, `dots`, `needle`, `ribbon`), growth direction (`outward`, `inward`, `mirror`), and custom per-bar Style Script overrides.
+- [x] **SVG GPU Impact Warning:** Pre-flight complexity analyzer in Shape Studio inspecting subpaths, segment counts, and overdraw to warn users before heavy SVGs degrade GPU efficiency.
+- [x] **User Presets Manager & Studio Editor:** Save/rename/delete custom user presets plus live syntax-checked Style Script editor tab in Studio UI.
 
 ### Phase 4: Cross-Platform Desktop Expansion (3–4 Weeks)
 - [ ] **Linux:** `pipewire-rs` capture, `zbus` MPRIS2, `zwlr_layer_shell_v1` (KDE/wlroots) + X11 support + GNOME Shell companion extension evaluation.

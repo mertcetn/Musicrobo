@@ -16,6 +16,12 @@ export type ShapeMode =
   | 'hexagon'
   | 'custom_svg';
 
+export type BarShape = 'capsule' | 'sharp' | 'dots' | 'needle' | 'ribbon';
+
+export type BarDirection = 'outward' | 'inward' | 'mirror';
+
+export type ShapeAspectMode = 'fit' | 'stretch';
+
 export interface CustomShapeDef {
   name: string;
   svg_path_or_doc: string;
@@ -23,6 +29,12 @@ export interface CustomShapeDef {
   closed: boolean;
   show_contour: boolean;
   scale?: number;
+  contour_thickness?: number;
+  rotation_deg?: number;
+  aspect_mode?: ShapeAspectMode;
+  pulse_strength?: number;
+  preserve_svg_colors?: boolean;
+  max_contours?: number;
 }
 
 export type AudioSourcePreference =
@@ -56,7 +68,110 @@ export interface WidgetStyle {
   lyrics_reveal_mode?: LyricsRevealMode;
   shape_mode: ShapeMode;
   custom_shape: CustomShapeDef;
+  bar_width?: number;
+  bar_spacing?: number;
+  bar_shape?: BarShape;
+  bar_direction?: BarDirection;
+  bar_style_script?: string;
+  lyrics_style_script?: string;
 }
+
+export interface StyleDiagnostic {
+  line: number;
+  message: string;
+  severity: 'error' | 'warning';
+}
+
+export interface SvgComplexityReport {
+  valid: boolean;
+  error?: string | null;
+  subpath_count: number;
+  segment_count: number;
+  filled_paths: number;
+  estimated_instances: number;
+  tier: 'safe' | 'moderate' | 'heavy';
+  warning?: string | null;
+  suggested_bar_count: number;
+  suggested_max_contours: number;
+}
+
+export interface UserPresetMeta {
+  name: string;
+  file_stem: string;
+}
+
+export const BAR_SHAPE_OPTIONS: { value: BarShape; label: string }[] = [
+  { value: 'capsule', label: 'Capsule' },
+  { value: 'sharp', label: 'Sharp' },
+  { value: 'dots', label: 'Dots' },
+  { value: 'needle', label: 'Needle' },
+  { value: 'ribbon', label: 'Ribbon' },
+];
+
+export const BAR_DIRECTION_OPTIONS: { value: BarDirection; label: string }[] = [
+  { value: 'outward', label: 'Outward' },
+  { value: 'inward', label: 'Inward' },
+  { value: 'mirror', label: 'Mirror' },
+];
+
+export const LYRICS_SCRIPT_EXAMPLES: { name: string; script: string }[] = [
+  {
+    name: 'Hollow Neon',
+    script: `type = hollow
+outline-color = #38d6f5 if emphasis; #ffffff else
+outline-width = 1.6 if emphasis; 1.2 else
+glow = 1.4 if active; 0.5 else`,
+  },
+  {
+    name: 'Editorial Random',
+    script: `size = randfloat(0.65, 0.85) if connector; randfloat(1.4, 1.9) if emphasis; randfloat(0.95, 1.15) if normal; 1.0 else
+rotation = randfloat(-6, 6) if emphasis; 0 else
+color = album_secondary if emphasis; #f1f5f9 else
+text-decoration = underline if emphasis; none else`,
+  },
+  {
+    name: 'Gradient Box + Blur',
+    script: `type = gradient
+color = #ffffff
+outline-color = album_primary
+background-color = rgba(8, 12, 20, 150)
+border = 1.2
+border-color = rgba(56, 214, 245, 140)
+border-radius = 14
+padding = 12`,
+  },
+  {
+    name: 'RTL Arabic / Hebrew Glow',
+    script: `direction = auto
+type = neon
+glow-color = album_secondary
+glow = 1.3 if emphasis; 0.8 else
+anim = slide-up`,
+  },
+];
+
+export const BAR_SCRIPT_EXAMPLES: { name: string; script: string }[] = [
+  {
+    name: 'Bass Reactive Spikes',
+    script: `height = 1.55 if beat > 0.35; 1.0 else
+shape = needle if freq > 0.45; capsule else
+tip-color = #ff4fd8 if freq > 0.45; album_secondary else
+glow = 1.8 if freq > 0.45; 0.8 else`,
+  },
+  {
+    name: 'Rainbow Spectrum',
+    script: `color = rgb(randint(60, 255), randint(100, 255), 255)
+tip-color = #ffffff if freq > 0.5; album_secondary else
+width = 1.35 if sin(bar_idx * 0.7) > 0; 0.85 else`,
+  },
+  {
+    name: 'Floating Fireflies',
+    script: `shape = dots
+direction = mirror
+width = 1.4
+glow = clamp(0.6 + freq * 2.0, 0.4, 2.5)`,
+  },
+];
 
 export interface WidgetConfig {
   id: string;
