@@ -116,6 +116,14 @@ export const BAR_DIRECTION_OPTIONS: { value: BarDirection; label: string }[] = [
 
 export const LYRICS_SCRIPT_EXAMPLES: { name: string; script: string }[] = [
   {
+    name: 'Sequential Rainbow',
+    script: `color = rainbow(char_t + time * 0.2)
+border = 1.2
+border-color = black
+glow = 0.7 if emphasis; 0.25 else
+glow-color = rainbow(char_t + time * 0.2)`,
+  },
+  {
     name: 'Hollow Outline',
     script: `transparency = 1
 border = 2.0 if emphasis; 1.4 else
@@ -152,17 +160,23 @@ anim = slide-up`,
 
 export const BAR_SCRIPT_EXAMPLES: { name: string; script: string }[] = [
   {
+    name: 'Sequential Rainbow',
+    script: `color = rainbow(bar_t + time * 0.18)
+tip-color = white if freq > 0.55; rainbow(bar_t + time * 0.18 + 0.08, 100, 72) else
+width = 1.25 if bar_idx % 2 == 0; 0.9 else`,
+  },
+  {
+    name: 'Custom Palette Wave',
+    script: `color = palette(bar_t + time * 0.12, #ff0080, #7928ca, #00dfd8)
+tip-color = white if freq > 0.5; palette(bar_t + time * 0.12 + 0.15, #ff0080, #7928ca, #00dfd8) else
+glow = clamp(0.5 + freq * 1.4, 0.3, 2.0)`,
+  },
+  {
     name: 'Bass Reactive Spikes',
     script: `height = 1.55 if beat > 0.35; 1.0 else
 shape = needle if freq > 0.45; capsule else
 tip-color = #ff4fd8 if freq > 0.45; album_secondary else
 glow = 1.8 if freq > 0.45; 0.8 else`,
-  },
-  {
-    name: 'Rainbow Spectrum',
-    script: `color = rgb(randint(60, 255), randint(100, 255), 255)
-tip-color = #ffffff if freq > 0.5; album_secondary else
-width = 1.35 if sin(bar_idx * 0.7) > 0; 0.85 else`,
   },
   {
     name: 'Floating Fireflies',

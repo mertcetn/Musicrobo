@@ -1989,8 +1989,24 @@ impl VisualizerSceneRenderer {
                 }),
             };
 
-            let word_count = layout.words.len();
+            let word_count = layout.words.len().max(1);
+            let total_chars = layout
+                .words
+                .iter()
+                .map(|w| w.text.chars().count().max(1))
+                .sum::<usize>()
+                .max(1);
+            let per_char_script = has_script
+                && (raw_script.contains("char_idx")
+                    || raw_script.contains("char_t")
+                    || raw_script.contains("char_count"));
+            let mut phrase_char_cursor = 0usize;
+
             for (word_idx, word) in layout.words.iter().enumerate() {
+                let word_char_len = word.text.chars().count().max(1);
+                let word_char_start = phrase_char_cursor;
+                phrase_char_cursor += word_char_len;
+
                 let eff_start = if instant_line {
                     layout.line_start_ms + (word_idx as i64 * 40).min(320)
                 } else {
@@ -2018,6 +2034,9 @@ impl VisualizerSceneRenderer {
                         first: word_idx == 0,
                         last: word_idx + 1 == word_count,
                         word_idx,
+                        word_count,
+                        char_idx: word_char_start,
+                        char_count: total_chars,
                         line_idx,
                         rms: state.rms,
                         bass,
@@ -2228,7 +2247,7 @@ impl VisualizerSceneRenderer {
                     (glow_alpha * 30.0).round().clamp(0.0, 255.0) as u8,
                 ));
 
-                for g in &shaped.glyphs {
+                for (g_idx, g) in shaped.glyphs.iter().enumerate() {
                     let Some(entry) = self.msdf_atlas.get_or_insert_glyph(
                         &self.queue,
                         g.font_id,
@@ -2236,6 +2255,109 @@ impl VisualizerSceneRenderer {
                     ) else {
                         continue;
                     };
+
+                    let mut g_render_mode = render_mode;
+                    let mut g_color_rgb = color_rgb;
+                    let mut g_color_a = color_a;
+                    let mut g_border_w = border_w;
+                    let mut g_border_color = border_color;
+                    let mut g_glow_rgb = glow_rgb;
+                    let mut g_glow_alpha = glow_alpha;
+                    let mut g_bg_color = bg_color;
+                    let mut g_shadow_strength = shadow_strength;
+                    let mut g_blur_softness = blur_softness;
+
+                    if per_char_script {
+                        let global_char = (word_char_start + g_idx).min(total_chars.saturating_sub(1));
+                        let char_ctx = EvalContext {
+                            seed_a: line_idx as u64,
+                            seed_b: global_char as u64,
+                            connector: word.tier == WordTier::Connector,
+                            emphasis: word.tier == WordTier::Emphasis,
+                            normal: word.tier == WordTier::Normal,
+                            active: is_active,
+                            past: is_past,
+                            upcoming: is_upcoming,
+                            first: word_idx == 0,
+                            last: word_idx + 1 == word_count,
+                            word_idx,
+                            word_count,
+                            char_idx: global_char,
+                            char_count: total_chars,
+                            line_idx,
+                            rms: state.rms,
+                            bass,
+                            mid,
+                            high,
+                            beat,
+                            time: time_sec,
+                            album_primary: album_p4,
+                            album_secondary: album_s4,
+                            ..Default::default()
+                        };
+                        let char_eval = evaluate_script(&self.cached_lyrics_script.1, &char_ctx);
+
+                        let c_type = char_eval.get_ident("type").map(str::to_ascii_lowercase);
+                        let c_hollow = c_type.as_deref() == Some("hollow");
+                        g_render_mode = match c_type.as_deref() {
+                            Some("neon") => 2.0,
+                            Some("gradient") => 3.0,
+                            _ => 0.0,
+                        };
+                        let mut c_fill_op = 1.0f32;
+                        if let Some(tr) = char_eval.get_f32("transparency") {
+                            c_fill_op *= (1.0 - tr).clamp(0.0, 1.0);
+                        } else if let Some(op) = char_eval.get_f32("opacity") {
+                            c_fill_op *= op.clamp(0.0, 1.0);
+                        }
+                        if c_hollow {
+                            c_fill_op = 0.0;
+                        }
+                        (g_color_rgb, g_color_a) = match char_eval.get_color("color") {
+                            Some(c) => ([c[0], c[1], c[2]], c_fill_op * c[3]),
+                            None => (default_rgb, c_fill_op),
+                        };
+                        g_border_w = char_eval
+                            .get_f32("border")
+                            .or_else(|| char_eval.get_f32("outline_width"))
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 12.0)
+                            * ui_scale;
+                        if c_hollow && g_border_w < 0.05 {
+                            g_border_w = 1.6 * ui_scale;
+                        }
+                        g_border_color = char_eval
+                            .get_color("border_color")
+                            .or_else(|| char_eval.get_color("outline_color"))
+                            .unwrap_or_else(|| {
+                                if g_border_w > 0.05 {
+                                    [g_color_rgb[0], g_color_rgb[1], g_color_rgb[2], 1.0]
+                                } else {
+                                    [0.0; 4]
+                                }
+                            });
+                        let c_bg_col = char_eval.get_color("background_color");
+                        let c_bg_tr = char_eval.get_f32("background_transparency");
+                        g_bg_color = if c_bg_col.is_some() || c_bg_tr.is_some() {
+                            let base_bg = c_bg_col.unwrap_or([0.06, 0.08, 0.13, 0.55]);
+                            let bg_a = c_bg_tr
+                                .map(|t| (1.0 - t).clamp(0.0, 1.0))
+                                .unwrap_or_else(|| base_bg[3].clamp(0.0, 1.0));
+                            [base_bg[0], base_bg[1], base_bg[2], bg_a]
+                        } else {
+                            [0.0; 4]
+                        };
+                        let c_glow_mult;
+                        (g_glow_rgb, c_glow_mult) = match char_eval.get_color("glow_color") {
+                            Some(c) => ([c[0], c[1], c[2]], c[3]),
+                            None => (default_glow_rgb, 1.0),
+                        };
+                        let c_glow_def = if g_render_mode == 2.0 { 1.0 } else { 0.0 };
+                        g_glow_alpha = (char_eval.get_f32("glow").unwrap_or(c_glow_def) * c_glow_mult)
+                            .clamp(0.0, 2.0);
+                        g_shadow_strength = char_eval.get_f32("shadow").unwrap_or(0.0).clamp(0.0, 2.0);
+                        g_blur_softness = char_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
+                    }
 
                     let quad_left =
                         baseline_x + (g.x_em + entry.bbox_x_min_em - entry.pad_em) * font_px;
@@ -2248,11 +2370,16 @@ impl VisualizerSceneRenderer {
                     lyrics_instances.push(LyricsInstance {
                         rect: [quad_left, quad_top, quad_w, quad_h],
                         uv_rect: entry.uv_rect,
-                        color: [color_rgb[0], color_rgb[1], color_rgb[2], color_a],
-                        glow_color: [glow_rgb[0], glow_rgb[1], glow_rgb[2], glow_alpha],
-                        border_color,
-                        bg_color,
-                        style_params: [render_mode, border_w, shadow_strength, blur_softness],
+                        color: [g_color_rgb[0], g_color_rgb[1], g_color_rgb[2], g_color_a],
+                        glow_color: [g_glow_rgb[0], g_glow_rgb[1], g_glow_rgb[2], g_glow_alpha],
+                        border_color: g_border_color,
+                        bg_color: g_bg_color,
+                        style_params: [
+                            g_render_mode,
+                            g_border_w,
+                            g_shadow_strength,
+                            g_blur_softness,
+                        ],
                         xform: [rot_rad, skew_x, mirror_x, mirror_y],
                         pivot_anim: [pivot[0], pivot[1], anim_alpha, bg_inset_px],
                         bg_meta: [bg_radius_px, 0.0, 0.0, 0.0],

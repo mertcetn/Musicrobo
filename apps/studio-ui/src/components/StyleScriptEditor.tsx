@@ -155,53 +155,117 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
 
         {showDocs && (
           <div className="script-cheat-sheet">
-            <div>
-              <strong>Rule Syntax</strong>
+            <div className="guide-section">
+              <strong>1. Rule Syntax &amp; Operators</strong>
               <p className="mono">
                 property = expr if condition; expr if condition; fallback else
               </p>
               <p>
-                Functions: <code>randint(a, b)</code>, <code>randfloat(a, b)</code>,{' '}
-                <code>rgb(r,g,b)</code>, <code>rgba(r,g,b,a)</code>, <code>#rrggbb</code>,{' '}
-                <code>clamp</code>, <code>lerp</code>, <code>sin</code>, <code>cos</code>,{' '}
-                <code>abs</code>
+                Arithmetic: <code>+</code> <code>-</code> <code>*</code> <code>/</code>{' '}
+                <code>%</code> (Euclidean modulo). Comparisons: <code>==</code> <code>!=</code>{' '}
+                <code>&lt;</code> <code>&lt;=</code> <code>&gt;</code> <code>&gt;=</code>. Logic:{' '}
+                <code>and</code>/<code>&amp;&amp;</code>, <code>or</code>/<code>||</code>,{' '}
+                <code>not</code>/<code>!</code>. Comments start with <code>//</code> or{' '}
+                <code># </code> (with a space). Full reference in{' '}
+                <code>docs/wiki/Style-Script-Reference.md</code> (GitHub Wiki).
               </p>
             </div>
-            <div>
-              <strong>Conditions &amp; Audio Variables</strong>
+
+            <div className="guide-section">
+              <strong>2. Color Formats (accepted by every color property)</strong>
               <p>
-                Lyrics: <code>connector</code>, <code>emphasis</code>, <code>normal</code>,{' '}
-                <code>active</code>, <code>past</code>, <code>upcoming</code>, <code>first</code>,{' '}
-                <code>last</code>, <code>word_idx</code>, <code>line_idx</code>
-              </p>
-              <p>
-                Shared Audio: <code>bar_idx</code>, <code>bar_count</code>, <code>freq</code>,{' '}
-                <code>rms</code>, <code>bass</code>, <code>mid</code>, <code>high</code>,{' '}
-                <code>beat</code>, <code>time</code>, <code>album_primary</code>,{' '}
-                <code>album_secondary</code>
+                <code>#rgb</code> / <code>#rrggbb</code> / <code>#rrggbbaa</code> &bull;{' '}
+                <code>rgb(r,g,b)</code> / <code>rgba(r,g,b,a)</code> (auto-scales{' '}
+                <code>0..255</code> or <code>0..1</code>; alpha <code>0..255</code> or{' '}
+                <code>0..1</code>) &bull; <code>hsl(h, s, l)</code> /{' '}
+                <code>hsla(h, s, l, a)</code> (hue <code>0..360</code> deg wrapping; s/l{' '}
+                <code>0..100</code> or <code>0..1</code>) &bull;{' '}
+                <code>rainbow(t[, s, l])</code> (wrapping <code>0..1</code> spectrum) &bull;{' '}
+                <code>palette(t, c1, c2, ...)</code> (smooth loop across stops) &bull; Named CSS
+                colors: <code>white</code>, <code>black</code>, <code>red</code>,{' '}
+                <code>blue</code>, <code>cyan</code>, <code>magenta</code>, <code>yellow</code>,{' '}
+                <code>orange</code>, <code>purple</code>, <code>pink</code>, <code>gold</code>,{' '}
+                <code>transparent</code>, etc. &bull; <code>album_primary</code>,{' '}
+                <code>album_secondary</code>.
               </p>
             </div>
-            <div>
-              <strong>Supported Properties</strong>
+
+            <div className="guide-section">
+              <strong>3. Built-in Math &amp; Helper Functions</strong>
               <p>
-                Lyrics: <code>type</code> (solid/neon/gradient), <code>color</code>,{' '}
-                <code>transparency</code> (1 + <code>border</code> gives crisp hollow outlines),{' '}
-                <code>border</code>, <code>border-color</code> (character contour border),{' '}
-                <code>glow</code>, <code>glow-color</code>, <code>shadow</code>, <code>blur</code>,{' '}
-                <code>size</code>, <code>font-family</code>, <code>weight</code>,{' '}
-                <code>italic</code>, <code>letter-spacing</code>, <code>text-case</code>,{' '}
-                <code>text-decoration</code>, <code>direction</code> (ltr/rtl/auto),{' '}
-                <code>rotation</code>, <code>skew</code>, <code>mirrored</code> (x/y/xy),{' '}
-                <code>background-color</code>, <code>background-transparency</code> (per-character
-                backdrop, 1 = transparent), <code>border-radius</code>, <code>padding</code>,{' '}
-                <code>anim</code> (spring/fade/slide-up/typewriter/bounce).
+                <code>randint(min, max)</code> (deterministic int),{' '}
+                <code>randfloat(min, max)</code> (deterministic float),{' '}
+                <code>clamp(x, min, max)</code>, <code>lerp(a, b, t)</code> (number or color),{' '}
+                <code>min(a, b)</code>, <code>max(a, b)</code>, <code>sin(rad)</code>,{' '}
+                <code>cos(rad)</code>, <code>abs(x)</code>.
               </p>
-              <p>
-                Bars: <code>color</code>, <code>tip-color</code>, <code>height</code>,{' '}
-                <code>scale</code>, <code>width</code>, <code>opacity</code>,{' '}
-                <code>transparency</code>, <code>glow</code>, <code>shape</code>{' '}
-                (capsule/sharp/dots/needle/ribbon), <code>direction</code> (outward/inward/mirror).
-              </p>
+            </div>
+
+            <div className="guide-section">
+              <strong>4. Variables (Exact Types &amp; Ranges)</strong>
+              <div className="guide-grid">
+                <div>
+                  <span className="guide-subtitle">Lyrics</span>
+                  <ul>
+                    <li><code>connector</code>, <code>emphasis</code>, <code>normal</code>: bool tier</li>
+                    <li><code>active</code>, <code>past</code>, <code>upcoming</code>: bool timing</li>
+                    <li><code>first</code>, <code>last</code>: bool word position in phrase</li>
+                    <li><code>word_idx</code> / <code>word_count</code> / <code>word_t</code> (<code>0..1</code>)</li>
+                    <li><code>char_idx</code> / <code>char_count</code> / <code>char_t</code> (<code>0..1</code>, enables per-char mode!)</li>
+                    <li><code>line_idx</code>: integer line index</li>
+                  </ul>
+                </div>
+                <div>
+                  <span className="guide-subtitle">Visualizer Bars &amp; Shared Audio</span>
+                  <ul>
+                    <li><code>bar_idx</code> (<code>0..bar_count-1</code>), <code>bar_count</code> (<code>16..128</code>)</li>
+                    <li><code>bar_t</code> (<code>0.0..1.0</code> around shape/wave)</li>
+                    <li><code>freq</code> (bar energy <code>0..~1</code>), <code>rms</code> (overall loudness)</li>
+                    <li><code>bass</code>, <code>mid</code>, <code>high</code>, <code>beat</code> (<code>0..1.5</code>)</li>
+                    <li><code>time</code> (playback seconds), <code>album_primary</code>, <code>album_secondary</code></li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+
+            <div className="guide-section">
+              <strong>5. Property Specifications (Accepted Values, Ranges &amp; Defaults)</strong>
+              <div className="guide-grid">
+                <div>
+                  <span className="guide-subtitle">Lyrics Properties</span>
+                  <ul>
+                    <li><code>type</code>: <code>solid</code> | <code>neon</code> | <code>gradient</code> (def <code>solid</code>)</li>
+                    <li><code>color</code>: any Color (def tier white/accent)</li>
+                    <li><code>transparency</code>: <code>0.0</code> opaque .. <code>1.0</code> invisible (def <code>0.0</code>)</li>
+                    <li><code>opacity</code>: <code>0.0</code> .. <code>1.0</code> (alternative to transparency)</li>
+                    <li><code>border</code>: contour stroke px <code>0..12</code> (def <code>0</code>)</li>
+                    <li><code>border-color</code>: any Color (def text color when border &gt; 0)</li>
+                    <li><code>background-color</code>: per-character Color (def transparent)</li>
+                    <li><code>background-transparency</code>: <code>0.0</code> opaque .. <code>1.0</code> invisible (def <code>1.0</code>)</li>
+                    <li><code>padding</code> / <code>border-radius</code>: px <code>0..24</code> / <code>0..32</code> (def <code>2</code> / <code>4</code>)</li>
+                    <li><code>glow</code> / <code>glow-color</code>: <code>0..2.0</code> (def <code>0</code>, <code>1</code> in neon) / Color</li>
+                    <li><code>shadow</code> / <code>blur</code>: <code>0..2.0</code> (def <code>0</code>) / <code>0..4.0</code> (def <code>0</code>)</li>
+                    <li><code>size</code>: multiplier <code>0.1..4.0</code> (&gt;4 = px)</li>
+                    <li><code>font-family</code>, <code>weight</code> (<code>100..900</code> or <code>thin..black</code>), <code>italic</code> (bool), <code>letter-spacing</code> (em <code>-0.5..2</code>)</li>
+                    <li><code>text-case</code>: <code>upper</code>|<code>lower</code>|<code>capitalize</code>|<code>none</code>; <code>text-decoration</code>: <code>underline</code>|<code>overline</code>|<code>strike</code>|<code>italic</code></li>
+                    <li><code>direction</code>: <code>auto</code>|<code>ltr</code>|<code>rtl</code>; <code>anim</code>: <code>spring</code>|<code>fade</code>|<code>slide-up</code>|<code>typewriter</code>|<code>bounce</code></li>
+                    <li><code>rotation</code> (deg), <code>skew</code> (<code>-1.5..1.5</code>), <code>mirrored</code> (<code>x</code>|<code>y</code>|<code>xy</code>), <code>offset-x</code>/<code>offset-y</code> (px)</li>
+                  </ul>
+                </div>
+                <div>
+                  <span className="guide-subtitle">Visualizer Bar Properties</span>
+                  <ul>
+                    <li><code>color</code>: base bar Color (def <code>album_primary</code>)</li>
+                    <li><code>tip-color</code>: bar tip Color (def <code>album_secondary</code>)</li>
+                    <li><code>height</code> / <code>scale</code>: height multiplier <code>0.05..4.0</code> (def <code>1.0</code>)</li>
+                    <li><code>width</code>: thickness multiplier <code>0.2..4.0</code> (def <code>1.0</code>)</li>
+                    <li><code>transparency</code> / <code>opacity</code>: <code>0.0..1.0</code> (def transparent=<code>0</code> / opacity=<code>1</code>)</li>
+                    <li><code>glow</code>: intensity multiplier <code>0.0..3.0</code> (def <code>1.0</code>)</li>
+                    <li><code>shape</code>: <code>capsule</code>|<code>sharp</code>|<code>dots</code>|<code>needle</code>|<code>ribbon</code></li>
+                    <li><code>direction</code>: <code>outward</code>|<code>inward</code>|<code>mirror</code></li>
+                  </ul>
+                </div>
+              </div>
             </div>
           </div>
         )}

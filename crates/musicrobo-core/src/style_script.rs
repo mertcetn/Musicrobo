@@ -42,8 +42,9 @@ impl StyleValue {
     }
 
     pub fn as_color(&self) -> Option<[f32; 4]> {
-        match *self {
-            Self::Color(c) => Some(c),
+        match self {
+            Self::Color(c) => Some(*c),
+            Self::Ident(s) => parse_named_color(s),
             _ => None,
         }
     }
@@ -69,6 +70,9 @@ pub struct EvalContext {
     pub first: bool,
     pub last: bool,
     pub word_idx: usize,
+    pub word_count: usize,
+    pub char_idx: usize,
+    pub char_count: usize,
     pub line_idx: usize,
     pub bar_idx: usize,
     pub bar_count: usize,
@@ -97,6 +101,9 @@ impl Default for EvalContext {
             first: false,
             last: false,
             word_idx: 0,
+            word_count: 1,
+            char_idx: 0,
+            char_count: 1,
             line_idx: 0,
             bar_idx: 0,
             bar_count: 64,
@@ -125,9 +132,21 @@ impl EvalContext {
             "first" => Some(StyleValue::Bool(self.first)),
             "last" => Some(StyleValue::Bool(self.last)),
             "word_idx" => Some(StyleValue::Number(self.word_idx as f32)),
+            "word_count" => Some(StyleValue::Number(self.word_count as f32)),
+            "word_t" => Some(StyleValue::Number(
+                self.word_idx as f32 / self.word_count.max(1) as f32,
+            )),
+            "char_idx" => Some(StyleValue::Number(self.char_idx as f32)),
+            "char_count" => Some(StyleValue::Number(self.char_count as f32)),
+            "char_t" => Some(StyleValue::Number(
+                self.char_idx as f32 / self.char_count.max(1) as f32,
+            )),
             "line_idx" => Some(StyleValue::Number(self.line_idx as f32)),
             "bar_idx" => Some(StyleValue::Number(self.bar_idx as f32)),
             "bar_count" => Some(StyleValue::Number(self.bar_count as f32)),
+            "bar_t" => Some(StyleValue::Number(
+                self.bar_idx as f32 / self.bar_count.max(1) as f32,
+            )),
             "freq" => Some(StyleValue::Number(self.freq)),
             "rms" => Some(StyleValue::Number(self.rms)),
             "bass" => Some(StyleValue::Number(self.bass)),
@@ -179,6 +198,7 @@ enum BinaryOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Eq,
     Ne,
     Lt,
@@ -280,6 +300,7 @@ enum Token {
     Minus,
     Star,
     Slash,
+    Percent,
     Bang,
     EqEq,
     BangEq,
@@ -294,6 +315,44 @@ enum Token {
     KwAnd,
     KwOr,
     KwNot,
+}
+
+pub fn parse_named_color(name: &str) -> Option<[f32; 4]> {
+    let hex_rgb = |r: u8, g: u8, b: u8| -> [f32; 4] {
+        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+    };
+    match name.trim().to_ascii_lowercase().as_str() {
+        "white" => Some(hex_rgb(255, 255, 255)),
+        "black" => Some(hex_rgb(0, 0, 0)),
+        "transparent" => Some([0.0, 0.0, 0.0, 0.0]),
+        "red" => Some(hex_rgb(255, 0, 0)),
+        "green" => Some(hex_rgb(0, 128, 0)),
+        "lime" => Some(hex_rgb(0, 255, 0)),
+        "blue" => Some(hex_rgb(0, 0, 255)),
+        "yellow" => Some(hex_rgb(255, 255, 0)),
+        "cyan" | "aqua" => Some(hex_rgb(0, 255, 255)),
+        "magenta" | "fuchsia" => Some(hex_rgb(255, 0, 255)),
+        "orange" => Some(hex_rgb(255, 165, 0)),
+        "purple" => Some(hex_rgb(128, 0, 128)),
+        "violet" => Some(hex_rgb(238, 130, 238)),
+        "pink" => Some(hex_rgb(255, 192, 203)),
+        "hotpink" => Some(hex_rgb(255, 105, 180)),
+        "gold" => Some(hex_rgb(255, 215, 0)),
+        "amber" => Some(hex_rgb(255, 191, 0)),
+        "coral" => Some(hex_rgb(255, 127, 80)),
+        "crimson" => Some(hex_rgb(220, 20, 60)),
+        "teal" => Some(hex_rgb(0, 128, 128)),
+        "indigo" => Some(hex_rgb(75, 0, 130)),
+        "navy" => Some(hex_rgb(0, 0, 128)),
+        "sky" | "skyblue" => Some(hex_rgb(135, 206, 235)),
+        "mint" => Some(hex_rgb(152, 255, 152)),
+        "lavender" => Some(hex_rgb(230, 230, 250)),
+        "silver" => Some(hex_rgb(192, 192, 192)),
+        "gray" | "grey" => Some(hex_rgb(128, 128, 128)),
+        "darkgray" | "darkgrey" => Some(hex_rgb(169, 169, 169)),
+        "lightgray" | "lightgrey" => Some(hex_rgb(211, 211, 211)),
+        _ => None,
+    }
 }
 
 fn parse_hex_color(hex: &str) -> Result<[f32; 4], String> {
@@ -374,6 +433,10 @@ fn tokenize_branch(src: &str) -> Result<Vec<Token>, String> {
             }
             '/' => {
                 tokens.push(Token::Slash);
+                i += 1;
+            }
+            '%' => {
+                tokens.push(Token::Percent);
                 i += 1;
             }
             '=' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
@@ -583,6 +646,7 @@ impl<'a> TokenParser<'a> {
             let op = match self.peek() {
                 Some(Token::Star) => BinaryOp::Mul,
                 Some(Token::Slash) => BinaryOp::Div,
+                Some(Token::Percent) => BinaryOp::Mod,
                 _ => break,
             };
             self.next();
@@ -907,6 +971,15 @@ fn eval_expr(expr: &Expr, ctx: &EvalContext, rng_counter: &mut u64) -> StyleValu
                         let num = l.as_f32().unwrap_or(0.0);
                         StyleValue::Number(if d.abs() < 1e-6 { 0.0 } else { num / d })
                     }
+                    BinaryOp::Mod => {
+                        let d = r.as_f32().unwrap_or(1.0);
+                        let num = l.as_f32().unwrap_or(0.0);
+                        StyleValue::Number(if d.abs() < 1e-6 {
+                            0.0
+                        } else {
+                            num.rem_euclid(d.abs())
+                        })
+                    }
                     BinaryOp::Eq => StyleValue::Bool(values_equal(&l, &r)),
                     BinaryOp::Ne => StyleValue::Bool(!values_equal(&l, &r)),
                     BinaryOp::Lt => {
@@ -939,13 +1012,45 @@ fn values_equal(a: &StyleValue, b: &StyleValue) -> bool {
     match (a, b) {
         (StyleValue::Number(x), StyleValue::Number(y)) => (x - y).abs() < 1e-4,
         (StyleValue::Bool(x), StyleValue::Bool(y)) => x == y,
-        (StyleValue::Color(x), StyleValue::Color(y)) => x
-            .iter()
-            .zip(y.iter())
-            .all(|(cx, cy)| (cx - cy).abs() < 1e-3),
         (StyleValue::Ident(x), StyleValue::Ident(y)) => x.eq_ignore_ascii_case(y),
-        _ => false,
+        _ => {
+            if let (Some(ca), Some(cb)) = (a.as_color(), b.as_color()) {
+                ca.iter().zip(cb.iter()).all(|(cx, cy)| (cx - cy).abs() < 1e-3)
+            } else {
+                false
+            }
+        }
     }
+}
+
+fn hsl_to_rgb(h_deg: f32, s_raw: f32, l_raw: f32) -> [f32; 3] {
+    let h = h_deg.rem_euclid(360.0);
+    let s = if s_raw > 1.0 {
+        (s_raw / 100.0).clamp(0.0, 1.0)
+    } else {
+        s_raw.clamp(0.0, 1.0)
+    };
+    let l = if l_raw > 1.0 {
+        (l_raw / 100.0).clamp(0.0, 1.0)
+    } else {
+        l_raw.clamp(0.0, 1.0)
+    };
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r1, g1, b1) = match h as i32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+    ]
 }
 
 fn eval_builtin_call(
@@ -992,6 +1097,53 @@ fn eval_builtin_call(
                 (b * scale).clamp(0.0, 1.0),
                 alpha,
             ])
+        }
+        "hsl" | "hsla" => {
+            let h = arg_f(0, 0.0);
+            let s = arg_f(1, 100.0);
+            let l = arg_f(2, 50.0);
+            let rgb = hsl_to_rgb(h, s, l);
+            let alpha = if name == "hsl" {
+                1.0
+            } else {
+                let a = arg_f(3, 1.0);
+                if a > 1.0 {
+                    (a / 255.0).clamp(0.0, 1.0)
+                } else {
+                    a.clamp(0.0, 1.0)
+                }
+            };
+            StyleValue::Color([rgb[0], rgb[1], rgb[2], alpha])
+        }
+        "rainbow" => {
+            let t = arg_f(0, 0.0).rem_euclid(1.0);
+            let s = arg_f(1, 95.0);
+            let l = arg_f(2, 58.0);
+            let rgb = hsl_to_rgb(t * 360.0, s, l);
+            StyleValue::Color([rgb[0], rgb[1], rgb[2], 1.0])
+        }
+        "palette" => {
+            let t = arg_f(0, 0.0).rem_euclid(1.0);
+            let stops: Vec<[f32; 4]> = args.iter().skip(1).filter_map(StyleValue::as_color).collect();
+            if stops.is_empty() {
+                StyleValue::Color([1.0, 1.0, 1.0, 1.0])
+            } else if stops.len() == 1 {
+                StyleValue::Color(stops[0])
+            } else {
+                let n = stops.len();
+                let scaled = t * n as f32;
+                let i0 = (scaled.floor() as usize) % n;
+                let i1 = (i0 + 1) % n;
+                let frac = scaled.fract();
+                let a = stops[i0];
+                let b = stops[i1];
+                StyleValue::Color([
+                    a[0] + (b[0] - a[0]) * frac,
+                    a[1] + (b[1] - a[1]) * frac,
+                    a[2] + (b[2] - a[2]) * frac,
+                    a[3] + (b[3] - a[3]) * frac,
+                ])
+            }
         }
         "clamp" => {
             let v = arg_f(0, 0.0);
@@ -1130,5 +1282,58 @@ mod tests {
         assert_eq!(diags[0].severity, DiagnosticSeverity::Warning);
         assert_eq!(diags[1].severity, DiagnosticSeverity::Error);
         assert_eq!(diags[2].severity, DiagnosticSeverity::Error);
+    }
+
+    #[test]
+    fn evaluates_rainbow_hsl_palette_named_colors_and_modulo() {
+        let src = r#"
+            color = rainbow(bar_t)
+            tip-color = hsl(120, 100, 50)
+            border-color = black
+            outline-color = hsla(240, 100, 50, 0.5)
+            background-color = palette(0.25, red, blue)
+            weight = black
+            width = 1.5 if bar_idx % 2 == 0; 0.75 else
+            offset-x = word_t
+            offset-y = char_t
+        "#;
+        let parsed = parse_style_script(src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+        let ctx = EvalContext {
+            bar_idx: 0,
+            bar_count: 64,
+            word_idx: 2,
+            word_count: 4,
+            char_idx: 3,
+            char_count: 12,
+            ..Default::default()
+        };
+        let eval = evaluate_script(&parsed, &ctx);
+
+        // rainbow(0.0) == pure red-ish at 95% sat, 58% lightness (R dominant over G/B)
+        let r0 = eval.get_color("color").unwrap();
+        assert!(r0[0] > 0.9 && r0[1] < 0.25 && r0[2] < 0.25, "r0={r0:?}");
+
+        // hsl(120, 100, 50) == pure green
+        let g = eval.get_color("tip_color").unwrap();
+        assert!(g[1] > 0.99 && g[0] < 0.01 && g[2] < 0.01, "g={g:?}");
+
+        // named color `black` resolves via get_color while `weight = black` stays ident
+        assert_eq!(eval.get_color("border_color"), Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(eval.get_ident("weight"), Some("black"));
+
+        // hsla(240, 100, 50, 0.5) == 50% blue
+        let b = eval.get_color("outline_color").unwrap();
+        assert!(b[2] > 0.99 && (b[3] - 0.5).abs() < 1e-3, "b={b:?}");
+
+        // cyclic palette(0.25, red, blue) == halfway between red and blue -> [0.5, 0, 0.5, 1]
+        let p = eval.get_color("background_color").unwrap();
+        assert!((p[0] - 0.5).abs() < 1e-3 && (p[2] - 0.5).abs() < 1e-3, "p={p:?}");
+
+        // bar_idx % 2 == 0 -> width = 1.5
+        assert_eq!(eval.get_f32("width"), Some(1.5));
+        assert!((eval.get_f32("offset_x").unwrap() - 0.5).abs() < 1e-4);
+        assert!((eval.get_f32("offset_y").unwrap() - 0.25).abs() < 1e-4);
     }
 }
