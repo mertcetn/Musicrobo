@@ -1,18 +1,25 @@
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, Point, Shape};
-use musicrobo_core::{CustomShapeDef, ShapeMode};
+use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, Point, Rect, Shape};
+use musicrobo_core::{CustomShapeDef, ShapeAspectMode, ShapeMode};
 use std::f64::consts::{PI, TAU};
 use usvg::tiny_skia_path::PathSegment;
 
 pub const SHAPE_SAMPLE_COUNT: usize = 64;
 pub const SHAPE_CONTOUR_COUNT: usize = 128;
 
-/// Normalized visualizer path geometry sampled for GPU rendering:
-/// - `samples`: 64 `[pos_x, pos_y, normal_x, normal_y]` anchors for FFT bars.
-/// - `contours`: up to 128 `[ax, ay, bx, by]` intra-subpath segments (`[0; 4]` if unused).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContourSegment {
+    pub ax: f32,
+    pub ay: f32,
+    pub bx: f32,
+    pub by: f32,
+    pub color: Option<[f32; 3]>,
+}
+
+/// Normalized visualizer path geometry sampled for instanced GPU rendering.
 #[derive(Debug, Clone)]
 pub struct ShapeSampleSet {
-    pub samples: [[f32; 4]; SHAPE_SAMPLE_COUNT],
-    pub contours: [[f32; 4]; SHAPE_CONTOUR_COUNT],
+    pub samples: Vec<[f32; 4]>,
+    pub contours: Vec<ContourSegment>,
     pub closed: bool,
     pub show_contour: bool,
     pub is_linear_wave: bool,
@@ -23,16 +30,37 @@ struct SubpathInfo {
     cumulative: Vec<f64>,
     arclen: f64,
     closed: bool,
+    color: Option<[f32; 3]>,
 }
 
 impl ShapeSampleSet {
-    pub fn from_style(mode: ShapeMode, custom: &CustomShapeDef) -> Result<Self, String> {
+    pub fn from_style(
+        mode: ShapeMode,
+        custom: &CustomShapeDef,
+        bar_count: u32,
+        inner_radius_ratio: f32,
+    ) -> Result<Self, String> {
+        let bars = bar_count.clamp(16, 128) as usize;
+        let max_contours = custom.max_contours.clamp(32, 256) as usize;
+        let rot_rad = (custom.rotation_deg as f64).to_radians();
+
         if mode == ShapeMode::LinearWave {
-            return Ok(Self::linear_wave());
+            return Ok(Self::linear_wave(bars, rot_rad));
         }
 
-        let (path, force_closed, show_contour) = match mode {
-            ShapeMode::RadialCircle => (circle_bezpath(0.55), true, true),
+        if mode == ShapeMode::CustomSvg {
+            let trimmed = custom.svg_path_or_doc.trim();
+            if trimmed.starts_with('<') {
+                return sample_svg_doc(trimmed, custom, bars, max_contours, rot_rad);
+            }
+        }
+
+        let (raw_path, force_closed, show_contour) = match mode {
+            ShapeMode::RadialCircle => (
+                circle_bezpath(inner_radius_ratio.clamp(0.18, 0.65) as f64),
+                true,
+                true,
+            ),
             ShapeMode::LinearWave => unreachable!(),
             ShapeMode::StarPolygon => (star_bezpath(5, 0.72, 0.34), true, true),
             ShapeMode::Heart => (heart_bezpath()?, true, true),
@@ -43,21 +71,51 @@ impl ShapeSampleSet {
             }
         };
 
-        sample_bezpath_subpaths(&path, force_closed, show_contour, false)
+        let path = if rot_rad.abs() > 1e-6 {
+            kurbo::Affine::rotate(rot_rad) * &raw_path
+        } else {
+            raw_path
+        };
+
+        sample_colored_bezpaths(
+            &[(path, force_closed, None)],
+            force_closed,
+            show_contour,
+            false,
+            bars,
+            max_contours,
+        )
     }
 
-    fn linear_wave() -> Self {
-        let mut samples = [[0.0f32; 4]; SHAPE_SAMPLE_COUNT];
-        for (i, slot) in samples.iter_mut().enumerate() {
-            let t = i as f32 / (SHAPE_SAMPLE_COUNT - 1) as f32;
-            let x = -0.88 + t * 1.76;
-            *slot = [x, 0.0, 0.0, -1.0];
+    fn linear_wave(bars: usize, rot_rad: f64) -> Self {
+        let cos_r = rot_rad.cos() as f32;
+        let sin_r = rot_rad.sin() as f32;
+        let rotate_pt = |x: f32, y: f32| -> (f32, f32) {
+            (x * cos_r - y * sin_r, x * sin_r + y * cos_r)
+        };
+
+        let mut samples = Vec::with_capacity(bars);
+        for i in 0..bars {
+            let t = if bars > 1 {
+                i as f32 / (bars - 1) as f32
+            } else {
+                0.5
+            };
+            let (px, py) = rotate_pt(-0.88 + t * 1.76, 0.0);
+            let (nx, ny) = rotate_pt(0.0, -1.0);
+            samples.push([px, py, nx, ny]);
         }
-        let mut contours = [[0.0f32; 4]; SHAPE_CONTOUR_COUNT];
-        for (i, slot) in contours.iter_mut().take(SHAPE_SAMPLE_COUNT - 1).enumerate() {
+        let mut contours = Vec::with_capacity(bars.saturating_sub(1));
+        for i in 0..bars.saturating_sub(1) {
             let a = samples[i];
             let b = samples[i + 1];
-            *slot = [a[0], a[1], b[0], b[1]];
+            contours.push(ContourSegment {
+                ax: a[0],
+                ay: a[1],
+                bx: b[0],
+                by: b[1],
+                color: None,
+            });
         }
         Self {
             samples,
@@ -120,7 +178,7 @@ fn star_bezpath(points: usize, outer_r: f64, inner_r: f64) -> BezPath {
 fn heart_bezpath() -> Result<BezPath, String> {
     let d = "M 50 86 C 22 66 8 46 8 29 C 8 15 19 6 32 6 C 41 6 47 11 50 18 C 53 11 59 6 68 6 C 81 6 92 15 92 29 C 92 46 78 66 50 86 Z";
     let raw = BezPath::from_svg(d).map_err(|e| format!("Invalid builtin heart path: {e}"))?;
-    normalize_bezpath(&raw, 0.66)
+    normalize_bezpath(&raw, 0.66, ShapeAspectMode::Fit)
 }
 
 fn parse_custom_bezpath(custom: &CustomShapeDef) -> Result<(BezPath, bool), String> {
@@ -135,30 +193,33 @@ fn parse_custom_bezpath(custom: &CustomShapeDef) -> Result<(BezPath, bool), Stri
     if trimmed.is_empty() {
         if custom.control_points.len() >= 2 {
             let path = catmull_rom_bezpath(&custom.control_points, custom.closed);
-            let norm = normalize_bezpath(&path, target_extent)?;
+            let norm = normalize_bezpath(&path, target_extent, custom.aspect_mode)?;
             return Ok((norm, custom.closed));
         }
         return Err("Custom shape has neither SVG path data nor control points".to_string());
     }
 
-    let (raw, has_close) = if trimmed.starts_with('<') {
-        extract_bezpath_from_svg_doc(trimmed)?
-    } else {
-        let p = BezPath::from_svg(trimmed)
-            .map_err(|e| format!("Invalid SVG path data: {e}"))?;
-        let closed = p.elements().iter().any(|el| matches!(el, PathEl::ClosePath));
-        (p, closed)
-    };
+    let raw = BezPath::from_svg(trimmed).map_err(|e| format!("Invalid SVG path data: {e}"))?;
+    let has_close = raw
+        .elements()
+        .iter()
+        .any(|el| matches!(el, PathEl::ClosePath));
 
     let mut path = raw;
     if custom.closed && !has_close {
         path.close_path();
     }
-    let norm = normalize_bezpath(&path, target_extent)?;
+    let norm = normalize_bezpath(&path, target_extent, custom.aspect_mode)?;
     Ok((norm, custom.closed || has_close))
 }
 
-fn extract_bezpath_from_svg_doc(svg_doc: &str) -> Result<(BezPath, bool), String> {
+fn sample_svg_doc(
+    svg_doc: &str,
+    custom: &CustomShapeDef,
+    bars: usize,
+    max_contours: usize,
+    rot_rad: f64,
+) -> Result<ShapeSampleSet, String> {
     let tree = usvg::Tree::from_str(
         svg_doc,
         &usvg::Options::default(),
@@ -166,29 +227,84 @@ fn extract_bezpath_from_svg_doc(svg_doc: &str) -> Result<(BezPath, bool), String
     )
     .map_err(|e| format!("Failed to parse SVG document: {e}"))?;
 
-    let mut combined = BezPath::new();
-    let mut has_close = false;
-    collect_usvg_group(tree.root(), &mut combined, &mut has_close, true);
-
-    if combined.segments().next().is_none() {
-        collect_usvg_group(tree.root(), &mut combined, &mut has_close, false);
+    let mut raw_paths: Vec<(BezPath, bool, Option<[f32; 3]>)> = Vec::new();
+    collect_usvg_group(tree.root(), &mut raw_paths, true);
+    if raw_paths.is_empty() {
+        collect_usvg_group(tree.root(), &mut raw_paths, false);
     }
-
-    if combined.segments().next().is_none() {
+    if raw_paths.is_empty() {
         return Err("SVG document contains no drawable vector path".to_string());
     }
-    Ok((combined, has_close))
+
+    let mut combined_bbox: Option<Rect> = None;
+    for (p, _, _) in &raw_paths {
+        let b = p.bounding_box();
+        combined_bbox = Some(match combined_bbox {
+            Some(acc) => acc.union(b),
+            None => b,
+        });
+    }
+    let bbox = combined_bbox.ok_or_else(|| "Shape bounding box is empty".to_string())?;
+
+    let scale_factor = if custom.scale.is_finite() && custom.scale > 0.0 {
+        (custom.scale as f64).clamp(0.35, 2.5)
+    } else {
+        1.0
+    };
+    let target_half_extent = 0.80 * scale_factor;
+    let norm_affine = compute_norm_affine(bbox, target_half_extent, custom.aspect_mode, rot_rad)?;
+
+    let mut any_close = custom.closed;
+    let normalized: Vec<(BezPath, bool, Option<[f32; 3]>)> = raw_paths
+        .into_iter()
+        .map(|(mut p, closed, col)| {
+            if custom.closed && !closed {
+                p.close_path();
+            }
+            any_close |= closed;
+            let color = if custom.preserve_svg_colors { col } else { None };
+            (norm_affine * &p, custom.closed || closed, color)
+        })
+        .collect();
+
+    sample_colored_bezpaths(
+        &normalized,
+        any_close,
+        custom.show_contour,
+        false,
+        bars,
+        max_contours,
+    )
+}
+
+fn extract_usvg_color(path: &usvg::Path) -> Option<[f32; 3]> {
+    let paint_color = path
+        .stroke()
+        .and_then(|s| match s.paint() {
+            usvg::Paint::Color(c) => Some(*c),
+            _ => None,
+        })
+        .or_else(|| {
+            path.fill().and_then(|f| match f.paint() {
+                usvg::Paint::Color(c) => Some(*c),
+                _ => None,
+            })
+        })?;
+    Some([
+        paint_color.red as f32 / 255.0,
+        paint_color.green as f32 / 255.0,
+        paint_color.blue as f32 / 255.0,
+    ])
 }
 
 fn collect_usvg_group(
     group: &usvg::Group,
-    out: &mut BezPath,
-    has_close: &mut bool,
+    out: &mut Vec<(BezPath, bool, Option<[f32; 3]>)>,
     skip_unpainted: bool,
 ) {
     for node in group.children() {
         match node {
-            usvg::Node::Group(sub) => collect_usvg_group(sub, out, has_close, skip_unpainted),
+            usvg::Node::Group(sub) => collect_usvg_group(sub, out, skip_unpainted),
             usvg::Node::Path(path) => {
                 if !path.is_visible() {
                     continue;
@@ -197,29 +313,33 @@ fn collect_usvg_group(
                     continue;
                 }
 
-                // Apply the resolved absolute transform (group + element transforms such as rotate()).
                 let transformed = path.data().clone().transform(path.abs_transform());
                 let data = transformed.as_ref().unwrap_or_else(|| path.data());
+                let mut bez = BezPath::new();
+                let mut closed = false;
 
                 for seg in data.segments() {
                     match seg {
-                        PathSegment::MoveTo(p) => out.move_to((p.x as f64, p.y as f64)),
-                        PathSegment::LineTo(p) => out.line_to((p.x as f64, p.y as f64)),
+                        PathSegment::MoveTo(p) => bez.move_to((p.x as f64, p.y as f64)),
+                        PathSegment::LineTo(p) => bez.line_to((p.x as f64, p.y as f64)),
                         PathSegment::QuadTo(p1, p2) => {
-                            out.quad_to((p1.x as f64, p1.y as f64), (p2.x as f64, p2.y as f64));
+                            bez.quad_to((p1.x as f64, p1.y as f64), (p2.x as f64, p2.y as f64));
                         }
                         PathSegment::CubicTo(p1, p2, p3) => {
-                            out.curve_to(
+                            bez.curve_to(
                                 (p1.x as f64, p1.y as f64),
                                 (p2.x as f64, p2.y as f64),
                                 (p3.x as f64, p3.y as f64),
                             );
                         }
                         PathSegment::Close => {
-                            out.close_path();
-                            *has_close = true;
+                            bez.close_path();
+                            closed = true;
                         }
                     }
+                }
+                if bez.segments().next().is_some() {
+                    out.push((bez, closed, extract_usvg_color(path)));
                 }
             }
             usvg::Node::Image(_) | usvg::Node::Text(_) => {}
@@ -268,8 +388,12 @@ fn catmull_rom_bezpath(points: &[[f32; 2]], closed: bool) -> BezPath {
     path
 }
 
-fn normalize_bezpath(path: &BezPath, target_half_extent: f64) -> Result<BezPath, String> {
-    let bbox = path.bounding_box();
+fn compute_norm_affine(
+    bbox: Rect,
+    target_half_extent: f64,
+    aspect_mode: ShapeAspectMode,
+    rot_rad: f64,
+) -> Result<kurbo::Affine, String> {
     let w = bbox.width();
     let h = bbox.height();
     let max_dim = w.max(h);
@@ -279,13 +403,39 @@ fn normalize_bezpath(path: &BezPath, target_half_extent: f64) -> Result<BezPath,
 
     let cx = (bbox.x0 + bbox.x1) * 0.5;
     let cy = (bbox.y0 + bbox.y1) * 0.5;
-    let scale = (target_half_extent * 2.0) / max_dim;
-    let transform = kurbo::Affine::translate((-cx * scale, -cy * scale))
-        * kurbo::Affine::scale(scale);
-    Ok(transform * path)
+    let (sx, sy) = match aspect_mode {
+        ShapeAspectMode::Fit => {
+            let s = (target_half_extent * 2.0) / max_dim;
+            (s, s)
+        }
+        ShapeAspectMode::Stretch => (
+            (target_half_extent * 2.0) / w.max(1e-5),
+            (target_half_extent * 2.0) / h.max(1e-5),
+        ),
+    };
+    let center_scale =
+        kurbo::Affine::scale_non_uniform(sx, sy) * kurbo::Affine::translate((-cx, -cy));
+    Ok(if rot_rad.abs() > 1e-6 {
+        kurbo::Affine::rotate(rot_rad) * center_scale
+    } else {
+        center_scale
+    })
 }
 
-fn split_subpaths(path: &BezPath, force_single_close: bool) -> Vec<SubpathInfo> {
+fn normalize_bezpath(
+    path: &BezPath,
+    target_half_extent: f64,
+    aspect_mode: ShapeAspectMode,
+) -> Result<BezPath, String> {
+    let affine = compute_norm_affine(path.bounding_box(), target_half_extent, aspect_mode, 0.0)?;
+    Ok(affine * path)
+}
+
+fn split_subpaths(
+    path: &BezPath,
+    force_single_close: bool,
+    color: Option<[f32; 3]>,
+) -> Vec<SubpathInfo> {
     let mut raw_paths: Vec<(BezPath, bool)> = Vec::new();
     let mut current = BezPath::new();
     let mut cur_closed = false;
@@ -340,6 +490,7 @@ fn split_subpaths(path: &BezPath, force_single_close: bool) -> Vec<SubpathInfo> 
                 cumulative,
                 arclen: total,
                 closed,
+                color,
             })
         })
         .collect()
@@ -418,23 +569,31 @@ fn sample_subpath_points(sub: &SubpathInfo, count: usize) -> Vec<(Point, (f64, f
     out
 }
 
-fn sample_bezpath_subpaths(
-    path: &BezPath,
+fn sample_colored_bezpaths(
+    paths: &[(BezPath, bool, Option<[f32; 3]>)],
     force_single_close: bool,
     show_contour: bool,
     is_linear_wave: bool,
+    bar_count: usize,
+    max_contours: usize,
 ) -> Result<ShapeSampleSet, String> {
-    let subpaths = split_subpaths(path, force_single_close);
+    let mut subpaths = Vec::new();
+    for (p, closed, col) in paths {
+        subpaths.extend(split_subpaths(
+            p,
+            force_single_close && paths.len() == 1 && *closed,
+            *col,
+        ));
+    }
     if subpaths.is_empty() {
         return Err("Shape contains no segments".to_string());
     }
 
     let any_closed = subpaths.iter().any(|s| s.closed);
 
-    // 1. Sample 64 FFT bar anchors with per-subpath outward normal orientation.
-    let bar_counts = allocate_counts(&subpaths, SHAPE_SAMPLE_COUNT, 4);
-    let mut samples = [[0.0f32; 4]; SHAPE_SAMPLE_COUNT];
-    let mut out_idx = 0usize;
+    // 1. Sample `bar_count` FFT bar anchors with per-subpath outward normal orientation.
+    let bar_counts = allocate_counts(&subpaths, bar_count, 4);
+    let mut samples = Vec::with_capacity(bar_count);
 
     for (sub, &count) in subpaths.iter().zip(&bar_counts) {
         let pts = sample_subpath_points(sub, count);
@@ -447,7 +606,7 @@ fn sample_bezpath_subpaths(
         let sign = if area >= 0.0 { 1.0 } else { -1.0 };
 
         for i in 0..pts.len() {
-            if out_idx >= SHAPE_SAMPLE_COUNT {
+            if samples.len() >= bar_count {
                 break;
             }
             let (p, tan) = pts[i];
@@ -463,24 +622,21 @@ fn sample_bezpath_subpaths(
             tx /= mag;
             ty /= mag;
 
-            samples[out_idx] = [
+            samples.push([
                 p.x as f32,
                 p.y as f32,
                 (ty * sign) as f32,
                 (-tx * sign) as f32,
-            ];
-            out_idx += 1;
+            ]);
         }
     }
 
-    // 2. Sample up to 128 crisp contour segments strictly within each subpath (zero jump lines).
-    let mut contours = [[0.0f32; 4]; SHAPE_CONTOUR_COUNT];
+    // 2. Sample up to `max_contours` crisp contour segments strictly within each subpath.
+    let mut contours = Vec::new();
     if show_contour {
-        // Reserve 1 extra point per open subpath since k open points make k-1 segments.
         let open_count: usize = subpaths.iter().filter(|s| !s.closed).count();
-        let pt_budget = SHAPE_CONTOUR_COUNT + open_count;
+        let pt_budget = max_contours + open_count;
         let pt_counts = allocate_counts(&subpaths, pt_budget, 12);
-        let mut c_idx = 0usize;
 
         for (sub, &p_count) in subpaths.iter().zip(&pt_counts) {
             if p_count < 2 {
@@ -489,13 +645,18 @@ fn sample_bezpath_subpaths(
             let pts = sample_subpath_points(sub, p_count);
             let segs = if sub.closed { p_count } else { p_count - 1 };
             for i in 0..segs {
-                if c_idx >= SHAPE_CONTOUR_COUNT {
+                if contours.len() >= max_contours {
                     break;
                 }
                 let a = pts[i].0;
                 let b = pts[(i + 1) % p_count].0;
-                contours[c_idx] = [a.x as f32, a.y as f32, b.x as f32, b.y as f32];
-                c_idx += 1;
+                contours.push(ContourSegment {
+                    ax: a.x as f32,
+                    ay: a.y as f32,
+                    bx: b.x as f32,
+                    by: b.y as f32,
+                    color: sub.color,
+                });
             }
         }
     }
@@ -601,9 +762,9 @@ mod tests {
             ShapeMode::Heart,
             ShapeMode::Hexagon,
         ] {
-            let set = ShapeSampleSet::from_style(mode, &CustomShapeDef::default())
+            let set = ShapeSampleSet::from_style(mode, &CustomShapeDef::default(), 64, 0.42)
                 .expect("built-in shape should sample cleanly");
-            assert_eq!(set.samples.len(), SHAPE_SAMPLE_COUNT);
+            assert_eq!(set.samples.len(), 64);
             for s in set.samples {
                 assert!(s[0].abs() <= 1.0 && s[1].abs() <= 1.0);
                 let n_len = (s[2] * s[2] + s[3] * s[3]).sqrt();
@@ -630,19 +791,23 @@ mod tests {
             scale: 1.0,
             ..Default::default()
         };
-        let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom)
+        let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom, 64, 0.42)
             .expect("full SVG document should parse with usvg");
         assert!(set.closed);
         assert!(set.samples.iter().any(|s| s[0].abs() >= 0.70 || s[1].abs() >= 0.70));
         assert!(set.samples.iter().all(|s| s[0].abs() <= 0.85 && s[1].abs() <= 0.85));
 
-        let scaled = CustomShapeDef { scale: 1.5, ..custom };
-        let scaled_set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &scaled)
+        let scaled = CustomShapeDef {
+            scale: 1.5,
+            ..custom.clone()
+        };
+        let scaled_set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &scaled, 96, 0.42)
             .expect("scaled SVG should parse");
+        assert_eq!(scaled_set.samples.len(), 96);
         assert!(scaled_set.samples.iter().any(|s| s[0].abs() >= 1.10 || s[1].abs() >= 1.10));
 
         let path_only = CustomShapeDef::default();
-        let wave_set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &path_only)
+        let wave_set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &path_only, 64, 0.42)
             .expect("SVG path string should parse with kurbo");
         assert!(!wave_set.closed);
     }
@@ -665,10 +830,16 @@ mod tests {
             closed: false,
             show_contour: true,
             scale: 1.0,
+            preserve_svg_colors: true,
             ..Default::default()
         };
-        let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom)
+        let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom, 96, 0.42)
             .expect("React SVG should parse cleanly");
+        assert_eq!(set.samples.len(), 96);
+
+        // Preserve React cyan (#61dafb -> B ~ 0.98) on contour segments.
+        let c0 = set.contours[0].color.expect("preserve_svg_colors must capture color");
+        assert!(c0[2] > 0.90 && c0[0] < 0.45, "unexpected SVG color {c0:?}");
 
         // Rotated ellipses must reach near +/-0.70 vertically (unrotated ellipse only reaches ~0.30).
         let max_abs_y = set.samples.iter().map(|s| s[1].abs()).fold(0.0f32, f32::max);
@@ -678,8 +849,26 @@ mod tests {
         let max_seg_len = set
             .contours
             .iter()
-            .map(|c| (c[2] - c[0]).hypot(c[3] - c[1]))
+            .map(|c| (c.bx - c.ax).hypot(c.by - c.ay))
             .fold(0.0f32, f32::max);
         assert!(max_seg_len < 0.25, "unexpected jump line segment len {max_seg_len}");
+    }
+
+    #[test]
+    fn stretch_aspect_and_rotation_transform_sampled_anchors() {
+        let wide_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 40">
+            <rect x="0" y="0" width="200" height="40" stroke="white" fill="none"/>
+        </svg>"##;
+        let stretched = CustomShapeDef {
+            svg_path_or_doc: wide_svg.to_string(),
+            aspect_mode: ShapeAspectMode::Stretch,
+            rotation_deg: 90.0,
+            ..Default::default()
+        };
+        let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &stretched, 48, 0.42).unwrap();
+        assert_eq!(set.samples.len(), 48);
+        let max_x = set.samples.iter().map(|s| s[0].abs()).fold(0.0f32, f32::max);
+        let max_y = set.samples.iter().map(|s| s[1].abs()).fold(0.0f32, f32::max);
+        assert!(max_x > 0.72 && max_y > 0.72, "stretch should fill both axes: {max_x}, {max_y}");
     }
 }

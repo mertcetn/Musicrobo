@@ -6,9 +6,9 @@ pub mod text;
 use bytemuck::{Pod, Zeroable};
 use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas, TextShapeOptions};
 use musicrobo_core::{
-    CustomShapeDef, EvalContext, EvaluatedStyle, LyricsRevealMode, PaletteMode, ParsedStyleScript,
-    PixelRect, ShapeMode, SnapGuides, WidgetConfig, WidgetKind, WidgetProfile,
-    compute_widget_surface_rect, evaluate_script, parse_style_script,
+    BarDirection, BarShape, CustomShapeDef, EvalContext, EvaluatedStyle, LyricsRevealMode,
+    PaletteMode, ParsedStyleScript, PixelRect, ShapeMode, SnapGuides, WidgetConfig, WidgetKind,
+    WidgetProfile, compute_widget_surface_rect, evaluate_script, parse_style_script,
 };
 use musicrobo_lyrics::planner::{
     KineticPhraseLayout, PlannedWord, WordTier, active_line_at, evaluate_word_motion,
@@ -16,7 +16,7 @@ use musicrobo_lyrics::planner::{
 };
 use musicrobo_lyrics::{LyricsTrack, parse_elrc_or_lrc};
 use palette::{DecodedAlbumArt, decode_album_art_and_palette};
-use shape::{SHAPE_CONTOUR_COUNT, SHAPE_SAMPLE_COUNT, ShapeSampleSet};
+use shape::ShapeSampleSet;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -49,21 +49,60 @@ struct ShapeUniforms {
     screen_size: [f32; 2],
     widget_center: [f32; 2],
     widget_scale: [f32; 2],
-    sensitivity: f32,
     glow_intensity: f32,
-    primary_color: [f32; 4],
-    secondary_color: [f32; 4],
     rms: f32,
     spin_angle: f32,
     has_album_art: f32,
-    show_center_art: f32,
-    is_closed: f32,
-    show_contour: f32,
-    is_linear_wave: f32,
+    pulse_strength: f32,
     _pad: f32,
-    bands: [[f32; 4]; 16],
-    samples: [[f32; 4]; SHAPE_SAMPLE_COUNT],
-    contours: [[f32; 4]; SHAPE_CONTOUR_COUNT],
+    primary_color: [f32; 4],
+    secondary_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShapeInstance {
+    seg_a: [f32; 2],
+    seg_b: [f32; 2],
+    color: [f32; 4],
+    tip_color: [f32; 4],
+    params: [f32; 4],
+}
+
+impl ShapeInstance {
+    fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ShapeInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        }
+    }
 }
 
 #[repr(C)]
@@ -353,6 +392,8 @@ struct CachedLabel {
 struct CachedShape {
     mode: ShapeMode,
     custom: CustomShapeDef,
+    bar_count: u32,
+    inner_radius_bits: u32,
     sample_set: ShapeSampleSet,
 }
 
@@ -538,6 +579,12 @@ struct VisualizerStaticKey {
     glow_bits: u32,
     spin_bits: u32,
     custom_shape: CustomShapeDef,
+    bar_count: u32,
+    bar_width_bits: u32,
+    bar_spacing_bits: u32,
+    bar_shape: BarShape,
+    bar_direction: BarDirection,
+    bar_script_hash: u64,
 }
 
 #[cfg(target_os = "windows")]
@@ -638,7 +685,10 @@ pub struct VisualizerSceneRenderer {
     shape_pipeline: wgpu::RenderPipeline,
     shape_uniform_buf: wgpu::Buffer,
     shape_bind_group: wgpu::BindGroup,
+    shape_vertex_buf: wgpu::Buffer,
+    shape_vertex_cap: usize,
     cached_shape: Option<CachedShape>,
+    cached_bar_script: (String, ParsedStyleScript),
     album_sampler: wgpu::Sampler,
     has_album_art: bool,
     target_primary: [f32; 3],
@@ -873,15 +923,16 @@ impl VisualizerSceneRenderer {
             cache: None,
         });
 
-        let initial_shape_samples =
-            ShapeSampleSet::from_style(ShapeMode::LinearWave, &CustomShapeDef::default())
-                .expect("builtin linear wave must succeed");
         let initial_shape = ShapeUniforms {
             screen_size: [width as f32, height as f32],
             widget_center: [width as f32 * 0.5, height as f32 * 0.47],
             widget_scale: [160.0, 160.0],
-            sensitivity: 1.25,
             glow_intensity: 0.75,
+            rms: 0.0,
+            spin_angle: 0.0,
+            has_album_art: 0.0,
+            pulse_strength: 1.0,
+            _pad: 0.0,
             primary_color: [default_primary[0], default_primary[1], default_primary[2], 1.0],
             secondary_color: [
                 default_secondary[0],
@@ -889,22 +940,18 @@ impl VisualizerSceneRenderer {
                 default_secondary[2],
                 1.0,
             ],
-            rms: 0.0,
-            spin_angle: 0.0,
-            has_album_art: 0.0,
-            show_center_art: 0.0,
-            is_closed: 0.0,
-            show_contour: 1.0,
-            is_linear_wave: 1.0,
-            _pad: 0.0,
-            bands: [[0.0; 4]; 16],
-            samples: initial_shape_samples.samples,
-            contours: initial_shape_samples.contours,
         };
         let shape_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shape-uniforms"),
             contents: bytemuck::bytes_of(&initial_shape),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let initial_shape_cap = 256usize;
+        let shape_vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shape-instances"),
+            size: (initial_shape_cap * std::mem::size_of::<ShapeInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let shape_bind_group = create_radial_bind_group(
             &device,
@@ -923,7 +970,7 @@ impl VisualizerSceneRenderer {
             vertex: wgpu::VertexState {
                 module: &shape_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[],
+                buffers: &[Some(ShapeInstance::vertex_layout())],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1136,7 +1183,10 @@ impl VisualizerSceneRenderer {
             shape_pipeline,
             shape_uniform_buf,
             shape_bind_group,
+            shape_vertex_buf,
+            shape_vertex_cap: initial_shape_cap,
             cached_shape: None,
+            cached_bar_script: (String::new(), ParsedStyleScript::default()),
             album_sampler,
             has_album_art: false,
             target_primary: default_primary,
@@ -1507,21 +1557,33 @@ impl VisualizerSceneRenderer {
 
         // Update radial or custom-shape uniforms if Visualizer widget is visible.
         let mut has_radial = false;
-        let mut has_shape = false;
+        let mut shape_count = 0u32;
         if let Some(vis) = radial_widget {
             let r = to_viewport_rect(vis.bounds);
-            let (rad, shp, _, _) = self.prepare_visualizer(
+            let (rad, shape_instances, _, _, _) = self.prepare_visualizer(
                 vis,
                 r,
                 screen_w,
                 screen_h,
                 ui_scale,
                 packed,
+                state.bands,
                 state.rms,
                 state.spin_angle,
+                state.position_ms,
             );
             has_radial = rad;
-            has_shape = shp;
+            shape_count = shape_instances.len() as u32;
+            if shape_count > 0 {
+                upload_vertex_instances(
+                    &self.device,
+                    &self.queue,
+                    &mut self.shape_vertex_buf,
+                    &mut self.shape_vertex_cap,
+                    &shape_instances,
+                    "shape-instances",
+                );
+            }
         }
 
         let lyrics_count = lyrics_instances.len() as u32;
@@ -1580,7 +1642,7 @@ impl VisualizerSceneRenderer {
         self.encode_and_present_frame(
             frame,
             has_radial,
-            has_shape,
+            shape_count,
             lyrics_count,
             ui_count,
             bg_solid_count,
@@ -2215,9 +2277,11 @@ impl VisualizerSceneRenderer {
         screen_h: f32,
         ui_scale: f32,
         packed: [[f32; 4]; 16],
+        bands: &[f32; 64],
         rms: f32,
         spin_angle: f32,
-    ) -> (bool, bool, [f32; 3], [f32; 3]) {
+        position_ms: i64,
+    ) -> (bool, Vec<ShapeInstance>, [f32; 3], [f32; 3], u64) {
         let (p_col, s_col) = match vis.style.palette_mode {
             PaletteMode::AlbumArt => (self.current_primary, self.current_secondary),
             PaletteMode::Custom => (vis.style.primary_color, vis.style.secondary_color),
@@ -2228,7 +2292,22 @@ impl VisualizerSceneRenderer {
             0.0
         };
 
-        if vis.style.shape_mode == ShapeMode::RadialCircle {
+        let raw_bar_script = vis.style.bar_style_script.as_str();
+        let mut h = DefaultHasher::new();
+        raw_bar_script.hash(&mut h);
+        let bar_script_hash = h.finish();
+
+        let use_classic_radial = vis.style.shape_mode == ShapeMode::RadialCircle
+            && vis.style.bar_count.clamp(16, 128) == 64
+            && vis.style.bar_shape == BarShape::Capsule
+            && vis.style.bar_direction == BarDirection::Outward
+            && (vis.style.bar_width - 1.0).abs() < 0.01
+            && (vis.style.bar_spacing - 1.0).abs() < 0.01
+            && raw_bar_script.trim().is_empty()
+            && vis.style.custom_shape.rotation_deg.abs() < 0.01
+            && (vis.style.custom_shape.pulse_strength - 1.0).abs() < 0.01;
+
+        if use_classic_radial {
             let half = (r.width().min(r.height()) * 0.5).max(40.0 * ui_scale);
             let uniforms = RadialUniforms {
                 screen_size: [screen_w, screen_h],
@@ -2251,71 +2330,260 @@ impl VisualizerSceneRenderer {
             };
             self.queue
                 .write_buffer(&self.radial_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-            (true, false, p_col, s_col)
-        } else {
-            let cache_hit = self.cached_shape.as_ref().is_some_and(|c| {
-                c.mode == vis.style.shape_mode && c.custom == vis.style.custom_shape
-            });
-            if !cache_hit {
-                let sample_set = match ShapeSampleSet::from_style(
-                    vis.style.shape_mode,
+            return (true, Vec::new(), p_col, s_col, bar_script_hash);
+        }
+
+        let bar_count = vis.style.bar_count.clamp(16, 128);
+        let inner_radius_bits = vis.style.inner_radius_ratio.to_bits();
+        let cache_hit = self.cached_shape.as_ref().is_some_and(|c| {
+            c.mode == vis.style.shape_mode
+                && c.custom == vis.style.custom_shape
+                && c.bar_count == bar_count
+                && c.inner_radius_bits == inner_radius_bits
+        });
+        if !cache_hit {
+            let sample_set = match ShapeSampleSet::from_style(
+                vis.style.shape_mode,
+                &vis.style.custom_shape,
+                bar_count,
+                vis.style.inner_radius_ratio,
+            ) {
+                Ok(set) => set,
+                Err(_) => ShapeSampleSet::from_style(
+                    ShapeMode::RadialCircle,
                     &vis.style.custom_shape,
-                ) {
-                    Ok(set) => set,
-                    Err(_) => ShapeSampleSet::from_style(
-                        ShapeMode::RadialCircle,
-                        &vis.style.custom_shape,
-                    )
-                    .expect("circle shape fallback must succeed"),
-                };
-                self.cached_shape = Some(CachedShape {
-                    mode: vis.style.shape_mode,
-                    custom: vis.style.custom_shape.clone(),
-                    sample_set,
+                    bar_count,
+                    vis.style.inner_radius_ratio,
+                )
+                .expect("circle shape fallback must succeed"),
+            };
+            self.cached_shape = Some(CachedShape {
+                mode: vis.style.shape_mode,
+                custom: vis.style.custom_shape.clone(),
+                bar_count,
+                inner_radius_bits,
+                sample_set,
+            });
+        }
+
+        if self.cached_bar_script.0 != raw_bar_script {
+            self.cached_bar_script = (
+                raw_bar_script.to_string(),
+                parse_style_script(raw_bar_script),
+            );
+        }
+
+        let sample_set = &self
+            .cached_shape
+            .as_ref()
+            .expect("cached_shape populated above")
+            .sample_set;
+
+        let half_min = (r.width().min(r.height()) * 0.5).max(40.0 * ui_scale);
+        let scale = if sample_set.is_linear_wave {
+            [
+                (r.width() * 0.5).max(80.0 * ui_scale),
+                (r.height() * 0.5).max(40.0 * ui_scale),
+            ]
+        } else {
+            [half_min, half_min]
+        };
+
+        let show_center_art = vis.style.show_album_art && !sample_set.is_linear_wave;
+        let pulse_strength = vis.style.custom_shape.pulse_strength.clamp(0.0, 3.0);
+        let uniforms = ShapeUniforms {
+            screen_size: [screen_w, screen_h],
+            widget_center: [r.center_x(), r.center_y()],
+            widget_scale: scale,
+            glow_intensity: vis.style.glow_intensity,
+            rms,
+            spin_angle: spin,
+            has_album_art: if self.has_album_art { 1.0 } else { 0.0 },
+            pulse_strength,
+            _pad: 0.0,
+            primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
+            secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
+        };
+        self.queue
+            .write_buffer(&self.shape_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let bass: f32 = bands[..8].iter().sum::<f32>() / 8.0;
+        let mid: f32 = bands[8..28].iter().sum::<f32>() / 20.0;
+        let high: f32 = bands[28..64].iter().sum::<f32>() / 36.0;
+        let beat = (bass * 1.4 - rms * 0.6).clamp(0.0, 1.5);
+        let time_sec = (position_ms.max(0) as f32) / 1000.0;
+        let album_p4 = [p_col[0], p_col[1], p_col[2], 1.0];
+        let album_s4 = [s_col[0], s_col[1], s_col[2], 1.0];
+        let has_bar_script = !self.cached_bar_script.1.is_empty();
+
+        let mut instances = Vec::with_capacity(
+            sample_set.contours.len() + sample_set.samples.len() + usize::from(show_center_art),
+        );
+
+        // 1. Contour polyline segments.
+        if sample_set.show_contour {
+            let contour_thick = vis.style.custom_shape.contour_thickness.clamp(0.25, 4.0);
+            for seg in &sample_set.contours {
+                let c = seg.color.unwrap_or(p_col);
+                instances.push(ShapeInstance {
+                    seg_a: [seg.ax, seg.ay],
+                    seg_b: [seg.bx, seg.by],
+                    color: [c[0], c[1], c[2], 1.0],
+                    tip_color: [s_col[0], s_col[1], s_col[2], 1.0],
+                    params: [1.0, contour_thick, 0.0, 0.0],
                 });
             }
-
-            let sample_set = &self
-                .cached_shape
-                .as_ref()
-                .expect("cached_shape populated above")
-                .sample_set;
-
-            let half_min = (r.width().min(r.height()) * 0.5).max(40.0 * ui_scale);
-            let scale = if sample_set.is_linear_wave {
-                [
-                    (r.width() * 0.5).max(80.0 * ui_scale),
-                    (r.height() * 0.5).max(40.0 * ui_scale),
-                ]
-            } else {
-                [half_min, half_min]
-            };
-
-            let show_center_art = vis.style.show_album_art && !sample_set.is_linear_wave;
-            let uniforms = ShapeUniforms {
-                screen_size: [screen_w, screen_h],
-                widget_center: [r.center_x(), r.center_y()],
-                widget_scale: scale,
-                sensitivity: vis.style.sensitivity,
-                glow_intensity: vis.style.glow_intensity,
-                primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
-                secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
-                rms,
-                spin_angle: spin,
-                has_album_art: if self.has_album_art { 1.0 } else { 0.0 },
-                show_center_art: if show_center_art { 1.0 } else { 0.0 },
-                is_closed: if sample_set.closed { 1.0 } else { 0.0 },
-                show_contour: if sample_set.show_contour { 1.0 } else { 0.0 },
-                is_linear_wave: if sample_set.is_linear_wave { 1.0 } else { 0.0 },
-                _pad: 0.0,
-                bands: packed,
-                samples: sample_set.samples,
-                contours: sample_set.contours,
-            };
-            self.queue
-                .write_buffer(&self.shape_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-            (false, true, p_col, s_col)
         }
+
+        // 2. Spectrum bar instances with custom shapes, directions, and Style Script overrides.
+        let sample_len = sample_set.samples.len().max(1);
+        let base_radius = if sample_set.is_linear_wave {
+            0.0085
+        } else {
+            0.011
+        };
+        let width_scale = vis.style.bar_width.clamp(0.3, 3.0)
+            / vis.style.bar_spacing.clamp(0.4, 2.5);
+        let default_shape_idx = bar_shape_to_f32(vis.style.bar_shape);
+
+        for (bar_idx, samp) in sample_set.samples.iter().enumerate() {
+            let band_pos = if sample_len > 1 {
+                (bar_idx as f32 / (sample_len - 1) as f32) * 63.0
+            } else {
+                0.0
+            };
+            let b0 = (band_pos.floor() as usize).min(63);
+            let b1 = (b0 + 1).min(63);
+            let frac = band_pos - b0 as f32;
+            let freq = bands[b0] + (bands[b1] - bands[b0]) * frac;
+
+            let bar_eval = if has_bar_script {
+                let ctx = EvalContext {
+                    seed_a: 1,
+                    seed_b: bar_idx as u64,
+                    bar_idx,
+                    bar_count: sample_len,
+                    freq,
+                    rms,
+                    bass,
+                    mid,
+                    high,
+                    beat,
+                    time: time_sec,
+                    album_primary: album_p4,
+                    album_secondary: album_s4,
+                    ..Default::default()
+                };
+                evaluate_script(&self.cached_bar_script.1, &ctx)
+            } else {
+                Default::default()
+            };
+
+            let height_mult = bar_eval
+                .get_f32("height")
+                .or_else(|| bar_eval.get_f32("scale"))
+                .unwrap_or(1.0)
+                .clamp(0.05, 4.0);
+            let energy = (freq * vis.style.sensitivity).clamp(0.0, 1.25);
+            let base_len = if sample_set.is_linear_wave {
+                0.03 + energy * 0.58
+            } else {
+                0.025 + energy * 0.36
+            } * height_mult;
+
+            let dir = match bar_eval.get_ident("direction").map(str::to_ascii_lowercase).as_deref() {
+                Some("inward") => BarDirection::Inward,
+                Some("mirror") => BarDirection::Mirror,
+                Some("outward") => BarDirection::Outward,
+                _ => {
+                    if sample_set.is_linear_wave && vis.style.bar_direction == BarDirection::Outward {
+                        BarDirection::Mirror
+                    } else {
+                        vis.style.bar_direction
+                    }
+                }
+            };
+
+            let anchor = [samp[0], samp[1]];
+            let normal = [samp[2], samp[3]];
+            let (seg_a, seg_b) = match dir {
+                BarDirection::Outward => (
+                    anchor,
+                    [
+                        anchor[0] + normal[0] * base_len,
+                        anchor[1] + normal[1] * base_len,
+                    ],
+                ),
+                BarDirection::Inward => (
+                    anchor,
+                    [
+                        anchor[0] - normal[0] * base_len,
+                        anchor[1] - normal[1] * base_len,
+                    ],
+                ),
+                BarDirection::Mirror => {
+                    let back = base_len * 0.45;
+                    let front = base_len * 0.75;
+                    (
+                        [anchor[0] - normal[0] * back, anchor[1] - normal[1] * back],
+                        [anchor[0] + normal[0] * front, anchor[1] + normal[1] * front],
+                    )
+                }
+            };
+
+            let mut alpha = 1.0f32;
+            if let Some(tr) = bar_eval.get_f32("transparency") {
+                alpha *= (1.0 - tr).clamp(0.0, 1.0);
+            } else if let Some(op) = bar_eval.get_f32("opacity") {
+                alpha *= op.clamp(0.0, 1.0);
+            }
+
+            let base_col = bar_eval
+                .get_color("color")
+                .map(|c| [c[0], c[1], c[2], alpha * c[3]])
+                .unwrap_or([p_col[0], p_col[1], p_col[2], alpha]);
+            let glow_mult = bar_eval.get_f32("glow").unwrap_or(1.0).clamp(0.0, 3.0);
+            let tip_col = bar_eval
+                .get_color("tip_color")
+                .map(|c| [c[0], c[1], c[2], glow_mult * c[3]])
+                .unwrap_or([s_col[0], s_col[1], s_col[2], glow_mult]);
+
+            let bar_r = base_radius * width_scale * bar_eval.get_f32("width").unwrap_or(1.0).clamp(0.2, 4.0);
+            let shape_id = match bar_eval.get_ident("shape").map(str::to_ascii_lowercase).as_deref() {
+                Some("capsule") => 0.0,
+                Some("sharp") => 1.0,
+                Some("dots") => 2.0,
+                Some("needle") => 3.0,
+                Some("ribbon") => 4.0,
+                _ => default_shape_idx,
+            };
+
+            instances.push(ShapeInstance {
+                seg_a,
+                seg_b,
+                color: base_col,
+                tip_color: tip_col,
+                params: [0.0, bar_r, shape_id, energy],
+            });
+        }
+
+        // 3. Optional center album art medallion.
+        if show_center_art {
+            let art_radius = if vis.style.shape_mode == ShapeMode::RadialCircle {
+                (vis.style.inner_radius_ratio - 0.03).clamp(0.14, 0.58)
+            } else {
+                0.25
+            };
+            instances.push(ShapeInstance {
+                seg_a: [art_radius, 0.0],
+                seg_b: [0.0, 0.0],
+                color: [1.0; 4],
+                tip_color: [1.0; 4],
+                params: [2.0, 0.0, 0.0, 0.0],
+            });
+        }
+
+        (false, instances, p_col, s_col, bar_script_hash)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2323,7 +2591,7 @@ impl VisualizerSceneRenderer {
         &self,
         frame: wgpu::SurfaceTexture,
         has_radial: bool,
-        has_shape: bool,
+        shape_count: u32,
         lyrics_count: u32,
         ui_count: u32,
         bg_solid_count: u32,
@@ -2362,10 +2630,11 @@ impl VisualizerSceneRenderer {
                 pass.set_bind_group(0, &self.radial_bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
-            if has_shape {
+            if shape_count > 0 {
                 pass.set_pipeline(&self.shape_pipeline);
                 pass.set_bind_group(0, &self.shape_bind_group, &[]);
-                pass.draw(0..6, 0..193);
+                pass.set_vertex_buffer(0, self.shape_vertex_buf.slice(..));
+                pass.draw(0..6, 0..shape_count);
             }
 
             if ui_count > 0 && bg_solid_count > 0 {
@@ -2465,23 +2734,25 @@ impl VisualizerSceneRenderer {
             let mut solid_instances: Vec<UiInstance> = Vec::new();
             let mut label_draws: Vec<(String, UiInstance)> = Vec::new();
             let mut lyrics_instances: Vec<LyricsInstance> = Vec::new();
+            let mut shape_instances: Vec<ShapeInstance> = Vec::new();
             let mut has_radial = false;
-            let mut has_shape = false;
 
             let sig = match widget.kind {
                 WidgetKind::Visualizer => {
-                    let (rad, shp, p_col, s_col) = self.prepare_visualizer(
+                    let (rad, shapes, p_col, s_col, bar_script_hash) = self.prepare_visualizer(
                         widget,
                         local_rect,
                         sw as f32,
                         sh as f32,
                         local_ui_scale,
                         packed,
+                        state.bands,
                         state.rms,
                         state.spin_angle,
+                        state.position_ms,
                     );
                     has_radial = rad;
-                    has_shape = shp;
+                    shape_instances = shapes;
 
                     let is_quiet =
                         state.rms < 0.0015 && state.bands.iter().all(|&b| b < 0.0015);
@@ -2506,6 +2777,12 @@ impl VisualizerSceneRenderer {
                                 0
                             },
                             custom_shape: widget.style.custom_shape.clone(),
+                            bar_count: widget.style.bar_count,
+                            bar_width_bits: widget.style.bar_width.to_bits(),
+                            bar_spacing_bits: widget.style.bar_spacing.to_bits(),
+                            bar_shape: widget.style.bar_shape,
+                            bar_direction: widget.style.bar_direction,
+                            bar_script_hash,
                         },
                     }
                 }
@@ -2644,6 +2921,18 @@ impl VisualizerSceneRenderer {
                 continue;
             }
 
+            let shape_count = shape_instances.len() as u32;
+            if shape_count > 0 {
+                upload_vertex_instances(
+                    &self.device,
+                    &self.queue,
+                    &mut self.shape_vertex_buf,
+                    &mut self.shape_vertex_cap,
+                    &shape_instances,
+                    "shape-instances",
+                );
+            }
+
             let lyrics_count = lyrics_instances.len() as u32;
             if lyrics_count > 0 {
                 upload_vertex_instances(
@@ -2688,7 +2977,7 @@ impl VisualizerSceneRenderer {
                     self.encode_and_present_frame(
                         frame,
                         has_radial,
-                        has_shape,
+                        shape_count,
                         lyrics_count,
                         ui_count,
                         bg_solid_count,
@@ -2901,6 +3190,16 @@ fn parse_weight_value(eval: &EvaluatedStyle, default_bold: bool) -> u16 {
         };
     }
     if default_bold { 700 } else { 400 }
+}
+
+fn bar_shape_to_f32(shape: BarShape) -> f32 {
+    match shape {
+        BarShape::Capsule => 0.0,
+        BarShape::Sharp => 1.0,
+        BarShape::Dots => 2.0,
+        BarShape::Needle => 3.0,
+        BarShape::Ribbon => 4.0,
+    }
 }
 
 fn create_tex_bind_group(

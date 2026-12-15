@@ -2,21 +2,14 @@ struct ShapeUniforms {
     screen_size: vec2<f32>,
     widget_center: vec2<f32>,
     widget_scale: vec2<f32>,
-    sensitivity: f32,
     glow_intensity: f32,
-    primary_color: vec4<f32>,
-    secondary_color: vec4<f32>,
     rms: f32,
     spin_angle: f32,
     has_album_art: f32,
-    show_center_art: f32,
-    is_closed: f32,
-    show_contour: f32,
-    is_linear_wave: f32,
+    pulse_strength: f32,
     _pad: f32,
-    bands: array<vec4<f32>, 16>,
-    samples: array<vec4<f32>, 64>,
-    contours: array<vec4<f32>, 128>,
+    primary_color: vec4<f32>,
+    secondary_color: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -28,29 +21,29 @@ var album_tex: texture_2d<f32>;
 @group(0) @binding(2)
 var album_sampler: sampler;
 
+struct VsIn {
+    @location(0) seg_a: vec2<f32>,
+    @location(1) seg_b: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) tip_color: vec4<f32>,
+    // params: x=kind(0=bar,1=contour,2=center_art), y=half_width/thickness, z=bar_shape, w=energy
+    @location(4) params: vec4<f32>,
+};
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local_p: vec2<f32>,
     @location(1) seg_a: vec2<f32>,
     @location(2) seg_b: vec2<f32>,
-    // kind: 0.0 = bar, 1.0 = contour, 2.0 = center art
-    @location(3) params: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) tip_color: vec4<f32>,
+    @location(5) params: vec4<f32>,
 };
-
-fn sample_band(index: u32) -> f32 {
-    let vec_idx = index / 4u;
-    let comp = index % 4u;
-    let v = u.bands[vec_idx];
-    if comp == 0u { return v.x; }
-    if comp == 1u { return v.y; }
-    if comp == 2u { return v.z; }
-    return v.w;
-}
 
 @vertex
 fn vs_main(
     @builtin(vertex_index) v_idx: u32,
-    @builtin(instance_index) inst_idx: u32,
+    inst: VsIn,
 ) -> VsOut {
     var quad = array<vec2<f32>, 6>(
         vec2<f32>(0.0, -1.0),
@@ -61,57 +54,21 @@ fn vs_main(
         vec2<f32>(0.0,  1.0),
     );
     let q = quad[v_idx];
-    let pulse = 1.0 + u.rms * 0.04;
     let scale = max(u.widget_scale, vec2<f32>(1.0, 1.0));
+    let kind = inst.params.x;
 
     var out: VsOut;
-    out.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    out.local_p = vec2<f32>(0.0, 0.0);
-    out.seg_a = vec2<f32>(0.0, 0.0);
-    out.seg_b = vec2<f32>(0.0, 0.0);
-    out.params = vec2<f32>(0.0, 0.0);
+    out.color = inst.color;
+    out.tip_color = inst.tip_color;
+    out.params = inst.params;
 
-    var a = vec2<f32>(0.0, 0.0);
-    var b = vec2<f32>(0.0, 0.0);
-    var pad = 0.06;
-    var kind = 0.0;
-    var energy = 0.0;
-
-    if inst_idx < 64u {
-        // Spectrum bar capsule quad (O(1) per pixel).
-        let samp = u.samples[inst_idx];
-        let anchor = samp.xy * pulse;
-        let normal = samp.zw;
-        energy = clamp(sample_band(inst_idx) * u.sensitivity, 0.0, 1.25);
-        let forward_len = select(0.025 + energy * 0.36, 0.03 + energy * 0.58, u.is_linear_wave > 0.5);
-        let back_len = select(0.0, forward_len * 0.30, u.is_linear_wave > 0.5);
-        a = anchor - normal * back_len;
-        b = anchor + normal * forward_len;
-        pad = 0.065;
-        kind = 0.0;
-    } else if inst_idx < 192u {
-        // Neon contour polyline segment quad (strictly within subpath; no cross-subpath jump lines).
-        let i = inst_idx - 64u;
-        if u.show_contour < 0.5 {
-            return out;
-        }
-        let seg = u.contours[i];
-        a = seg.xy * pulse;
-        b = seg.zw * pulse;
-        let seg_delta = b - a;
-        if dot(seg_delta, seg_delta) < 1e-10 {
-            return out;
-        }
-        pad = 0.055;
-        kind = 1.0;
-        energy = clamp(sample_band(i % 64u) * u.sensitivity, 0.0, 1.25);
-    } else {
-        // Center album art medallion quad.
-        if u.show_center_art < 0.5 {
-            return out;
-        }
-        let art_extent = 0.28;
-        let corner = vec2<f32>(select(-art_extent, art_extent, q.x > 0.5), q.y * art_extent);
+    if kind > 1.5 {
+        let art_radius = clamp(inst.seg_a.x, 0.14, 0.65);
+        let art_extent = art_radius + 0.03;
+        let corner = vec2<f32>(
+            select(-art_extent, art_extent, q.x > 0.5),
+            q.y * art_extent
+        );
         let pixel = u.widget_center + corner * scale;
         let ndc = vec2<f32>(
             (pixel.x / max(u.screen_size.x, 1.0)) * 2.0 - 1.0,
@@ -119,15 +76,20 @@ fn vs_main(
         );
         out.pos = vec4<f32>(ndc, 0.0, 1.0);
         out.local_p = corner;
-        out.params = vec2<f32>(2.0, 0.0);
+        out.seg_a = vec2<f32>(art_radius, 0.0);
+        out.seg_b = vec2<f32>(0.0, 0.0);
         return out;
     }
 
+    let pulse = 1.0 + u.rms * 0.04 * max(u.pulse_strength, 0.0);
+    let a = inst.seg_a * pulse;
+    let b = inst.seg_b * pulse;
     let delta = b - a;
     let seg_len = length(delta);
     let axis = select(vec2<f32>(1.0, 0.0), delta / seg_len, seg_len > 1e-5);
     let perp = vec2<f32>(-axis.y, axis.x);
 
+    let pad = max(inst.params.y * 4.2, 0.06);
     let local_p = a + axis * (q.x * (seg_len + 2.0 * pad) - pad) + perp * (q.y * pad);
     let pixel = u.widget_center + local_p * scale;
     let ndc = vec2<f32>(
@@ -139,18 +101,16 @@ fn vs_main(
     out.local_p = local_p;
     out.seg_a = a;
     out.seg_b = b;
-    out.params = vec2<f32>(kind, energy);
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kind = in.params.x;
-    let energy = in.params.y;
     let p = in.local_p;
 
     if kind > 1.5 {
-        let art_radius = 0.25;
+        let art_radius = clamp(in.seg_a.x, 0.14, 0.65);
         let r = length(p);
         let art_mask = 1.0 - smoothstep(art_radius - 0.008, art_radius + 0.006, r);
         if art_mask <= 0.001 {
@@ -180,30 +140,76 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let pa = p - in.seg_a;
     let ba = in.seg_b - in.seg_a;
-    let denom = max(dot(ba, ba), 1e-6);
-    let h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
-    let d = length(pa - ba * h);
+    let ba_dot = max(dot(ba, ba), 1e-6);
+    let h = clamp(dot(pa, ba) / ba_dot, 0.0, 1.0);
+    let d_seg = length(pa - ba * h);
 
     if kind > 0.5 {
-        // Neon contour polyline segment.
-        let line_alpha = exp(-d * 115.0) * (0.45 + u.rms * 0.45);
-        let aura_alpha = exp(-d * 24.0) * (0.045 + u.rms * 0.12) * u.glow_intensity;
-        let rgb = u.primary_color.rgb * (line_alpha + aura_alpha);
+        // Neon contour polyline segment with configurable thickness.
+        let thick = clamp(in.params.y, 0.25, 4.0);
+        let line_alpha = exp(-d_seg * (115.0 / thick)) * (0.45 + u.rms * 0.45) * in.color.a;
+        let aura_alpha = exp(-d_seg * (24.0 / sqrt(thick)))
+            * (0.045 + u.rms * 0.12)
+            * u.glow_intensity
+            * in.tip_color.a
+            * in.color.a;
+        let rgb = in.color.rgb * (line_alpha + aura_alpha);
         let a = clamp(line_alpha * 0.85 + aura_alpha, 0.0, 1.0);
         return vec4<f32>(rgb * a, a);
     }
 
-    // Spectrum bar capsule + glow aura.
-    let bar_radius = select(0.011, 0.0085, u.is_linear_wave > 0.5);
-    let bar_alpha = 1.0 - smoothstep(bar_radius - 0.004, bar_radius + 0.005, d);
+    let bar_radius = clamp(in.params.y, 0.002, 0.06);
+    let bar_shape = i32(round(in.params.z));
+    let energy = in.params.w;
+
+    var bar_alpha = 0.0;
+    var glow_dist = max(d_seg - bar_radius, 0.0);
+
+    if bar_shape == 1 {
+        // Sharp rectangular bar.
+        let seg_len = sqrt(ba_dot);
+        let dir = ba / seg_len;
+        let perp = vec2<f32>(-dir.y, dir.x);
+        let proj = dot(pa, dir);
+        let along_out = max(0.0, max(-proj, proj - seg_len));
+        let perp_d = abs(dot(pa, perp));
+        let rect_d = max(along_out, perp_d - bar_radius);
+        bar_alpha = 1.0 - smoothstep(-0.002, 0.0025, rect_d);
+        glow_dist = max(rect_d, 0.0);
+    } else if bar_shape == 2 {
+        // Floating orb / dot at tip + subtle stem.
+        let tip_d = length(p - in.seg_b);
+        let dot_r = bar_radius * 1.45;
+        let orb_alpha = 1.0 - smoothstep(dot_r - 0.004, dot_r + 0.004, tip_d);
+        let stem_alpha = (1.0 - smoothstep(bar_radius * 0.35 - 0.003, bar_radius * 0.35 + 0.003, d_seg)) * 0.25;
+        bar_alpha = max(orb_alpha, stem_alpha);
+        glow_dist = max(tip_d - dot_r, 0.0);
+    } else if bar_shape == 3 {
+        // Tapered needle spike.
+        let r_taper = mix(bar_radius * 1.35, bar_radius * 0.14, h);
+        bar_alpha = 1.0 - smoothstep(r_taper - 0.003, r_taper + 0.0035, d_seg);
+        glow_dist = max(d_seg - r_taper, 0.0);
+    } else if bar_shape == 4 {
+        // Soft ribbon band.
+        let r_rib = bar_radius * 1.9;
+        bar_alpha = (1.0 - smoothstep(0.0, r_rib + 0.008, d_seg)) * (0.65 + 0.35 * (1.0 - h));
+        glow_dist = max(d_seg - r_rib * 0.6, 0.0);
+    } else {
+        // Classic rounded capsule.
+        bar_alpha = 1.0 - smoothstep(bar_radius - 0.004, bar_radius + 0.005, d_seg);
+    }
+
+    bar_alpha *= in.color.a;
     let bar_color = mix(
-        u.primary_color.rgb,
-        u.secondary_color.rgb,
+        in.color.rgb,
+        in.tip_color.rgb,
         clamp(energy * 0.72 + h * 0.35, 0.0, 1.0)
     );
-    let bar_glow = exp(-max(d - bar_radius, 0.0) * 32.0)
+    let bar_glow = exp(-glow_dist * 32.0)
         * (0.05 + energy * 0.22)
-        * u.glow_intensity;
+        * u.glow_intensity
+        * in.tip_color.a
+        * in.color.a;
 
     let out_rgb = bar_color * (bar_alpha + bar_glow);
     let out_alpha = clamp(bar_alpha + bar_glow, 0.0, 1.0);
