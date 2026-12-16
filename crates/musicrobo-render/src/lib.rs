@@ -696,11 +696,15 @@ pub struct VisualizerSceneRenderer {
     radial_bind_group: wgpu::BindGroup,
     shape_pipeline: wgpu::RenderPipeline,
     shape_uniform_buf: wgpu::Buffer,
+    shape_bind_layout: wgpu::BindGroupLayout,
     shape_bind_group: wgpu::BindGroup,
     shape_vertex_buf: wgpu::Buffer,
     shape_vertex_cap: usize,
     cached_shape: Option<CachedShape>,
     cached_bar_script: (String, ParsedStyleScript),
+    album_tex: wgpu::Texture,
+    dummy_svg_tex: wgpu::Texture,
+    svg_artwork_tex: Option<wgpu::Texture>,
     album_sampler: wgpu::Sampler,
     has_album_art: bool,
     target_primary: [f32; 3],
@@ -965,20 +969,70 @@ impl VisualizerSceneRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shape_bind_group = create_radial_bind_group(
+        let shape_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shape-bind-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let dummy_svg_tex =
+            create_rgba_texture(&device, &queue, 1, 1, &[0, 0, 0, 0], "dummy-svg-artwork");
+        let shape_bind_group = create_shape_bind_group(
             &device,
-            &radial_bind_layout,
+            &shape_bind_layout,
             &shape_uniform_buf,
             &placeholder_art,
             &album_sampler,
+            &dummy_svg_tex,
         );
         let shape_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shape-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shape.wgsl").into()),
         });
+        let shape_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shape-pipeline-layout"),
+                bind_group_layouts: &[Some(&shape_bind_layout)],
+                immediate_size: 0,
+            });
         let shape_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shape-pipeline"),
-            layout: Some(&radial_pipeline_layout),
+            layout: Some(&shape_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shape_shader,
                 entry_point: Some("vs_main"),
@@ -1194,11 +1248,15 @@ impl VisualizerSceneRenderer {
             radial_bind_group,
             shape_pipeline,
             shape_uniform_buf,
+            shape_bind_layout,
             shape_bind_group,
             shape_vertex_buf,
             shape_vertex_cap: initial_shape_cap,
             cached_shape: None,
             cached_bar_script: (String::new(), ParsedStyleScript::default()),
+            album_tex: placeholder_art,
+            dummy_svg_tex,
+            svg_artwork_tex: None,
             album_sampler,
             has_album_art: false,
             target_primary: default_primary,
@@ -1291,6 +1349,18 @@ impl VisualizerSceneRenderer {
         );
     }
 
+    fn rebuild_shape_bind_group(&mut self) {
+        let svg_tex = self.svg_artwork_tex.as_ref().unwrap_or(&self.dummy_svg_tex);
+        self.shape_bind_group = create_shape_bind_group(
+            &self.device,
+            &self.shape_bind_layout,
+            &self.shape_uniform_buf,
+            &self.album_tex,
+            &self.album_sampler,
+            svg_tex,
+        );
+    }
+
     /// Updates album art texture and target palette from encoded image bytes (or resets to default).
     pub fn set_album_art_bytes(&mut self, encoded: Option<&[u8]>) {
         match encoded.and_then(|bytes| decode_album_art_and_palette(bytes).ok()) {
@@ -1316,13 +1386,8 @@ impl VisualizerSceneRenderer {
                     &tex,
                     &self.album_sampler,
                 );
-                self.shape_bind_group = create_radial_bind_group(
-                    &self.device,
-                    &self.radial_bind_layout,
-                    &self.shape_uniform_buf,
-                    &tex,
-                    &self.album_sampler,
-                );
+                self.album_tex = tex;
+                self.rebuild_shape_bind_group();
                 self.has_album_art = true;
                 self.target_primary = primary_rgb;
                 self.target_secondary = secondary_rgb;
@@ -2557,6 +2622,17 @@ impl VisualizerSceneRenderer {
                 )
                 .expect("circle shape fallback must succeed"),
             };
+            self.svg_artwork_tex = sample_set.svg_artwork.as_ref().map(|art| {
+                create_rgba_texture(
+                    &self.device,
+                    &self.queue,
+                    art.width,
+                    art.height,
+                    &art.rgba,
+                    "custom-svg-artwork",
+                )
+            });
+            self.rebuild_shape_bind_group();
             self.cached_shape = Some(CachedShape {
                 mode: vis.style.shape_mode,
                 custom: vis.style.custom_shape.clone(),
@@ -2616,9 +2692,33 @@ impl VisualizerSceneRenderer {
         let album_s4 = [s_col[0], s_col[1], s_col[2], 1.0];
         let has_bar_script = !self.cached_bar_script.1.is_empty();
 
+        let show_svg_art = vis.style.custom_shape.show_svg_artwork && sample_set.svg_artwork.is_some();
         let mut instances = Vec::with_capacity(
-            sample_set.contours.len() + sample_set.samples.len() + usize::from(show_center_art),
+            sample_set.contours.len()
+                + sample_set.samples.len()
+                + usize::from(show_center_art)
+                + usize::from(show_svg_art),
         );
+
+        // 0. Full rasterized SVG document artwork (fills, strokes, gradients) aligned 1:1 with bars.
+        if vis.style.custom_shape.show_svg_artwork
+            && let Some(ref art) = sample_set.svg_artwork
+        {
+            instances.push(ShapeInstance {
+                seg_a: [
+                    art.extent,
+                    if vis.style.custom_shape.preserve_svg_colors {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ],
+                seg_b: [0.0, 0.0],
+                color: [p_col[0], p_col[1], p_col[2], 1.0],
+                tip_color: [1.0; 4],
+                params: [3.0, 0.0, 0.0, 0.0],
+            });
+        }
 
         // 1. Contour polyline segments.
         if sample_set.show_contour {
@@ -3292,6 +3392,40 @@ fn create_radial_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn create_shape_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    art_tex: &wgpu::Texture,
+    sampler: &wgpu::Sampler,
+    svg_tex: &wgpu::Texture,
+) -> wgpu::BindGroup {
+    let art_view = art_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let svg_view = svg_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("shape-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&art_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&svg_view),
             },
         ],
     })

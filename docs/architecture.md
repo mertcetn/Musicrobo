@@ -15,7 +15,7 @@ musicrobo-daemon (desktop widget daemon: tray, Edit Mode, profile hot-reload, me
 ├── musicrobo-audio     (WASAPI Process Loopback + Hann-windowed 64-band realfft DSP)
 ├── musicrobo-media     (Windows SMTC session reader, thumbnail bytes, transport commands, monotonic clock & timeline extrapolator)
 ├── musicrobo-lyrics    (LRCLIB HTTP client, LRC/ELRC/TTML parsers, disk cache, editorial phrase planner, optional sidecar hook)
-└── musicrobo-render    (Single-device wgpu DX12 renderer: radial.wgsl + shape.wgsl via kurbo/usvg, album palette, cosmic-text UI, background-baked fdsm MSDF lyrics)
+└── musicrobo-render    (Single-device wgpu DX12 renderer: radial.wgsl + shape.wgsl via kurbo/usvg/resvg, album palette, cosmic-text UI, background-baked fdsm MSDF lyrics)
 
 musicrobo-studio (apps/studio-ui: on-demand Tauri v2 + React/TypeScript Control Center & Bezier/SVG Shape Studio)
 ├── musicrobo-core

@@ -1308,7 +1308,7 @@ export const App: React.FC = () => {
                     <label className="checkbox-pill">
                       <input
                         type="checkbox"
-                        checked={visWidget.style.custom_shape.preserve_svg_colors ?? false}
+                        checked={visWidget.style.custom_shape.preserve_svg_colors ?? true}
                         onChange={(e) =>
                           updateWidget(
                             'visualizer',

@@ -208,7 +208,9 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
               <img
                 src={safeSvgPreviewUrl}
                 alt="Imported SVG vector preview"
-                style={{ transform: `scale(${customShape.scale ?? 1.0})` }}
+                style={{
+                  transform: `rotate(${customShape.rotation_deg ?? 0}deg) scale(${customShape.scale ?? 1.0})`,
+                }}
               />
             </div>
           ) : (
@@ -330,6 +332,18 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
             />
             <span>Neon Contour</span>
           </label>
+          {isSvgDoc && (
+            <label className="checkbox-pill">
+              <input
+                type="checkbox"
+                checked={customShape.show_svg_artwork ?? true}
+                onChange={(e) =>
+                  onChange({ ...customShape, show_svg_artwork: e.target.checked })
+                }
+              />
+              <span>Show SVG Artwork</span>
+            </label>
+          )}
         </div>
 
         <label className="field-group">

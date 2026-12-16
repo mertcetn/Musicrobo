@@ -15,6 +15,7 @@ musicrobo-core = { path = "../musicrobo-core" }
 musicrobo-lyrics = { path = "../musicrobo-lyrics" }
 nalgebra = { workspace = true }
 pollster = { workspace = true }
+resvg = { workspace = true }
 ttf-parser = { workspace = true }
 usvg = { workspace = true }
 wgpu = { workspace = true }

@@ -35,6 +35,7 @@ export interface CustomShapeDef {
   pulse_strength?: number;
   preserve_svg_colors?: boolean;
   max_contours?: number;
+  show_svg_artwork?: boolean;
 }
 
 export type AudioSourcePreference =

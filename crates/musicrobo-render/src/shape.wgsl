@@ -21,12 +21,15 @@ var album_tex: texture_2d<f32>;
 @group(0) @binding(2)
 var album_sampler: sampler;
 
+@group(0) @binding(3)
+var svg_tex: texture_2d<f32>;
+
 struct VsIn {
     @location(0) seg_a: vec2<f32>,
     @location(1) seg_b: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) tip_color: vec4<f32>,
-    // params: x=kind(0=bar,1=contour,2=center_art), y=half_width/thickness, z=bar_shape, w=energy
+    // params: x=kind(0=bar,1=contour,2=center_art,3=svg_artwork), y=half_width/thickness, z=bar_shape, w=energy
     @location(4) params: vec4<f32>,
 };
 
@@ -61,6 +64,25 @@ fn vs_main(
     out.color = inst.color;
     out.tip_color = inst.tip_color;
     out.params = inst.params;
+
+    if kind > 2.5 {
+        let extent = max(inst.seg_a.x, 0.5);
+        let pulse = 1.0 + u.rms * 0.04 * max(u.pulse_strength, 0.0);
+        let corner = vec2<f32>(
+            select(-extent, extent, q.x > 0.5),
+            q.y * extent
+        );
+        let pixel = u.widget_center + (corner * pulse) * scale;
+        let ndc = vec2<f32>(
+            (pixel.x / max(u.screen_size.x, 1.0)) * 2.0 - 1.0,
+            1.0 - (pixel.y / max(u.screen_size.y, 1.0)) * 2.0
+        );
+        out.pos = vec4<f32>(ndc, 0.0, 1.0);
+        out.local_p = corner;
+        out.seg_a = inst.seg_a;
+        out.seg_b = vec2<f32>(0.0, 0.0);
+        return out;
+    }
 
     if kind > 1.5 {
         let art_radius = clamp(inst.seg_a.x, 0.14, 0.65);
@@ -108,6 +130,18 @@ fn vs_main(
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kind = in.params.x;
     let p = in.local_p;
+
+    if kind > 2.5 {
+        let extent = max(in.seg_a.x, 0.001);
+        let uv = (p / extent) * 0.5 + vec2<f32>(0.5, 0.5);
+        let tex = textureSampleLevel(svg_tex, album_sampler, uv, 0.0);
+        let preserve = in.seg_a.y > 0.5;
+        let luma = dot(tex.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let tinted = in.color.rgb * mix(0.65, 1.0, luma);
+        let rgb = select(tinted, tex.rgb, preserve);
+        let alpha = tex.a * in.color.a;
+        return vec4<f32>(rgb * alpha, alpha);
+    }
 
     if kind > 1.5 {
         let art_radius = clamp(in.seg_a.x, 0.14, 0.65);

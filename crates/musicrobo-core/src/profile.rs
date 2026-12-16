@@ -75,6 +75,10 @@ fn default_max_contours() -> u32 {
     128
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomShapeDef {
@@ -95,10 +99,12 @@ pub struct CustomShapeDef {
     pub aspect_mode: ShapeAspectMode,
     #[serde(default = "default_one_f32")]
     pub pulse_strength: f32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub preserve_svg_colors: bool,
     #[serde(default = "default_max_contours")]
     pub max_contours: u32,
+    #[serde(default = "default_true")]
+    pub show_svg_artwork: bool,
 }
 
 impl Default for CustomShapeDef {
@@ -122,8 +128,9 @@ impl Default for CustomShapeDef {
             rotation_deg: 0.0,
             aspect_mode: ShapeAspectMode::Fit,
             pulse_strength: default_one_f32(),
-            preserve_svg_colors: false,
+            preserve_svg_colors: true,
             max_contours: default_max_contours(),
+            show_svg_artwork: true,
         }
     }
 }
