@@ -328,6 +328,11 @@ export const App: React.FC = () => {
     number,
     number,
   ];
+  const controlsBgRgba = controlsWidget?.style.controls_bg_rgba ?? [1, 1, 1, 0.55];
+  const controlsBgHex = rgbToHex([controlsBgRgba[0], controlsBgRgba[1], controlsBgRgba[2]]);
+  const controlsBgInts = controlsBgRgba.map((c) =>
+    Math.round(Math.max(0, Math.min(1, c)) * 255),
+  ) as [number, number, number, number];
 
   return (
     <div className="studio-shell">
@@ -890,10 +895,27 @@ export const App: React.FC = () => {
                               onClick={() =>
                                 updateWidget(
                                   'playback_controls',
-                                  (w) => ({
-                                    ...w,
-                                    style: { ...w.style, controls_theme: opt.value },
-                                  }),
+                                  (w) => {
+                                    const prevBg = w.style.controls_bg_rgba ?? [1, 1, 1, 0.55];
+                                    const presetRgb: [number, number, number] =
+                                      opt.value === 'dark'
+                                        ? [18 / 255, 23 / 255, 36 / 255]
+                                        : [1, 1, 1];
+                                    return {
+                                      ...w,
+                                      style: {
+                                        ...w.style,
+                                        controls_theme: opt.value,
+                                        controls_use_custom_bg: false,
+                                        controls_bg_rgba: [
+                                          presetRgb[0],
+                                          presetRgb[1],
+                                          presetRgb[2],
+                                          prevBg[3],
+                                        ],
+                                      },
+                                    };
+                                  },
                                   true,
                                 )
                               }
@@ -940,30 +962,65 @@ export const App: React.FC = () => {
                           </div>
                         </div>
 
-                        <label className="slider-row">
-                          <div className="slider-meta">
-                            <span>Glass opacity</span>
+                        <div className="color-pickers controls-rgb-row">
+                          <label className="color-chip">
+                            <input
+                              type="color"
+                              value={controlsBgHex}
+                              onChange={(e) => {
+                                const [r, g, b] = hexToRgb(e.target.value);
+                                updateWidget('playback_controls', (w) => ({
+                                  ...w,
+                                  style: {
+                                    ...w.style,
+                                    controls_use_custom_bg: true,
+                                    controls_bg_rgba: [r, g, b, controlsBgRgba[3]],
+                                  },
+                                }));
+                              }}
+                            />
+                            <span>Background RGBA</span>
                             <span className="mono">
-                              {Math.round(controlsWidget.style.glass_opacity * 100)}%
+                              rgba({controlsBgInts[0]}, {controlsBgInts[1]}, {controlsBgInts[2]},{' '}
+                              {controlsBgInts[3]})
                             </span>
+                          </label>
+
+                          <div className="rgb-inputs" aria-label="Background RGBA channels">
+                            {(['R', 'G', 'B', 'A'] as const).map((channel, idx) => (
+                              <label key={channel} className="rgb-channel">
+                                <span>{channel}</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={255}
+                                  value={controlsBgInts[idx]}
+                                  onChange={(e) => {
+                                    const raw = parseInt(e.target.value, 10);
+                                    const clamped = Number.isNaN(raw)
+                                      ? 0
+                                      : Math.max(0, Math.min(255, raw));
+                                    const next: [number, number, number, number] = [
+                                      ...controlsBgRgba,
+                                    ] as [number, number, number, number];
+                                    next[idx] = clamped / 255;
+                                    updateWidget('playback_controls', (w) => ({
+                                      ...w,
+                                      style: {
+                                        ...w.style,
+                                        controls_use_custom_bg:
+                                          idx < 3
+                                            ? true
+                                            : (w.style.controls_use_custom_bg ?? false),
+                                        controls_bg_rgba: next,
+                                      },
+                                    }));
+                                  }}
+                                />
+                              </label>
+                            ))}
                           </div>
-                          <input
-                            type="range"
-                            min={0.15}
-                            max={0.95}
-                            step={0.02}
-                            value={controlsWidget.style.glass_opacity}
-                            onChange={(e) =>
-                              updateWidget('playback_controls', (w) => ({
-                                ...w,
-                                style: {
-                                  ...w.style,
-                                  glass_opacity: parseFloat(e.target.value),
-                                },
-                              }))
-                            }
-                          />
-                        </label>
+                        </div>
 
                         <div className="color-pickers controls-rgb-row">
                           <label className="color-chip">

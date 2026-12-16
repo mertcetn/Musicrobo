@@ -29,7 +29,7 @@ impl PixelRect {
             x: (self.center_x() / sw).clamp(0.02, 0.98),
             y: (self.center_y() / sh).clamp(0.02, 0.98),
             width: (self.width() / sw).clamp(0.05, 0.95),
-            height: (self.height() / sh).clamp(0.04, 0.95),
+            height: (self.height() / sh).clamp(0.03, 0.95),
         }
     }
 
@@ -126,7 +126,7 @@ pub fn apply_drag_and_snap(
     const CENTER_SNAP_PX: f32 = 12.0;
     const GRID_PX: f32 = 16.0;
     const MIN_W: f32 = 110.0;
-    const MIN_H: f32 = 60.0;
+    const MIN_H: f32 = 44.0;
 
     let mut next = match handle {
         DragHandle::Move => {

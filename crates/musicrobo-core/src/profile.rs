@@ -88,6 +88,10 @@ fn default_controls_accent_color() -> [f32; 3] {
     [22.0 / 255.0, 66.0 / 255.0, 208.0 / 255.0]
 }
 
+fn default_controls_bg_rgba() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 0.55]
+}
+
 fn default_one_f32() -> f32 {
     1.0
 }
@@ -213,6 +217,10 @@ pub struct WidgetStyle {
     pub controls_accent_mode: ControlsAccentMode,
     #[serde(default = "default_controls_accent_color")]
     pub controls_accent_color: [f32; 3],
+    #[serde(default)]
+    pub controls_use_custom_bg: bool,
+    #[serde(default = "default_controls_bg_rgba")]
+    pub controls_bg_rgba: [f32; 4],
 }
 
 impl Default for WidgetStyle {
@@ -245,6 +253,8 @@ impl Default for WidgetStyle {
             controls_theme: ControlsThemeMode::System,
             controls_accent_mode: ControlsAccentMode::Custom,
             controls_accent_color: default_controls_accent_color(),
+            controls_use_custom_bg: false,
+            controls_bg_rgba: default_controls_bg_rgba(),
         }
     }
 }
@@ -887,10 +897,14 @@ mod tests {
         assert_eq!(ctrl.style.controls_theme, ControlsThemeMode::System);
         assert_eq!(ctrl.style.controls_accent_mode, ControlsAccentMode::Custom);
         assert!((ctrl.style.controls_accent_color[2] - (208.0 / 255.0)).abs() < 1e-5);
+        assert!(!ctrl.style.controls_use_custom_bg);
+        assert!((ctrl.style.controls_bg_rgba[3] - 0.55).abs() < 1e-5);
 
         ctrl.style.controls_theme = ControlsThemeMode::Dark;
         ctrl.style.controls_accent_mode = ControlsAccentMode::Wallpaper;
         ctrl.style.controls_accent_color = [0.95, 0.25, 0.40];
+        ctrl.style.controls_use_custom_bg = true;
+        ctrl.style.controls_bg_rgba = [0.12, 0.16, 0.28, 0.72];
 
         let json = serde_json::to_string(&prof).unwrap();
         let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
@@ -905,5 +919,7 @@ mod tests {
             ControlsAccentMode::Wallpaper
         );
         assert!((dec_ctrl.style.controls_accent_color[0] - 0.95).abs() < 1e-5);
+        assert!(dec_ctrl.style.controls_use_custom_bg);
+        assert!((dec_ctrl.style.controls_bg_rgba[3] - 0.72).abs() < 1e-5);
     }
 }

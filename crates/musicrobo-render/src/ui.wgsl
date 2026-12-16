@@ -165,22 +165,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if kind == 7 {
-        // Real translucent frosted glass card in sRGB space.
-        // in.color.rgb < 0.5 selects Dark smoked frost; >= 0.5 selects Light airy frost.
+        // Real translucent frosted glass card driven directly by sRGB Background RGBA (`in.color`).
         // params.w: 0 = PureTranslucent (live wallpaper pass-through), 1 = StaticBlurred, 2 = LiveBlurred.
         let radius = min(in.params.x, min(half_size.x, half_size.y));
         let border_w = in.params.y;
         let mode = i32(round(in.params.w));
-        let is_dark = in.color.r < 0.5;
+        let tint_srgb = clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let bg_a = clamp(in.color.a, 0.0, 1.0);
+        let tint_luma = dot(tint_srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let is_dark_tint = tint_luma < 0.42;
+
         let d = sd_rounded_box(p, half_size - vec2<f32>(0.5, 0.5), radius);
         let fill_mask = 1.0 - smoothstep(-0.75, 0.75, d);
 
         let dir = vec2<f32>(0.70710678, 0.70710678);
         let diag = clamp(dot(in.local_px, dir) / max(dot(in.size_px, dir), 1.0), 0.0, 1.0);
-        let frost_scale = in.color.a;
 
-        var col_srgb = vec3<f32>(1.0, 1.0, 1.0);
-        var card_alpha = 1.0;
+        let top_tint = mix(tint_srgb, vec3<f32>(1.0, 1.0, 1.0), select(0.16, 0.08, is_dark_tint));
+        let bot_tint = mix(
+            tint_srgb,
+            select(vec3<f32>(0.88, 0.93, 1.0), vec3<f32>(0.02, 0.03, 0.07), is_dark_tint),
+            0.14
+        );
+        let grad_tint = mix(top_tint, bot_tint, diag);
 
         let inside_band = smoothstep(0.5, -1.0, d) * smoothstep(-2.4, -0.4, d);
         let top_rim = smoothstep(0.2, -0.35, in.uv.y - 0.15) * smoothstep(2.5, 0.4, in.local_px.y);
@@ -189,49 +196,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             top_rim * 0.55,
             max(bot_rim * 0.22, inside_band * max(0.0, -p.y / max(half_size.y, 1.0)) * 0.30)
         );
+        let rim_cap = select(0.70, 0.22, is_dark_tint);
+        let rim_scale = select(1.0, 0.36, is_dark_tint);
+        let grain_mix = select(0.16, 0.12, is_dark_tint);
         let n = frost_noise(in.local_px * 0.85);
 
-        if is_dark {
-            let dark_grad = mix(vec3<f32>(0.09, 0.11, 0.17), vec3<f32>(0.04, 0.06, 0.11), diag);
-            let dark_haze_col = vec3<f32>(0.05, 0.07, 0.12);
-            if mode == 0 {
-                col_srgb = mix(dark_grad, overlay_blend(dark_grad, vec3<f32>(n)), 0.12);
-                col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength * 0.38, 0.0, 0.22));
-                card_alpha = clamp(mix(0.62, 0.40, diag) * frost_scale, 0.18, 0.88);
-            } else {
-                let bg_srgb = linear_to_srgb(tex_sample.rgb);
-                let frost_haze = clamp(mix(0.56, 0.34, diag) * frost_scale, 0.16, 0.84);
-                col_srgb = mix(bg_srgb, dark_haze_col, frost_haze);
-                col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.14);
-                col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength * 0.35, 0.0, 0.20));
+        var col_srgb = grad_tint;
+        var card_alpha = bg_a;
 
-                let alpha_mult = clamp(0.65 + 0.35 * frost_scale, 0.45, 1.0);
-                if mode == 2 {
-                    card_alpha = clamp(mix(0.80, 0.64, diag) * alpha_mult, 0.35, 0.90);
-                } else {
-                    card_alpha = clamp(mix(0.90, 0.78, diag) * alpha_mult, 0.42, 0.94);
-                }
-            }
+        if mode == 0 {
+            col_srgb = mix(grad_tint, overlay_blend(grad_tint, vec3<f32>(n)), grain_mix);
+            col_srgb = mix(
+                col_srgb,
+                vec3<f32>(1.0, 1.0, 1.0),
+                clamp(rim_strength * rim_scale, 0.0, rim_cap)
+            );
+            card_alpha = clamp(bg_a * mix(1.06, 0.88, diag), 0.0, 1.0);
         } else {
-            if mode == 0 {
-                col_srgb = mix(vec3<f32>(0.97, 0.985, 1.0), vec3<f32>(0.88, 0.93, 1.0), diag);
-                col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.16);
-                col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.70));
-                card_alpha = clamp(mix(0.46, 0.24, diag) * frost_scale, 0.14, 0.82);
-            } else {
-                let bg_srgb = linear_to_srgb(tex_sample.rgb);
-                let frost_haze = clamp(mix(0.44, 0.22, diag) * frost_scale, 0.12, 0.78);
-                col_srgb = mix(bg_srgb, vec3<f32>(1.0, 1.0, 1.0), frost_haze);
-                col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.18);
-                col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.72));
+            let bg_srgb = linear_to_srgb(tex_sample.rgb);
+            let tint_mix = clamp(bg_a * mix(0.88, 0.62, diag), 0.0, 1.0);
+            col_srgb = mix(bg_srgb, grad_tint, tint_mix);
+            col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), grain_mix + 0.02);
+            col_srgb = mix(
+                col_srgb,
+                vec3<f32>(1.0, 1.0, 1.0),
+                clamp(rim_strength * rim_scale, 0.0, rim_cap)
+            );
 
-                let alpha_mult = clamp(0.65 + 0.35 * frost_scale, 0.45, 1.0);
-                if mode == 2 {
-                    card_alpha = clamp(mix(0.78, 0.62, diag) * alpha_mult, 0.35, 0.90);
-                } else {
-                    card_alpha = clamp(mix(0.90, 0.76, diag) * alpha_mult, 0.40, 0.94);
-                }
-            }
+            let blur_floor = select(0.45, 0.35, mode == 2) * smoothstep(0.0, 0.25, bg_a);
+            card_alpha = clamp(bg_a + (1.0 - bg_a) * blur_floor, 0.0, 1.0);
         }
 
         let fill_a = card_alpha * fill_mask;

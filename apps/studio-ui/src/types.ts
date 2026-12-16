@@ -82,6 +82,8 @@ export interface WidgetStyle {
   controls_theme?: ControlsThemeMode;
   controls_accent_mode?: ControlsAccentMode;
   controls_accent_color?: [number, number, number];
+  controls_use_custom_bg?: boolean;
+  controls_bg_rgba?: [number, number, number, number];
 }
 
 export interface StyleDiagnostic {

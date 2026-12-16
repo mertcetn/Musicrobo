@@ -49,6 +49,43 @@ impl TextRasterizer {
         }
     }
 
+    /// Measures the single-line rendered pixel width of `text` without rasterizing glyphs.
+    pub fn measure_single_line_width(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: u16,
+        letter_spacing_em: f32,
+    ) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let metrics = Metrics::new(font_size, (font_size * 1.2).ceil());
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        {
+            let mut borrowed = buffer.borrow_with(&mut self.font_system);
+            borrowed.set_size(Some(4096.0), Some((font_size * 2.0).ceil()));
+            borrowed.set_wrap(Wrap::None);
+            let family = if let Some(ref name) = self.preferred_ui_font {
+                Family::Name(name.as_str())
+            } else {
+                Family::SansSerif
+            };
+            let mut attrs = Attrs::new()
+                .family(family)
+                .weight(Weight(weight.clamp(100, 900)));
+            if letter_spacing_em.abs() > 1e-4 {
+                attrs = attrs.letter_spacing(letter_spacing_em);
+            }
+            borrowed.set_text(text, &attrs, Shaping::Advanced, None);
+            borrowed.shape_until_scroll(true);
+        }
+        buffer
+            .layout_runs()
+            .map(|r| r.line_w)
+            .fold(0.0f32, f32::max)
+    }
+
     /// Shapes and rasterizes a single or wrapped label into premultiplied RGBA8 pixels.
     pub fn rasterize(&mut self, text: &str, spec: LabelSpec) -> Vec<u8> {
         let w = spec.width.max(1) as usize;

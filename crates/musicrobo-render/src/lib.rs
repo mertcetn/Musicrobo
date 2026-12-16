@@ -242,6 +242,7 @@ impl UiInstance {
 /// Interactive regions inside a `PlaybackControls` widget.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlsLayout {
+    pub compact: bool,
     pub eq_area: PixelRect,
     pub eyebrow_area: PixelRect,
     pub timer_area: PixelRect,
@@ -268,6 +269,93 @@ pub fn controls_layout(rect: PixelRect) -> ControlsLayout {
 
 fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
     let s = scale.clamp(0.5, 1.0);
+    let w = rect.width();
+    let h = rect.height();
+    let compact = h < 96.0 * s || w < 390.0 * s;
+
+    if compact {
+        let play_size = (h * 0.72).clamp(26.0 * s, 44.0 * s).min(w * 0.28);
+        let small_size = (h * 0.56).clamp(22.0 * s, 36.0 * s).min(w * 0.22);
+        let gap = (4.0 * s).min((w * 0.015).max(2.0 * s));
+        let pad_left = (h * 0.26).clamp(8.0 * s, 18.0 * s);
+        let pad_right = (h * 0.34).clamp(10.0 * s, 24.0 * s);
+        let cy = rect.center_y() - 1.0 * s;
+
+        let prev_btn = PixelRect {
+            left: rect.left + pad_left,
+            top: cy - small_size * 0.5,
+            right: rect.left + pad_left + small_size,
+            bottom: cy + small_size * 0.5,
+        };
+        let play_btn = PixelRect {
+            left: prev_btn.right + gap,
+            top: cy - play_size * 0.5,
+            right: prev_btn.right + gap + play_size,
+            bottom: cy + play_size * 0.5,
+        };
+        let next_btn = PixelRect {
+            left: play_btn.right + gap,
+            top: cy - small_size * 0.5,
+            right: play_btn.right + gap + small_size,
+            bottom: cy + small_size * 0.5,
+        };
+
+        let pb_inset = (h * 0.42).clamp(12.0 * s, 26.0 * s).min(w * 0.20);
+        let progress_bar = PixelRect {
+            left: rect.left + pb_inset,
+            top: rect.bottom - 3.5 * s,
+            right: (rect.right - pb_inset).max(rect.left + pb_inset + 8.0 * s),
+            bottom: rect.bottom - 0.5 * s,
+        };
+
+        let content_right = rect.right - pad_right;
+        let text_left = next_btn.right + 10.0 * s;
+        let timer_w = if w >= 310.0 * s {
+            (78.0 * s).min(w * 0.24)
+        } else {
+            0.0
+        };
+        let timer_h = (h * 0.34).clamp(14.0 * s, 18.0 * s);
+        let timer_area = PixelRect {
+            left: content_right - timer_w,
+            top: cy - timer_h * 0.5,
+            right: content_right,
+            bottom: cy + timer_h * 0.5,
+        };
+
+        let text_right = if timer_w > 0.0 {
+            (timer_area.left - 10.0 * s).max(text_left)
+        } else {
+            content_right.max(text_left)
+        };
+        let title_h = (h * 0.44).clamp(18.0 * s, 26.0 * s);
+        let title_area = PixelRect {
+            left: text_left,
+            top: cy - title_h * 0.5,
+            right: text_right,
+            bottom: cy + title_h * 0.5,
+        };
+        let empty = PixelRect {
+            left: text_left,
+            top: cy,
+            right: text_left,
+            bottom: cy,
+        };
+
+        return ControlsLayout {
+            compact: true,
+            eq_area: empty,
+            eyebrow_area: empty,
+            timer_area,
+            title_area,
+            artist_area: empty,
+            prev_btn,
+            play_btn,
+            next_btn,
+            progress_bar,
+        };
+    }
+
     let pad_x = 24.0 * s;
     let pad_top = 16.0 * s;
     let pad_bottom = 18.0 * s;
@@ -356,6 +444,7 @@ fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
     };
 
     ControlsLayout {
+        compact: false,
         eq_area,
         eyebrow_area,
         timer_area,
@@ -696,7 +785,7 @@ enum WidgetDirtySignature {
         hovered_control: Option<ControlButton>,
         show_timer: bool,
         show_progress_bar: bool,
-        glass_bits: u32,
+        bg_rgba_bits: [u32; 4],
         is_dark: bool,
         main_accent_bits: [u32; 3],
         backdrop_mode: u8,
@@ -1942,9 +2031,8 @@ impl VisualizerSceneRenderer {
         _accent: [f32; 3],
         _accent_hi: [f32; 3],
         ui_draws: &mut Vec<(UiTexSource, UiInstance)>,
-    ) -> (i32, bool, [u32; 3]) {
+    ) -> (i32, bool, [u32; 3], [u32; 4]) {
         let layout = controls_layout_scaled(rect, ui_scale);
-        let frost_strength = (widget.style.glass_opacity / 0.52).clamp(0.30, 1.65);
 
         let is_dark = match widget.style.controls_theme {
             ControlsThemeMode::System => state.system_dark_theme,
@@ -1963,23 +2051,42 @@ impl VisualizerSceneRenderer {
         ]);
         let main_accent_bits = accent_srgb.map(f32::to_bits);
 
+        let bg_a = widget.style.controls_bg_rgba[3].clamp(0.0, 1.0);
+        let bg_rgb_srgb = if widget.style.controls_use_custom_bg {
+            [
+                widget.style.controls_bg_rgba[0].clamp(0.0, 1.0),
+                widget.style.controls_bg_rgba[1].clamp(0.0, 1.0),
+                widget.style.controls_bg_rgba[2].clamp(0.0, 1.0),
+            ]
+        } else if is_dark {
+            [18.0 / 255.0, 23.0 / 255.0, 36.0 / 255.0]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let bg_rgba_bits = [bg_rgb_srgb[0], bg_rgb_srgb[1], bg_rgb_srgb[2], bg_a].map(f32::to_bits);
+
+        // Adapt text/border contrast cleanly when a custom dark or light background tint is chosen.
+        let effective_dark = if widget.style.controls_use_custom_bg {
+            srgb_luminance(bg_rgb_srgb) < 0.42
+        } else {
+            is_dark
+        };
+
         let (
             primary_ink,
             title_rgba,
             secondary_rgba,
-            card_tint,
             border_rgba_lin,
             shadow_col,
             shadow_alpha,
             track_rgba,
             hover_circle_rgba,
             eq_muted,
-        ) = if is_dark {
+        ) = if effective_dark {
             (
                 srgb_rgb(248, 250, 252),
                 [248, 250, 252, 255],
                 [203, 213, 225, 255],
-                [0.06, 0.08, 0.13],
                 [1.0, 1.0, 1.0, 0.18],
                 [0.0, 0.0, 0.0],
                 0.48,
@@ -1993,7 +2100,6 @@ impl VisualizerSceneRenderer {
                 p_ink,
                 [11, 18, 38, 255],
                 [30, 41, 59, 255],
-                [1.0, 1.0, 1.0],
                 [1.0, 1.0, 1.0, 0.80],
                 srgb_rgb(3, 10, 50),
                 0.32,
@@ -2007,16 +2113,24 @@ impl VisualizerSceneRenderer {
         } else {
             [1.0, 1.0, 1.0]
         };
-        let radius = 26.0 * ui_scale;
+        let radius = if layout.compact {
+            rect.height() * 0.5
+        } else {
+            26.0 * ui_scale
+        };
 
         // 1. Soft Gaussian outer card drop shadow.
-        let card_spread = 32.0 * ui_scale;
+        let card_spread = if layout.compact {
+            22.0 * ui_scale
+        } else {
+            32.0 * ui_scale
+        };
         ui_draws.push((
             UiTexSource::Dummy,
             UiInstance {
                 rect: [
                     rect.left - card_spread,
-                    rect.top - card_spread + 14.0 * ui_scale,
+                    rect.top - card_spread + (if layout.compact { 8.0 } else { 14.0 }) * ui_scale,
                     rect.width() + card_spread * 2.0,
                     rect.height() + card_spread * 2.0,
                 ],
@@ -2026,12 +2140,12 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        // 2. Translucent frosted glass card (kind = 7, mode in params[3], light/dark in color.r).
+        // 2. Translucent frosted glass card driven directly by sRGB Background RGBA.
         ui_draws.push((
             UiTexSource::ControlsBackdrop,
             UiInstance {
                 rect: [rect.left, rect.top, rect.width(), rect.height()],
-                color: [card_tint[0], card_tint[1], card_tint[2], frost_strength],
+                color: [bg_rgb_srgb[0], bg_rgb_srgb[1], bg_rgb_srgb[2], bg_a],
                 border_color: border_rgba_lin,
                 params: [
                     radius,
@@ -2042,26 +2156,6 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        // 3. 3-bar accent equalizer glyph in top-left corner (3px bars, 2px gap, heights 0.59/0.92/0.99 of 12px).
-        let eq_col = if state.is_playing { main_accent } else { eq_muted };
-        let eq_h_full = layout.eq_area.height();
-        let eq_heights = [eq_h_full * 0.59, eq_h_full * 0.92, eq_h_full * 0.99];
-        let bar_w = 3.0 * ui_scale;
-        let bar_gap = 2.0 * ui_scale;
-        for (idx, h) in eq_heights.iter().enumerate() {
-            let x = layout.eq_area.left + idx as f32 * (bar_w + bar_gap);
-            let y = layout.eq_area.bottom - *h;
-            ui_draws.push((
-                UiTexSource::Dummy,
-                UiInstance {
-                    rect: [x, y, bar_w, *h],
-                    color: [eq_col[0], eq_col[1], eq_col[2], 1.0],
-                    border_color: [0.0; 4],
-                    params: [1.5 * ui_scale, 0.0, 0.0, 0.0],
-                },
-            ));
-        }
-
         let (eyebrow_text, display_title, display_artist) = format_playback_labels(
             state.track_title,
             state.track_artist,
@@ -2069,149 +2163,291 @@ impl VisualizerSceneRenderer {
             state.is_playing,
         );
 
-        let eyebrow_slot = format!("{}:eyebrow", widget.id);
-        self.ensure_label_bind_group(
-            &eyebrow_slot,
-            &eyebrow_text,
-            LabelSpec {
-                width: layout.eyebrow_area.width() as u32,
-                height: layout.eyebrow_area.height() as u32,
-                font_size: 11.0 * ui_scale,
-                weight: 600,
-                letter_spacing_em: 0.08,
-                line_height_mult: 1.15,
-                monospace: false,
-                single_line: true,
-                color_rgba: secondary_rgba,
-                align: TextAlign::Left,
-            },
-        );
-        ui_draws.push((
-            UiTexSource::Label(eyebrow_slot),
-            UiInstance {
-                rect: [
-                    layout.eyebrow_area.left,
-                    layout.eyebrow_area.top,
-                    layout.eyebrow_area.width(),
-                    layout.eyebrow_area.height(),
-                ],
-                color: [1.0, 1.0, 1.0, 1.0],
-                border_color: [0.0; 4],
-                params: [0.0, 0.0, 1.0, 0.0],
-            },
-        ));
+        if layout.compact {
+            let title_span = layout.title_area.right - layout.title_area.left;
+            if title_span >= 36.0 * ui_scale {
+                let title_font =
+                    (rect.height() * 0.29).clamp(13.0 * ui_scale, 18.0 * ui_scale);
+                let artist_font = (title_font * 0.88).clamp(12.0 * ui_scale, 16.0 * ui_scale);
+                let measured_title = self
+                    .text_rasterizer
+                    .measure_single_line_width(&display_title, title_font, 700, -0.01)
+                    .ceil()
+                    + 2.0 * ui_scale;
+                let title_w = measured_title.min(title_span).max(4.0);
+                let title_h = layout.title_area.height();
 
-        let height_fit = (rect.height() / (118.0 * ui_scale)).clamp(0.75, 1.0);
-        let title_font = (26.0 * ui_scale * height_fit).clamp(16.0 * ui_scale, 28.0 * ui_scale);
-        let title_slot = format!("{}:track_title", widget.id);
-        self.ensure_label_bind_group(
-            &title_slot,
-            &display_title,
-            LabelSpec {
-                width: layout.title_area.width() as u32,
-                height: layout.title_area.height() as u32,
-                font_size: title_font,
-                weight: 700,
-                letter_spacing_em: -0.01,
-                line_height_mult: 1.10,
-                monospace: false,
-                single_line: true,
-                color_rgba: title_rgba,
-                align: TextAlign::Left,
-            },
-        );
-        ui_draws.push((
-            UiTexSource::Label(title_slot),
-            UiInstance {
-                rect: [
-                    layout.title_area.left,
-                    layout.title_area.top,
-                    layout.title_area.width(),
-                    layout.title_area.height(),
-                ],
-                color: [1.0, 1.0, 1.0, 1.0],
-                border_color: [0.0; 4],
-                params: [0.0, 0.0, 1.0, 0.0],
-            },
-        ));
+                let title_slot = format!("{}:track_title", widget.id);
+                self.ensure_label_bind_group(
+                    &title_slot,
+                    &display_title,
+                    LabelSpec {
+                        width: title_w.round() as u32,
+                        height: title_h.round() as u32,
+                        font_size: title_font,
+                        weight: 700,
+                        letter_spacing_em: -0.01,
+                        line_height_mult: 1.15,
+                        monospace: false,
+                        single_line: true,
+                        color_rgba: title_rgba,
+                        align: TextAlign::Left,
+                    },
+                );
+                ui_draws.push((
+                    UiTexSource::Label(title_slot),
+                    UiInstance {
+                        rect: [layout.title_area.left, layout.title_area.top, title_w, title_h],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        border_color: [0.0; 4],
+                        params: [0.0, 0.0, 1.0, 0.0],
+                    },
+                ));
 
-        let artist_slot = format!("{}:track_artist", widget.id);
-        self.ensure_label_bind_group(
-            &artist_slot,
-            &display_artist,
-            LabelSpec {
-                width: layout.artist_area.width() as u32,
-                height: layout.artist_area.height() as u32,
-                font_size: 14.0 * ui_scale,
-                weight: 400,
-                letter_spacing_em: 0.0,
-                line_height_mult: 1.25,
-                monospace: false,
-                single_line: true,
-                color_rgba: secondary_rgba,
-                align: TextAlign::Left,
-            },
-        );
-        ui_draws.push((
-            UiTexSource::Label(artist_slot),
-            UiInstance {
-                rect: [
-                    layout.artist_area.left,
-                    layout.artist_area.top,
-                    layout.artist_area.width(),
-                    layout.artist_area.height(),
-                ],
-                color: [1.0, 1.0, 1.0, 1.0],
-                border_color: [0.0; 4],
-                params: [0.0, 0.0, 1.0, 0.0],
-            },
-        ));
+                let artist_left = layout.title_area.left + title_w + 8.0 * ui_scale;
+                let artist_span = layout.title_area.right - artist_left;
+                if artist_span >= 42.0 * ui_scale {
+                    let artist_slot = format!("{}:track_artist", widget.id);
+                    let artist_h = artist_font * 1.25;
+                    let artist_top =
+                        layout.title_area.top + (title_font - artist_font) * 0.55;
+                    self.ensure_label_bind_group(
+                        &artist_slot,
+                        &display_artist,
+                        LabelSpec {
+                            width: artist_span.round() as u32,
+                            height: artist_h.round() as u32,
+                            font_size: artist_font,
+                            weight: 400,
+                            letter_spacing_em: 0.0,
+                            line_height_mult: 1.2,
+                            monospace: false,
+                            single_line: true,
+                            color_rgba: secondary_rgba,
+                            align: TextAlign::Left,
+                        },
+                    );
+                    ui_draws.push((
+                        UiTexSource::Label(artist_slot),
+                        UiInstance {
+                            rect: [artist_left, artist_top, artist_span, artist_h],
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            border_color: [0.0; 4],
+                            params: [0.0, 0.0, 1.0, 0.0],
+                        },
+                    ));
+                }
+            }
 
-        if widget.style.show_timer {
-            let timer_slot = format!("{}:timer", widget.id);
+            let timer_span = layout.timer_area.right - layout.timer_area.left;
+            if widget.style.show_timer && timer_span >= 48.0 * ui_scale {
+                let timer_slot = format!("{}:timer", widget.id);
+                self.ensure_label_bind_group(
+                    &timer_slot,
+                    state.timer_text,
+                    LabelSpec {
+                        width: timer_span.round() as u32,
+                        height: layout.timer_area.height().round() as u32,
+                        font_size: 12.0 * ui_scale,
+                        weight: 400,
+                        letter_spacing_em: 0.0,
+                        line_height_mult: 1.15,
+                        monospace: false,
+                        single_line: true,
+                        color_rgba: secondary_rgba,
+                        align: TextAlign::Right,
+                    },
+                );
+                ui_draws.push((
+                    UiTexSource::Label(timer_slot),
+                    UiInstance {
+                        rect: [
+                            layout.timer_area.left,
+                            layout.timer_area.top,
+                            timer_span,
+                            layout.timer_area.height(),
+                        ],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        border_color: [0.0; 4],
+                        params: [0.0, 0.0, 1.0, 0.0],
+                    },
+                ));
+            }
+        } else {
+            // 3. 3-bar accent equalizer glyph in top-left corner (3px bars, 2px gap, heights 0.59/0.92/0.99 of 12px).
+            let eq_col = if state.is_playing {
+                main_accent
+            } else {
+                eq_muted
+            };
+            let eq_h_full = layout.eq_area.height();
+            let eq_heights = [eq_h_full * 0.59, eq_h_full * 0.92, eq_h_full * 0.99];
+            let bar_w = 3.0 * ui_scale;
+            let bar_gap = 2.0 * ui_scale;
+            for (idx, h) in eq_heights.iter().enumerate() {
+                let x = layout.eq_area.left + idx as f32 * (bar_w + bar_gap);
+                let y = layout.eq_area.bottom - *h;
+                ui_draws.push((
+                    UiTexSource::Dummy,
+                    UiInstance {
+                        rect: [x, y, bar_w, *h],
+                        color: [eq_col[0], eq_col[1], eq_col[2], 1.0],
+                        border_color: [0.0; 4],
+                        params: [1.5 * ui_scale, 0.0, 0.0, 0.0],
+                    },
+                ));
+            }
+
+            let eyebrow_slot = format!("{}:eyebrow", widget.id);
             self.ensure_label_bind_group(
-                &timer_slot,
-                state.timer_text,
+                &eyebrow_slot,
+                &eyebrow_text,
                 LabelSpec {
-                    width: layout.timer_area.width() as u32,
-                    height: layout.timer_area.height() as u32,
-                    font_size: 12.0 * ui_scale,
-                    weight: 400,
-                    letter_spacing_em: 0.0,
+                    width: layout.eyebrow_area.width() as u32,
+                    height: layout.eyebrow_area.height() as u32,
+                    font_size: 11.0 * ui_scale,
+                    weight: 600,
+                    letter_spacing_em: 0.08,
                     line_height_mult: 1.15,
                     monospace: false,
                     single_line: true,
                     color_rgba: secondary_rgba,
-                    align: TextAlign::Right,
+                    align: TextAlign::Left,
                 },
             );
             ui_draws.push((
-                UiTexSource::Label(timer_slot),
+                UiTexSource::Label(eyebrow_slot),
                 UiInstance {
                     rect: [
-                        layout.timer_area.left,
-                        layout.timer_area.top,
-                        layout.timer_area.width(),
-                        layout.timer_area.height(),
+                        layout.eyebrow_area.left,
+                        layout.eyebrow_area.top,
+                        layout.eyebrow_area.width(),
+                        layout.eyebrow_area.height(),
                     ],
                     color: [1.0, 1.0, 1.0, 1.0],
                     border_color: [0.0; 4],
                     params: [0.0, 0.0, 1.0, 0.0],
                 },
             ));
+
+            let height_fit = (rect.height() / (118.0 * ui_scale)).clamp(0.75, 1.0);
+            let title_font =
+                (26.0 * ui_scale * height_fit).clamp(16.0 * ui_scale, 28.0 * ui_scale);
+            let title_slot = format!("{}:track_title", widget.id);
+            self.ensure_label_bind_group(
+                &title_slot,
+                &display_title,
+                LabelSpec {
+                    width: layout.title_area.width() as u32,
+                    height: layout.title_area.height() as u32,
+                    font_size: title_font,
+                    weight: 700,
+                    letter_spacing_em: -0.01,
+                    line_height_mult: 1.10,
+                    monospace: false,
+                    single_line: true,
+                    color_rgba: title_rgba,
+                    align: TextAlign::Left,
+                },
+            );
+            ui_draws.push((
+                UiTexSource::Label(title_slot),
+                UiInstance {
+                    rect: [
+                        layout.title_area.left,
+                        layout.title_area.top,
+                        layout.title_area.width(),
+                        layout.title_area.height(),
+                    ],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    params: [0.0, 0.0, 1.0, 0.0],
+                },
+            ));
+
+            let artist_slot = format!("{}:track_artist", widget.id);
+            self.ensure_label_bind_group(
+                &artist_slot,
+                &display_artist,
+                LabelSpec {
+                    width: layout.artist_area.width() as u32,
+                    height: layout.artist_area.height() as u32,
+                    font_size: 14.0 * ui_scale,
+                    weight: 400,
+                    letter_spacing_em: 0.0,
+                    line_height_mult: 1.25,
+                    monospace: false,
+                    single_line: true,
+                    color_rgba: secondary_rgba,
+                    align: TextAlign::Left,
+                },
+            );
+            ui_draws.push((
+                UiTexSource::Label(artist_slot),
+                UiInstance {
+                    rect: [
+                        layout.artist_area.left,
+                        layout.artist_area.top,
+                        layout.artist_area.width(),
+                        layout.artist_area.height(),
+                    ],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    params: [0.0, 0.0, 1.0, 0.0],
+                },
+            ));
+
+            if widget.style.show_timer {
+                let timer_slot = format!("{}:timer", widget.id);
+                self.ensure_label_bind_group(
+                    &timer_slot,
+                    state.timer_text,
+                    LabelSpec {
+                        width: layout.timer_area.width() as u32,
+                        height: layout.timer_area.height() as u32,
+                        font_size: 12.0 * ui_scale,
+                        weight: 400,
+                        letter_spacing_em: 0.0,
+                        line_height_mult: 1.15,
+                        monospace: false,
+                        single_line: true,
+                        color_rgba: secondary_rgba,
+                        align: TextAlign::Right,
+                    },
+                );
+                ui_draws.push((
+                    UiTexSource::Label(timer_slot),
+                    UiInstance {
+                        rect: [
+                            layout.timer_area.left,
+                            layout.timer_area.top,
+                            layout.timer_area.width(),
+                            layout.timer_area.height(),
+                        ],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        border_color: [0.0; 4],
+                        params: [0.0, 0.0, 1.0, 0.0],
+                    },
+                ));
+            }
         }
 
         let seek_hover = state.hovered_control == Some(ControlButton::SeekBar);
         let mut progress_px = 0;
         if widget.style.show_progress_bar {
             let pb = layout.progress_bar;
+            let pb_radius = if layout.compact {
+                1.5 * ui_scale
+            } else {
+                2.0 * ui_scale
+            };
             ui_draws.push((
                 UiTexSource::Dummy,
                 UiInstance {
                     rect: [pb.left, pb.top, pb.width(), pb.height()],
                     color: track_rgba,
                     border_color: [0.0; 4],
-                    params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
+                    params: [pb_radius, 0.0, 0.0, 0.0],
                 },
             ));
             let progress = if state.duration_ms > 0 {
@@ -2219,7 +2455,7 @@ impl VisualizerSceneRenderer {
             } else {
                 0.0
             };
-            let fill_w = (pb.width() * progress).max(6.0 * ui_scale);
+            let fill_w = (pb.width() * progress).max(6.0 * ui_scale).min(pb.width());
             progress_px = fill_w.round() as i32;
             ui_draws.push((
                 UiTexSource::Dummy,
@@ -2227,7 +2463,7 @@ impl VisualizerSceneRenderer {
                     rect: [pb.left, pb.top, fill_w, pb.height()],
                     color: [main_accent[0], main_accent[1], main_accent[2], 1.0],
                     border_color: [0.0; 4],
-                    params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
+                    params: [pb_radius, 0.0, 0.0, 0.0],
                 },
             ));
 
@@ -2242,7 +2478,12 @@ impl VisualizerSceneRenderer {
                             dot_d,
                             dot_d,
                         ],
-                        color: [main_accent_hover[0], main_accent_hover[1], main_accent_hover[2], 1.0],
+                        color: [
+                            main_accent_hover[0],
+                            main_accent_hover[1],
+                            main_accent_hover[2],
+                            1.0,
+                        ],
                         border_color: [1.0, 1.0, 1.0, 0.9],
                         params: [dot_d * 0.5, 1.0 * ui_scale, 0.0, 0.0],
                     },
@@ -2254,7 +2495,18 @@ impl VisualizerSceneRenderer {
         let play_hover = state.hovered_control == Some(ControlButton::PlayPause);
         let next_hover = state.hovered_control == Some(ControlButton::Next);
 
-        // Previous icon button (44x44 hit circle, 20x20 resvg SVG glyph).
+        let small_icon = if layout.compact {
+            (layout.prev_btn.width() * 0.52).clamp(12.0 * ui_scale, 19.0 * ui_scale)
+        } else {
+            20.0 * ui_scale
+        };
+        let play_icon = if layout.compact {
+            (layout.play_btn.width() * 0.48).clamp(13.0 * ui_scale, 20.0 * ui_scale)
+        } else {
+            22.0 * ui_scale
+        };
+
+        // Previous icon button.
         if prev_hover {
             ui_draws.push((
                 UiTexSource::Dummy,
@@ -2271,7 +2523,6 @@ impl VisualizerSceneRenderer {
                 },
             ));
         }
-        let small_icon = 20.0 * ui_scale;
         ui_draws.push((
             UiTexSource::IconPrev,
             UiInstance {
@@ -2288,13 +2539,17 @@ impl VisualizerSceneRenderer {
         ));
 
         // Play/Pause shadow colored by main accent.
-        let play_spread = 14.0 * ui_scale;
+        let play_spread = if layout.compact {
+            10.0 * ui_scale
+        } else {
+            14.0 * ui_scale
+        };
         ui_draws.push((
             UiTexSource::Dummy,
             UiInstance {
                 rect: [
                     layout.play_btn.left - play_spread,
-                    layout.play_btn.top - play_spread + 6.0 * ui_scale,
+                    layout.play_btn.top - play_spread + (if layout.compact { 4.0 } else { 6.0 }) * ui_scale,
                     layout.play_btn.width() + play_spread * 2.0,
                     layout.play_btn.height() + play_spread * 2.0,
                 ],
@@ -2309,7 +2564,7 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        // 52x52 accent circle + 22x22 contrast resvg Play/Pause SVG glyph.
+        // Play/Pause circle + contrast SVG glyph.
         let play_fill = if play_hover {
             main_accent_hover
         } else {
@@ -2329,7 +2584,6 @@ impl VisualizerSceneRenderer {
                 params: [layout.play_btn.width() * 0.5, 0.0, 0.0, 0.0],
             },
         ));
-        let play_icon = 22.0 * ui_scale;
         ui_draws.push((
             if state.is_playing {
                 UiTexSource::IconPause
@@ -2349,7 +2603,7 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        // Next icon button (44x44 hit circle, 20x20 resvg SVG glyph).
+        // Next icon button.
         if next_hover {
             ui_draws.push((
                 UiTexSource::Dummy,
@@ -2381,7 +2635,7 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        (progress_px, is_dark, main_accent_bits)
+        (progress_px, effective_dark, main_accent_bits, bg_rgba_bits)
     }
 
     fn prepare_clock(
@@ -3593,15 +3847,16 @@ impl VisualizerSceneRenderer {
                     }
                 }
                 WidgetKind::PlaybackControls => {
-                    let (progress_px, is_dark, main_accent_bits) = self.prepare_playback_controls(
-                        widget,
-                        local_rect,
-                        local_ui_scale,
-                        state,
-                        accent,
-                        accent_hi,
-                        &mut ui_draws,
-                    );
+                    let (progress_px, is_dark, main_accent_bits, bg_rgba_bits) = self
+                        .prepare_playback_controls(
+                            widget,
+                            local_rect,
+                            local_ui_scale,
+                            state,
+                            accent,
+                            accent_hi,
+                            &mut ui_draws,
+                        );
                     WidgetDirtySignature::PlaybackControls {
                         title: state.track_title.to_string(),
                         artist: state.track_artist.to_string(),
@@ -3612,7 +3867,7 @@ impl VisualizerSceneRenderer {
                         hovered_control: state.hovered_control,
                         show_timer: widget.style.show_timer,
                         show_progress_bar: widget.style.show_progress_bar,
-                        glass_bits: widget.style.glass_opacity.to_bits(),
+                        bg_rgba_bits,
                         is_dark,
                         main_accent_bits,
                         backdrop_mode: self.controls_backdrop_mode as u8,
@@ -4236,6 +4491,7 @@ mod tests {
             bottom: 930.0,
         };
         let layout = controls_layout(rect);
+        assert!(!layout.compact);
         assert!(layout.eyebrow_area.width() > 60.0);
 
         assert_eq!(
@@ -4257,5 +4513,53 @@ mod tests {
             layout.progress_bar.center_y(),
         );
         assert!(matches!(seek_hit, Some((ControlButton::SeekBar, r)) if (r - 0.5).abs() < 0.02));
+    }
+
+    #[test]
+    fn controls_layout_switches_to_compact_pill_when_small() {
+        let pill = PixelRect {
+            left: 40.0,
+            top: 40.0,
+            right: 520.0,
+            bottom: 98.0,
+        };
+        let layout = controls_layout(pill);
+        assert!(layout.compact);
+        assert!(layout.prev_btn.right < layout.play_btn.left);
+        assert!(layout.play_btn.right < layout.next_btn.left);
+        assert!(layout.next_btn.right < layout.title_area.left);
+        assert!(layout.title_area.right < layout.timer_area.left);
+        assert!(layout.progress_bar.left > pill.left && layout.progress_bar.right < pill.right);
+
+        assert_eq!(
+            hit_test_controls(pill, layout.prev_btn.center_x(), layout.prev_btn.center_y()),
+            Some((ControlButton::Previous, 0.0))
+        );
+        assert_eq!(
+            hit_test_controls(pill, layout.play_btn.center_x(), layout.play_btn.center_y()),
+            Some((ControlButton::PlayPause, 0.0))
+        );
+        assert_eq!(
+            hit_test_controls(pill, layout.next_btn.center_x(), layout.next_btn.center_y()),
+            Some((ControlButton::Next, 0.0))
+        );
+        let seek_hit = hit_test_controls(
+            pill,
+            layout.progress_bar.center_x(),
+            layout.progress_bar.center_y(),
+        );
+        assert!(matches!(seek_hit, Some((ControlButton::SeekBar, r)) if (r - 0.5).abs() < 0.02));
+
+        // Even at tiny 180x52 dimensions, buttons stay strictly inside bounds without overflowing.
+        let tiny = PixelRect {
+            left: 0.0,
+            top: 0.0,
+            right: 180.0,
+            bottom: 52.0,
+        };
+        let tiny_layout = controls_layout(tiny);
+        assert!(tiny_layout.compact);
+        assert!(tiny_layout.next_btn.right < tiny.right);
+        assert!(tiny_layout.timer_area.right == tiny_layout.timer_area.left);
     }
 }
