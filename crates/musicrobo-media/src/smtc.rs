@@ -150,15 +150,34 @@ pub fn read_session_thumbnail_bytes(app_id: Option<&str>) -> Result<Option<Vec<u
     Ok(Some(bytes))
 }
 
-/// Dispatches a playback control command (`TogglePlayPause`, `Next`, `Previous`, `SeekMs`)
-/// to the target (or current) SMTC session.
-pub fn send_media_command(app_id: Option<&str>, command: MediaCommand) -> Result<bool, String> {
-    let Some(session) = find_session(app_id)? else {
-        return Ok(false);
-    };
+fn try_dispatch_to_session(
+    session: &GlobalSystemMediaTransportControlsSession,
+    command: MediaCommand,
+) -> Result<bool, String> {
+    if command == MediaCommand::TogglePlayPause {
+        if let Ok(op) = session.TryTogglePlayPauseAsync()
+            && matches!(op.join(), Ok(true))
+        {
+            return Ok(true);
+        }
+        let is_playing = session
+            .GetPlaybackInfo()
+            .ok()
+            .and_then(|p| p.PlaybackStatus().ok())
+            == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+        let fallback_op = if is_playing {
+            session.TryPauseAsync()
+        } else {
+            session.TryPlayAsync()
+        }
+        .map_err(|e| format!("SMTC fallback {command:?} failed: {e}"))?;
+        return fallback_op
+            .join()
+            .map_err(|e| format!("SMTC fallback {command:?} await failed: {e}"));
+    }
 
     let op = match command {
-        MediaCommand::TogglePlayPause => session.TryTogglePlayPauseAsync(),
+        MediaCommand::TogglePlayPause => unreachable!(),
         MediaCommand::Next => session.TrySkipNextAsync(),
         MediaCommand::Previous => session.TrySkipPreviousAsync(),
         MediaCommand::SeekMs(ms) => {
@@ -170,6 +189,25 @@ pub fn send_media_command(app_id: Option<&str>, command: MediaCommand) -> Result
 
     op.join()
         .map_err(|e| format!("SMTC command {command:?} await failed: {e}"))
+}
+
+/// Dispatches a playback control command (`TogglePlayPause`, `Next`, `Previous`, `SeekMs`)
+/// to the target SMTC session, falling back to `GetCurrentSession()` if needed.
+pub fn send_media_command(app_id: Option<&str>, command: MediaCommand) -> Result<bool, String> {
+    let manager = get_manager()?;
+    if let Some(session) = find_session(app_id)?
+        && let Ok(true) = try_dispatch_to_session(&session, command)
+    {
+        return Ok(true);
+    }
+
+    if app_id.is_some()
+        && let Ok(current) = manager.GetCurrentSession()
+    {
+        return try_dispatch_to_session(&current, command);
+    }
+
+    Ok(false)
 }
 
 fn read_session(

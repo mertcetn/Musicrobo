@@ -1,4 +1,14 @@
-use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
+use cosmic_text::{
+    Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
+};
+
+/// Horizontal alignment for rasterized UI labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
 
 /// CPU-cached `cosmic-text` rasterizer producing premultiplied RGBA8 label textures.
 pub struct TextRasterizer {
@@ -19,8 +29,10 @@ pub struct LabelSpec {
     pub height: u32,
     pub font_size: f32,
     pub bold: bool,
+    pub monospace: bool,
+    pub single_line: bool,
     pub color_rgba: [u8; 4],
-    pub centered: bool,
+    pub align: TextAlign,
 }
 
 impl TextRasterizer {
@@ -45,14 +57,22 @@ impl TextRasterizer {
         {
             let mut borrowed = buffer.borrow_with(&mut self.font_system);
             borrowed.set_size(Some(w as f32), Some(h as f32));
-            let mut attrs = Attrs::new().family(Family::SansSerif);
+            if spec.single_line {
+                borrowed.set_wrap(Wrap::None);
+            }
+            let family = if spec.monospace {
+                Family::Monospace
+            } else {
+                Family::SansSerif
+            };
+            let mut attrs = Attrs::new().family(family);
             if spec.bold {
                 attrs = attrs.weight(Weight::SEMIBOLD);
             }
-            let align = if spec.centered {
-                Some(Align::Center)
-            } else {
-                Some(Align::Left)
+            let align = match spec.align {
+                TextAlign::Left => Some(Align::Left),
+                TextAlign::Center => Some(Align::Center),
+                TextAlign::Right => Some(Align::Right),
             };
             borrowed.set_text(text, &attrs, Shaping::Advanced, align);
             borrowed.shape_until_scroll(true);
@@ -64,37 +84,42 @@ impl TextRasterizer {
             spec.color_rgba[2],
             spec.color_rgba[3],
         );
-        buffer.draw(&mut self.font_system, &mut self.swash_cache, text_color, |x, y, rw, rh, c| {
-            let ca = c.a();
-            if ca == 0 || rw == 0 || rh == 0 {
-                return;
-            }
-            // Premultiply RGB by alpha for direct GPU blending.
-            let a_norm = ca as f32 / 255.0;
-            let pr = ((c.r() as f32) * a_norm).round().clamp(0.0, 255.0) as u8;
-            let pg = ((c.g() as f32) * a_norm).round().clamp(0.0, 255.0) as u8;
-            let pb = ((c.b() as f32) * a_norm).round().clamp(0.0, 255.0) as u8;
-
-            for dy in 0..rh as i32 {
-                let py = y + dy;
-                if py < 0 || py >= h as i32 {
-                    continue;
+        buffer.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            text_color,
+            |x, y, rw, rh, c| {
+                let ca = c.a();
+                if ca == 0 || rw == 0 || rh == 0 {
+                    return;
                 }
-                for dx in 0..rw as i32 {
-                    let px = x + dx;
-                    if px < 0 || px >= w as i32 {
+                // Premultiply RGB by alpha for direct GPU blending.
+                let a_norm = ca as f32 / 255.0;
+                let pr = ((c.r() as f32) * a_norm).round().clamp(0.0, 255.0) as u8;
+                let pg = ((c.g() as f32) * a_norm).round().clamp(0.0, 255.0) as u8;
+                let pb = ((c.b() as f32) * a_norm).round().clamp(0.0, 255.0) as u8;
+
+                for dy in 0..rh as i32 {
+                    let py = y + dy;
+                    if py < 0 || py >= h as i32 {
                         continue;
                     }
-                    let idx = ((py as usize) * w + (px as usize)) * 4;
-                    // Porter-Duff source-over premultiplied blend for overlapping glyphs.
-                    let inv_a = 1.0 - a_norm;
-                    pixels[idx] = pr.saturating_add((pixels[idx] as f32 * inv_a) as u8);
-                    pixels[idx + 1] = pg.saturating_add((pixels[idx + 1] as f32 * inv_a) as u8);
-                    pixels[idx + 2] = pb.saturating_add((pixels[idx + 2] as f32 * inv_a) as u8);
-                    pixels[idx + 3] = ca.saturating_add((pixels[idx + 3] as f32 * inv_a) as u8);
+                    for dx in 0..rw as i32 {
+                        let px = x + dx;
+                        if px < 0 || px >= w as i32 {
+                            continue;
+                        }
+                        let idx = ((py as usize) * w + (px as usize)) * 4;
+                        // Porter-Duff source-over premultiplied blend for overlapping glyphs.
+                        let inv_a = 1.0 - a_norm;
+                        pixels[idx] = pr.saturating_add((pixels[idx] as f32 * inv_a) as u8);
+                        pixels[idx + 1] = pg.saturating_add((pixels[idx + 1] as f32 * inv_a) as u8);
+                        pixels[idx + 2] = pb.saturating_add((pixels[idx + 2] as f32 * inv_a) as u8);
+                        pixels[idx + 3] = ca.saturating_add((pixels[idx + 3] as f32 * inv_a) as u8);
+                    }
                 }
-            }
-        });
+            },
+        );
 
         pixels
     }

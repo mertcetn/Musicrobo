@@ -11,17 +11,22 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_LBUTTON, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GW_HWNDPREV,
-    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
-    IsWindowVisible, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_LAYERED,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GW_HWNDPREV,
+    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1021,6 +1026,141 @@ pub fn local_clock_hhmm() -> String {
 /// Checks whether a window's extended style includes `WS_EX_NOREDIRECTIONBITMAP`.
 pub fn has_no_redirection_bitmap(ex_style: u32) -> bool {
     (ex_style & WS_EX_NOREDIRECTIONBITMAP.0) != 0
+}
+
+/// Closes top-level windows belonging to any running process matching `process_name` (e.g. `"musicrobo-studio.exe"`).
+pub fn close_windows_for_process_name(process_name: &str) -> u32 {
+    use std::collections::HashSet;
+
+    let Ok(matches) = find_pids_by_name(process_name) else {
+        return 0;
+    };
+    if matches.is_empty() {
+        return 0;
+    }
+
+    struct CloseSearch {
+        pids: HashSet<u32>,
+        closed: u32,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut CloseSearch) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if state.pids.contains(&pid)
+            && unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+        {
+            state.closed += 1;
+        }
+        BOOL(1)
+    }
+
+    let mut search = CloseSearch {
+        pids: matches.into_iter().map(|(pid, _)| pid).collect(),
+        closed: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut search as *mut CloseSearch as isize),
+        );
+    }
+    search.closed
+}
+
+/// Returns current screen-space mouse cursor coordinates.
+pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some((pt.x, pt.y))
+}
+
+/// Returns `true` while the primary left mouse button is physically pressed.
+pub fn is_left_mouse_down() -> bool {
+    let state = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16;
+    (state & 0x8000) != 0
+}
+
+/// Returns `true` when `(screen_x, screen_y)` points to an unobstructed desktop surface
+/// (the overlay window itself, `SysListView32`, `SHELLDLL_DefView`, `WorkerW`, or `Progman`)
+/// rather than a foreground application window or taskbar.
+pub fn is_desktop_clickable_at(screen_x: i32, screen_y: i32, overlay_hwnd: isize) -> bool {
+    unsafe {
+        let pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.0.is_null() {
+            return false;
+        }
+        if hwnd == isize_to_hwnd(overlay_hwnd) {
+            return true;
+        }
+        let class = get_class_name(hwnd);
+        if matches!(
+            class.as_str(),
+            "SysListView32" | "SHELLDLL_DefView" | "WorkerW" | "Progman"
+        ) {
+            return true;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if !root.0.is_null() {
+            if root == isize_to_hwnd(overlay_hwnd) {
+                return true;
+            }
+            let root_class = get_class_name(root);
+            return matches!(root_class.as_str(), "WorkerW" | "Progman");
+        }
+        false
+    }
+}
+
+/// Hardware media key fallback when SMTC `Try*Async` rejects a browser or desktop player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKeyFallback {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+/// Sends a global extended media key press + release via `SendInput`.
+pub fn send_media_key_fallback(key: MediaKeyFallback) {
+    let vk: VIRTUAL_KEY = match key {
+        MediaKeyFallback::PlayPause => VK_MEDIA_PLAY_PAUSE,
+        MediaKeyFallback::Next => VK_MEDIA_NEXT_TRACK,
+        MediaKeyFallback::Previous => VK_MEDIA_PREV_TRACK,
+    };
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_EXTENDEDKEY,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
 }
 
 #[cfg(test)]

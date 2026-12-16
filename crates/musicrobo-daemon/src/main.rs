@@ -1,8 +1,8 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource, SpectrumSnapshot};
 use musicrobo_core::{
-    AudioSourcePreference, DragHandle, PixelRect, SnapGuides, WidgetKind, WidgetProfile,
-    apply_drag_and_snap, default_profile_path, hit_test_widgets, load_or_create_profile,
-    save_profile,
+    AudioSourcePreference, DragHandle, NormalizedRect, PixelRect, SnapGuides, WidgetKind,
+    WidgetProfile, apply_drag_and_snap, default_profile_path, hit_test_widgets,
+    load_or_create_profile, save_profile,
 };
 use musicrobo_lyrics::lrclib::SidecarForcedAligner;
 use musicrobo_lyrics::{LyricsTrack, default_lyrics_cache_dir, fetch_lyrics_for_track};
@@ -11,9 +11,11 @@ use musicrobo_media::{
     query_current_smtc_session, read_session_thumbnail_bytes, send_media_command,
 };
 use musicrobo_platform::{
-    DesktopAttachment, TrayCommand, TrayHandle, attach_behind_desktop_icons_on_monitor,
+    DesktopAttachment, MediaKeyFallback, TrayCommand, TrayHandle,
+    attach_behind_desktop_icons_on_monitor, close_windows_for_process_name, cursor_screen_pos,
     ensure_z_order_above_wallpaper, enumerate_display_monitors, find_pids_by_name,
-    is_desktop_monitor_occluded, local_clock_hhmm, reposition_desktop_overlay_rect, set_edit_mode,
+    is_desktop_clickable_at, is_desktop_monitor_occluded, is_left_mouse_down, local_clock_hhmm,
+    reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
 };
 use musicrobo_render::{
     ControlButton, SceneRenderState, VisualizerSceneRenderer, hit_test_controls,
@@ -36,6 +38,16 @@ use winit::window::{Window, WindowAttributes, WindowId};
 enum DaemonEvent {
     Tray(TrayCommand),
     MediaUpdated,
+    DesktopControlHover(Option<ControlButton>),
+}
+
+#[derive(Default, Clone, PartialEq)]
+struct DesktopInteractTarget {
+    monitor_origin: (i32, i32),
+    surface_size: (u32, u32),
+    overlay_hwnd: isize,
+    controls_bounds: Option<NormalizedRect>,
+    active: bool,
 }
 
 #[derive(Default)]
@@ -155,6 +167,7 @@ fn main() {
     .expect("Failed to start Win32 system tray");
 
     let shared = Arc::new(Mutex::new(SharedMediaState::default()));
+    let interact = Arc::new(Mutex::new(DesktopInteractTarget::default()));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerRequest>();
     let (lyrics_tx, lyrics_rx) = mpsc::channel::<LyricsLookupJob>();
@@ -170,12 +183,20 @@ fn main() {
         .expect("Failed to spawn lyrics worker");
 
     let worker_shared = Arc::clone(&shared);
+    let worker_interact = Arc::clone(&interact);
     let worker_stop = Arc::clone(&stop_flag);
     let worker_proxy = proxy.clone();
     let worker_handle = thread::Builder::new()
         .name("musicrobo-media-audio".to_string())
         .spawn(move || {
-            media_audio_worker(worker_shared, worker_stop, cmd_rx, lyrics_tx, worker_proxy);
+            media_audio_worker(
+                worker_shared,
+                worker_interact,
+                worker_stop,
+                cmd_rx,
+                lyrics_tx,
+                worker_proxy,
+            );
         })
         .expect("Failed to spawn media/audio worker");
 
@@ -193,6 +214,7 @@ fn main() {
         profile_modified,
         last_profile_check: Instant::now(),
         shared,
+        interact,
         cmd_tx,
         window: None,
         attachment: None,
@@ -279,8 +301,21 @@ fn lyrics_worker(
     }
 }
 
+fn dispatch_media_command(active_app: Option<&str>, cmd: MediaCommand) {
+    let ok = send_media_command(active_app, cmd).unwrap_or(false);
+    if !ok {
+        match cmd {
+            MediaCommand::TogglePlayPause => send_media_key_fallback(MediaKeyFallback::PlayPause),
+            MediaCommand::Next => send_media_key_fallback(MediaKeyFallback::Next),
+            MediaCommand::Previous => send_media_key_fallback(MediaKeyFallback::Previous),
+            MediaCommand::SeekMs(_) => {}
+        }
+    }
+}
+
 fn media_audio_worker(
     shared: Arc<Mutex<SharedMediaState>>,
+    interact: Arc<Mutex<DesktopInteractTarget>>,
     stop_flag: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<WorkerRequest>,
     lyrics_tx: mpsc::Sender<LyricsLookupJob>,
@@ -290,6 +325,8 @@ fn media_audio_worker(
     let mut audio_pref = AudioSourcePreference::AutoActiveSmtc;
     let mut last_track_key = String::new();
     let mut last_smtc_poll = Instant::now() - Duration::from_secs(1);
+    let mut prev_left_down = false;
+    let mut last_hover: Option<ControlButton> = None;
 
     // Start with default render loopback until an active SMTC process or preference binds.
     if let Ok(handle) = AudioCaptureHandle::start(CaptureSource::SystemDefaultRender) {
@@ -304,7 +341,7 @@ fn media_audio_worker(
                         .lock()
                         .ok()
                         .and_then(|s| s.session.as_ref().map(|sess| sess.app_id.clone()));
-                    let _ = send_media_command(active_app.as_deref(), cmd);
+                    dispatch_media_command(active_app.as_deref(), cmd);
                     last_smtc_poll = Instant::now() - Duration::from_secs(1);
                 }
                 WorkerRequest::SetAudioSource(pref) => {
@@ -315,6 +352,61 @@ fn media_audio_worker(
                 }
             }
         }
+
+        // Direct desktop interaction for PlaybackControls without requiring Edit Mode.
+        let target = interact.lock().map(|g| g.clone()).unwrap_or_default();
+        let left_down = is_left_mouse_down();
+        let mut next_hover: Option<ControlButton> = None;
+        if target.active
+            && target.overlay_hwnd != 0
+            && target.surface_size.0 > 0
+            && target.surface_size.1 > 0
+            && let Some(bounds) = target.controls_bounds
+            && let Some((sx, sy)) = cursor_screen_pos()
+        {
+            let px = (sx - target.monitor_origin.0) as f32;
+            let py = (sy - target.monitor_origin.1) as f32;
+            let rect = PixelRect::from_normalized(
+                bounds,
+                target.surface_size.0 as f32,
+                target.surface_size.1 as f32,
+            );
+            if rect.contains(px, py)
+                && is_desktop_clickable_at(sx, sy, target.overlay_hwnd)
+                && let Some((btn, seek_ratio)) = hit_test_controls(rect, px, py)
+            {
+                next_hover = Some(btn);
+                if left_down && !prev_left_down {
+                    let (active_app, dur_ms) = shared
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.session
+                                .as_ref()
+                                .map(|s| (Some(s.app_id.clone()), s.duration_ms))
+                        })
+                        .unwrap_or((None, 0));
+                    let cmd_opt = match btn {
+                        ControlButton::Previous => Some(MediaCommand::Previous),
+                        ControlButton::PlayPause => Some(MediaCommand::TogglePlayPause),
+                        ControlButton::Next => Some(MediaCommand::Next),
+                        ControlButton::SeekBar if dur_ms > 0 => {
+                            Some(MediaCommand::SeekMs((dur_ms as f32 * seek_ratio).round() as i64))
+                        }
+                        ControlButton::SeekBar => None,
+                    };
+                    if let Some(cmd) = cmd_opt {
+                        dispatch_media_command(active_app.as_deref(), cmd);
+                        last_smtc_poll = Instant::now() - Duration::from_secs(1);
+                    }
+                }
+            }
+        }
+        if next_hover != last_hover {
+            last_hover = next_hover;
+            let _ = proxy.send_event(DaemonEvent::DesktopControlHover(next_hover));
+        }
+        prev_left_down = left_down;
 
         if last_smtc_poll.elapsed() >= Duration::from_millis(250) {
             last_smtc_poll = Instant::now();
@@ -390,6 +482,7 @@ struct DaemonApp {
     profile_modified: Option<SystemTime>,
     last_profile_check: Instant,
     shared: Arc<Mutex<SharedMediaState>>,
+    interact: Arc<Mutex<DesktopInteractTarget>>,
     cmd_tx: mpsc::Sender<WorkerRequest>,
     window: Option<Arc<Window>>,
     attachment: Option<DesktopAttachment>,
@@ -431,8 +524,39 @@ impl DaemonApp {
             let _ = set_edit_mode(att, next);
         }
         self.sync_overlay_viewport(false);
+        self.sync_interact_target();
         if let Some(ref window) = self.window {
             window.request_redraw();
+        }
+    }
+
+    fn sync_interact_target(&self) {
+        let (monitor_origin, surface_size, overlay_hwnd) = self
+            .attachment
+            .as_ref()
+            .map(|a| {
+                (
+                    (a.monitor_rect.0, a.monitor_rect.1),
+                    (a.monitor_rect.2, a.monitor_rect.3),
+                    a.overlay_hwnd,
+                )
+            })
+            .unwrap_or(((0, 0), (0, 0), 0));
+        let controls_bounds = self
+            .profile
+            .widgets
+            .iter()
+            .find(|w| w.visible && w.kind == WidgetKind::PlaybackControls)
+            .map(|w| w.bounds);
+        let next = DesktopInteractTarget {
+            monitor_origin,
+            surface_size,
+            overlay_hwnd,
+            controls_bounds,
+            active: !self.edit_mode && !self.is_occluded,
+        };
+        if let Ok(mut guard) = self.interact.lock() {
+            *guard = next;
         }
     }
 
@@ -452,6 +576,7 @@ impl DaemonApp {
         {
             renderer.resize(w, h);
         }
+        self.sync_interact_target();
     }
 
     fn persist_profile(&mut self) {
@@ -482,6 +607,7 @@ impl DaemonApp {
                 }
                 self.profile = reloaded;
                 self.sync_overlay_viewport(monitor_changed);
+                self.sync_interact_target();
                 if let Some(ref window) = self.window {
                     window.request_redraw();
                 }
@@ -648,6 +774,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         self.attachment = Some(attachment);
         self.renderer = Some(renderer);
         self.sync_overlay_viewport(false);
+        self.sync_interact_target();
 
         if needs_monitor_prompt && self.duration_secs == 0 {
             launch_studio_app(true);
@@ -679,6 +806,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     self.profile.target_monitor = prev_monitor;
                     self.persist_profile();
                     self.sync_overlay_viewport(false);
+                    self.sync_interact_target();
                     if self.profile.audio_source != prev_source {
                         let _ = self
                             .cmd_tx
@@ -690,6 +818,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 }
                 TrayCommand::Exit => {
                     self.persist_profile();
+                    let _ = close_windows_for_process_name("musicrobo-studio.exe");
                     event_loop.exit();
                 }
             },
@@ -708,6 +837,15 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     window.request_redraw();
                 }
             }
+            DaemonEvent::DesktopControlHover(hovered) => {
+                if !self.edit_mode && self.hovered_control != hovered {
+                    self.hovered_control = hovered;
+                    if let Some(ref window) = self.window {
+                        self.next_frame_at = Instant::now();
+                        window.request_redraw();
+                    }
+                }
+            }
         }
     }
 
@@ -718,7 +856,10 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                let _ = close_windows_for_process_name("musicrobo-studio.exe");
+                event_loop.exit();
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(new_size.width, new_size.height);
@@ -918,6 +1059,9 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     self.attachment.as_ref().map(|a| a.overlay_hwnd),
                 );
                 self.last_fullscreen_check = Instant::now();
+                if was_occluded != self.is_occluded {
+                    self.sync_interact_target();
+                }
             }
             if self.is_occluded {
                 self.next_frame_at = Instant::now() + Duration::from_millis(250);

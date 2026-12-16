@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use text::{LabelSpec, TextRasterizer};
+use text::{LabelSpec, TextAlign, TextRasterizer};
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
@@ -239,11 +239,13 @@ impl UiInstance {
 /// Interactive button regions inside a `PlaybackControls` widget.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlsLayout {
+    pub album_area: Option<PixelRect>,
     pub prev_btn: PixelRect,
     pub play_btn: PixelRect,
     pub next_btn: PixelRect,
     pub progress_bar: PixelRect,
     pub title_area: PixelRect,
+    pub artist_area: PixelRect,
     pub timer_area: PixelRect,
 }
 
@@ -262,66 +264,102 @@ pub fn controls_layout(rect: PixelRect) -> ControlsLayout {
 
 fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
     let s = scale.clamp(0.5, 1.0);
-    let pad_x = 18.0 * s;
-    let pad_y = 12.0 * s;
-    let inner_w = (rect.width() - pad_x * 2.0).max(120.0 * s);
-    let inner_h = (rect.height() - pad_y * 2.0).max(56.0 * s);
+    let pad = 12.0 * s;
+    let inner_w = (rect.width() - pad * 2.0).max(160.0 * s);
+    let inner_h = (rect.height() - pad * 2.0).max(56.0 * s);
 
-    let title_h = (inner_h * 0.34).clamp(18.0 * s, 28.0 * s);
-    let timer_w = (104.0 * s).min(inner_w * 0.36);
-
-    let title_area = PixelRect {
-        left: rect.left + pad_x,
-        top: rect.top + pad_y,
-        right: (rect.right - pad_x - timer_w - 8.0 * s).max(rect.left + pad_x + 40.0 * s),
-        bottom: rect.top + pad_y + title_h,
+    let album_area = if inner_w >= 260.0 * s {
+        let side = inner_h.clamp(44.0 * s, 72.0 * s);
+        let top = rect.top + (rect.height() - side) * 0.5;
+        Some(PixelRect {
+            left: rect.left + pad,
+            top,
+            right: rect.left + pad + side,
+            bottom: top + side,
+        })
+    } else {
+        None
     };
+
+    let content_left = album_area
+        .map(|a| a.right + 12.0 * s)
+        .unwrap_or(rect.left + pad);
+    let content_right = (rect.right - pad).max(content_left + 140.0 * s);
+
+    let bottom_row_h = 16.0 * s;
+    let bottom_row_top = (rect.bottom - pad - bottom_row_h).max(rect.top + pad + 36.0 * s);
+    let timer_w = (104.0 * s).min((content_right - content_left) * 0.34);
 
     let timer_area = PixelRect {
-        left: rect.right - pad_x - timer_w,
-        top: rect.top + pad_y,
-        right: rect.right - pad_x,
-        bottom: rect.top + pad_y + title_h,
+        left: content_right - timer_w,
+        top: bottom_row_top,
+        right: content_right,
+        bottom: bottom_row_top + bottom_row_h,
     };
 
-    let bar_top = title_area.bottom + 8.0 * s;
+    let pb_right = (timer_area.left - 12.0 * s).max(content_left + 48.0 * s);
+    let pb_cy = bottom_row_top + bottom_row_h * 0.5;
     let progress_bar = PixelRect {
-        left: rect.left + pad_x,
-        top: bar_top,
-        right: rect.right - pad_x,
-        bottom: bar_top + 6.0 * s,
+        left: content_left,
+        top: pb_cy - 2.0 * s,
+        right: pb_right,
+        bottom: pb_cy + 2.0 * s,
     };
 
-    let btn_y = (progress_bar.bottom + 10.0 * s + rect.bottom - pad_y) * 0.5;
-    let btn_r = 15.0 * s;
-    let cx = rect.center_x();
-    let spacing = 44.0 * s;
+    let top_row_top = rect.top + pad;
+    let top_row_bottom = (bottom_row_top - 8.0 * s).max(top_row_top + 36.0 * s);
+    let btn_cy = (top_row_top + top_row_bottom) * 0.5;
 
-    let prev_btn = PixelRect {
-        left: cx - spacing - btn_r,
-        top: btn_y - btn_r,
-        right: cx - spacing + btn_r,
-        bottom: btn_y + btn_r,
+    let small_size = 32.0 * s;
+    let play_size = 36.0 * s;
+    let gap = 8.0 * s;
+
+    let next_btn = PixelRect {
+        left: content_right - small_size,
+        top: btn_cy - small_size * 0.5,
+        right: content_right,
+        bottom: btn_cy + small_size * 0.5,
     };
     let play_btn = PixelRect {
-        left: cx - btn_r - 2.0 * s,
-        top: btn_y - btn_r - 2.0 * s,
-        right: cx + btn_r + 2.0 * s,
-        bottom: btn_y + btn_r + 2.0 * s,
+        left: next_btn.left - gap - play_size,
+        top: btn_cy - play_size * 0.5,
+        right: next_btn.left - gap,
+        bottom: btn_cy + play_size * 0.5,
     };
-    let next_btn = PixelRect {
-        left: cx + spacing - btn_r,
-        top: btn_y - btn_r,
-        right: cx + spacing + btn_r,
-        bottom: btn_y + btn_r,
+    let prev_btn = PixelRect {
+        left: play_btn.left - gap - small_size,
+        top: btn_cy - small_size * 0.5,
+        right: play_btn.left - gap,
+        bottom: btn_cy + small_size * 0.5,
+    };
+
+    let text_right = (prev_btn.left - 12.0 * s).max(content_left + 40.0 * s);
+    let title_h = 20.0 * s;
+    let artist_h = 16.0 * s;
+    let text_total_h = title_h + 2.0 * s + artist_h;
+    let text_top = btn_cy - text_total_h * 0.5;
+
+    let title_area = PixelRect {
+        left: content_left,
+        top: text_top,
+        right: text_right,
+        bottom: text_top + title_h,
+    };
+    let artist_area = PixelRect {
+        left: content_left,
+        top: title_area.bottom + 2.0 * s,
+        right: text_right,
+        bottom: title_area.bottom + 2.0 * s + artist_h,
     };
 
     ControlsLayout {
+        album_area,
         prev_btn,
         play_btn,
         next_btn,
         progress_bar,
         title_area,
+        artist_area,
         timer_area,
     }
 }
@@ -398,6 +436,10 @@ struct CachedLabel {
     width: u32,
     height: u32,
     font_bits: u32,
+    bold: bool,
+    monospace: bool,
+    single_line: bool,
+    align: TextAlign,
     bind_group: wgpu::BindGroup,
 }
 
@@ -617,6 +659,9 @@ enum WidgetDirtySignature {
         timer: String,
         is_playing: bool,
         progress_px: i32,
+        hovered_control: Option<ControlButton>,
+        has_album_art: bool,
+        album_art_gen: u64,
         show_timer: bool,
         show_progress_bar: bool,
         glass_bits: u32,
@@ -703,6 +748,8 @@ pub struct VisualizerSceneRenderer {
     cached_shape: Option<CachedShape>,
     cached_bar_script: (String, ParsedStyleScript),
     album_tex: wgpu::Texture,
+    album_ui_bind_group: wgpu::BindGroup,
+    album_art_gen: u64,
     dummy_svg_tex: wgpu::Texture,
     svg_artwork_tex: Option<wgpu::Texture>,
     album_sampler: wgpu::Sampler,
@@ -1124,6 +1171,9 @@ impl VisualizerSceneRenderer {
         let dummy_label_bind_group =
             create_tex_bind_group(&device, &ui_tex_bind_layout, &dummy_tex, &ui_sampler);
 
+        let album_ui_bind_group =
+            create_tex_bind_group(&device, &ui_tex_bind_layout, &placeholder_art, &ui_sampler);
+
         let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ui-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),
@@ -1255,6 +1305,8 @@ impl VisualizerSceneRenderer {
             cached_shape: None,
             cached_bar_script: (String::new(), ParsedStyleScript::default()),
             album_tex: placeholder_art,
+            album_ui_bind_group,
+            album_art_gen: 0,
             dummy_svg_tex,
             svg_artwork_tex: None,
             album_sampler,
@@ -1386,14 +1438,22 @@ impl VisualizerSceneRenderer {
                     &tex,
                     &self.album_sampler,
                 );
+                self.album_ui_bind_group = create_tex_bind_group(
+                    &self.device,
+                    &self.ui_tex_bind_layout,
+                    &tex,
+                    &self.ui_sampler,
+                );
                 self.album_tex = tex;
                 self.rebuild_shape_bind_group();
                 self.has_album_art = true;
+                self.album_art_gen = self.album_art_gen.wrapping_add(1);
                 self.target_primary = primary_rgb;
                 self.target_secondary = secondary_rgb;
             }
             None => {
                 self.has_album_art = false;
+                self.album_art_gen = self.album_art_gen.wrapping_add(1);
                 self.target_primary = [0.24, 0.84, 0.96];
                 self.target_secondary = [0.78, 0.98, 0.92];
             }
@@ -1410,6 +1470,10 @@ impl VisualizerSceneRenderer {
                     || existing.width != w
                     || existing.height != h
                     || existing.font_bits != font_bits
+                    || existing.bold != spec.bold
+                    || existing.monospace != spec.monospace
+                    || existing.single_line != spec.single_line
+                    || existing.align != spec.align
             }
             None => true,
         };
@@ -1436,6 +1500,10 @@ impl VisualizerSceneRenderer {
                 width: w,
                 height: h,
                 font_bits,
+                bold: spec.bold,
+                monospace: spec.monospace,
+                single_line: spec.single_line,
+                align: spec.align,
                 bind_group,
             },
         );
@@ -1507,14 +1575,16 @@ impl VisualizerSceneRenderer {
             });
             self.ensure_label_bind_group(
                 "edit_banner",
-                "EDIT MODE  •  Drag widgets, resize corner, or click Controls  •  Ctrl+Shift+E / Esc to Lock",
+                "EDIT MODE  ·  Drag widgets, resize corner, or click controls  ·  Ctrl+Shift+E / Esc to lock",
                 LabelSpec {
                     width: banner_w as u32,
                     height: 26,
-                    font_size: 14.0,
-                    bold: true,
-                    color_rgba: [255, 255, 255, 255],
-                    centered: true,
+                    font_size: 13.0,
+                    bold: false,
+                    monospace: false,
+                    single_line: true,
+                    color_rgba: [237, 237, 237, 255],
+                    align: TextAlign::Center,
                 },
             );
             label_draws.push((
@@ -1731,37 +1801,83 @@ impl VisualizerSceneRenderer {
         ui_scale: f32,
         state: &SceneRenderState<'_>,
         accent: [f32; 3],
-        accent_hi: [f32; 3],
+        _accent_hi: [f32; 3],
         solid_instances: &mut Vec<UiInstance>,
         label_draws: &mut Vec<(String, UiInstance)>,
     ) -> i32 {
         let layout = controls_layout_scaled(rect, ui_scale);
-        let glass_a = widget.style.glass_opacity.clamp(0.15, 0.92);
+        let glass_a = widget.style.glass_opacity.clamp(0.45, 0.96);
+
+        // Studio Mastering Rack: graphite deck card with 8% hairline and crisp 1px top highlight.
         solid_instances.push(UiInstance {
             rect: [rect.left, rect.top, rect.width(), rect.height()],
-            color: [0.05, 0.07, 0.11, glass_a],
-            border_color: [1.0, 1.0, 1.0, 0.16],
-            params: [18.0 * ui_scale, 1.2 * ui_scale, 0.0, 0.0],
+            color: [0.098, 0.098, 0.106, glass_a],
+            border_color: [0.93, 0.93, 0.93, 0.08],
+            params: [12.0 * ui_scale, 1.0 * ui_scale, 0.0, 1.0],
         });
 
+        // Left album art thumbnail (rounded 8px, hairline border) or recessed well when absent.
+        if let Some(art_rect) = layout.album_area {
+            if self.has_album_art {
+                label_draws.push((
+                    "__album_art__".to_string(),
+                    UiInstance {
+                        rect: [art_rect.left, art_rect.top, art_rect.width(), art_rect.height()],
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        border_color: [0.93, 0.93, 0.93, 0.12],
+                        params: [8.0 * ui_scale, 1.0 * ui_scale, 6.0, 0.0],
+                    },
+                ));
+            } else {
+                solid_instances.push(UiInstance {
+                    rect: [art_rect.left, art_rect.top, art_rect.width(), art_rect.height()],
+                    color: [0.067, 0.067, 0.071, 0.95],
+                    border_color: [0.93, 0.93, 0.93, 0.08],
+                    params: [8.0 * ui_scale, 1.0 * ui_scale, 0.0, 0.0],
+                });
+                let disc_s = (art_rect.width() * 0.32).max(12.0 * ui_scale);
+                solid_instances.push(UiInstance {
+                    rect: [
+                        art_rect.center_x() - disc_s * 0.5,
+                        art_rect.center_y() - disc_s * 0.5,
+                        disc_s,
+                        disc_s,
+                    ],
+                    color: [0.137, 0.137, 0.145, 1.0],
+                    border_color: [0.93, 0.93, 0.93, 0.14],
+                    params: [disc_s * 0.5, 1.0 * ui_scale, 0.0, 0.0],
+                });
+            }
+        }
+
         let display_title = if state.track_title.is_empty() {
-            "No Active Media Session".to_string()
-        } else if state.track_artist.is_empty() {
-            state.track_title.to_string()
+            "Nothing playing"
         } else {
-            format!("{} — {}", state.track_artist, state.track_title)
+            state.track_title
         };
+        let display_artist = if state.track_artist.is_empty() {
+            if state.track_title.is_empty() {
+                "Waiting for media session"
+            } else {
+                "Active media session"
+            }
+        } else {
+            state.track_artist
+        };
+
         let title_slot = format!("{}:track_title", widget.id);
         self.ensure_label_bind_group(
             &title_slot,
-            &display_title,
+            display_title,
             LabelSpec {
                 width: layout.title_area.width() as u32,
                 height: layout.title_area.height() as u32,
                 font_size: 15.0 * ui_scale,
                 bold: true,
-                color_rgba: [255, 255, 255, 255],
-                centered: false,
+                monospace: false,
+                single_line: true,
+                color_rgba: [237, 237, 237, 255],
+                align: TextAlign::Left,
             },
         );
         label_draws.push((
@@ -1773,7 +1889,37 @@ impl VisualizerSceneRenderer {
                     layout.title_area.width(),
                     layout.title_area.height(),
                 ],
-                color: [0.95, 0.97, 1.0, 0.96],
+                color: [1.0, 1.0, 1.0, 0.98],
+                border_color: [0.0; 4],
+                params: [0.0, 0.0, 1.0, 0.0],
+            },
+        ));
+
+        let artist_slot = format!("{}:track_artist", widget.id);
+        self.ensure_label_bind_group(
+            &artist_slot,
+            display_artist,
+            LabelSpec {
+                width: layout.artist_area.width() as u32,
+                height: layout.artist_area.height() as u32,
+                font_size: 12.0 * ui_scale,
+                bold: false,
+                monospace: false,
+                single_line: true,
+                color_rgba: [161, 161, 166, 255],
+                align: TextAlign::Left,
+            },
+        );
+        label_draws.push((
+            artist_slot,
+            UiInstance {
+                rect: [
+                    layout.artist_area.left,
+                    layout.artist_area.top,
+                    layout.artist_area.width(),
+                    layout.artist_area.height(),
+                ],
+                color: [1.0, 1.0, 1.0, 0.95],
                 border_color: [0.0; 4],
                 params: [0.0, 0.0, 1.0, 0.0],
             },
@@ -1787,10 +1933,12 @@ impl VisualizerSceneRenderer {
                 LabelSpec {
                     width: layout.timer_area.width() as u32,
                     height: layout.timer_area.height() as u32,
-                    font_size: 13.0 * ui_scale,
+                    font_size: 12.0 * ui_scale,
                     bold: false,
-                    color_rgba: [255, 255, 255, 255],
-                    centered: true,
+                    monospace: true,
+                    single_line: true,
+                    color_rgba: [161, 161, 166, 255],
+                    align: TextAlign::Right,
                 },
             );
             label_draws.push((
@@ -1798,25 +1946,26 @@ impl VisualizerSceneRenderer {
                 UiInstance {
                     rect: [
                         layout.timer_area.left,
-                        layout.timer_area.top + 1.0 * ui_scale,
+                        layout.timer_area.top,
                         layout.timer_area.width(),
                         layout.timer_area.height(),
                     ],
-                    color: [0.76, 0.84, 0.92, 0.88],
+                    color: [1.0, 1.0, 1.0, 0.95],
                     border_color: [0.0; 4],
                     params: [0.0, 0.0, 1.0, 0.0],
                 },
             ));
         }
 
+        let seek_hover = state.hovered_control == Some(ControlButton::SeekBar);
         let mut progress_px = 0;
         if widget.style.show_progress_bar {
             let pb = layout.progress_bar;
             solid_instances.push(UiInstance {
                 rect: [pb.left, pb.top, pb.width(), pb.height()],
-                color: [1.0, 1.0, 1.0, 0.14],
+                color: [0.93, 0.93, 0.93, 0.12],
                 border_color: [0.0; 4],
-                params: [3.0 * ui_scale, 0.0, 0.0, 0.0],
+                params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
             });
             let progress = if state.duration_ms > 0 {
                 (state.position_ms as f32 / state.duration_ms as f32).clamp(0.0, 1.0)
@@ -1825,18 +1974,43 @@ impl VisualizerSceneRenderer {
             };
             let fill_w = (pb.width() * progress).max(4.0 * ui_scale);
             progress_px = fill_w.round() as i32;
+            let bar_accent = if self.has_album_art || accent[0] > 0.01 {
+                accent
+            } else {
+                [0.898, 0.627, 0.231]
+            };
             solid_instances.push(UiInstance {
                 rect: [pb.left, pb.top, fill_w, pb.height()],
-                color: [accent[0], accent[1], accent[2], 0.95],
+                color: [bar_accent[0], bar_accent[1], bar_accent[2], 0.98],
                 border_color: [0.0; 4],
-                params: [3.0 * ui_scale, 0.0, 0.0, 0.0],
+                params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
             });
+
+            if state.duration_ms > 0 || seek_hover {
+                let dot_d = if seek_hover {
+                    10.0 * ui_scale
+                } else {
+                    8.0 * ui_scale
+                };
+                solid_instances.push(UiInstance {
+                    rect: [
+                        pb.left + fill_w - dot_d * 0.5,
+                        pb.center_y() - dot_d * 0.5,
+                        dot_d,
+                        dot_d,
+                    ],
+                    color: [0.93, 0.93, 0.93, 1.0],
+                    border_color: [0.06, 0.06, 0.07, 0.6],
+                    params: [dot_d * 0.5, 1.0 * ui_scale, 0.0, 0.0],
+                });
+            }
         }
 
         let prev_hover = state.hovered_control == Some(ControlButton::Previous);
         let play_hover = state.hovered_control == Some(ControlButton::PlayPause);
         let next_hover = state.hovered_control == Some(ControlButton::Next);
 
+        // Previous button (32x32 hardware keycap).
         solid_instances.push(UiInstance {
             rect: [
                 layout.prev_btn.left,
@@ -1845,14 +2019,31 @@ impl VisualizerSceneRenderer {
                 layout.prev_btn.height(),
             ],
             color: if prev_hover {
-                [accent_hi[0], accent_hi[1], accent_hi[2], 1.0]
+                [0.165, 0.165, 0.176, 1.0]
             } else {
-                [0.88, 0.92, 0.98, 0.85]
+                [0.137, 0.137, 0.145, 0.92]
+            },
+            border_color: [0.93, 0.93, 0.93, if prev_hover { 0.22 } else { 0.08 }],
+            params: [8.0 * ui_scale, 1.0 * ui_scale, 0.0, 1.0],
+        });
+        let small_inset = 7.0 * ui_scale;
+        solid_instances.push(UiInstance {
+            rect: [
+                layout.prev_btn.left + small_inset,
+                layout.prev_btn.top + small_inset,
+                (layout.prev_btn.width() - small_inset * 2.0).max(8.0 * ui_scale),
+                (layout.prev_btn.height() - small_inset * 2.0).max(8.0 * ui_scale),
+            ],
+            color: if prev_hover {
+                [0.93, 0.93, 0.93, 1.0]
+            } else {
+                [0.63, 0.63, 0.65, 1.0]
             },
             border_color: [0.0; 4],
             params: [0.0, 0.0, 4.0, 0.0],
         });
 
+        // Play / Pause primary action keycap (off-white #ededed fill, dark #0f0f10 glyph).
         solid_instances.push(UiInstance {
             rect: [
                 layout.play_btn.left,
@@ -1861,26 +2052,27 @@ impl VisualizerSceneRenderer {
                 layout.play_btn.height(),
             ],
             color: if play_hover {
-                [accent[0], accent[1], accent[2], 0.35]
+                [1.0, 1.0, 1.0, 1.0]
             } else {
-                [1.0, 1.0, 1.0, 0.12]
+                [0.929, 0.929, 0.929, 1.0]
             },
-            border_color: [accent[0], accent[1], accent[2], 0.55],
-            params: [17.0 * ui_scale, 1.0 * ui_scale, 0.0, 0.0],
+            border_color: [1.0, 1.0, 1.0, if play_hover { 0.35 } else { 0.18 }],
+            params: [8.0 * ui_scale, 1.0 * ui_scale, 0.0, 1.0],
         });
-        let inset = 4.0 * ui_scale;
+        let play_inset = 8.0 * ui_scale;
         solid_instances.push(UiInstance {
             rect: [
-                layout.play_btn.left + inset,
-                layout.play_btn.top + inset,
-                layout.play_btn.width() - inset * 2.0,
-                layout.play_btn.height() - inset * 2.0,
+                layout.play_btn.left + play_inset,
+                layout.play_btn.top + play_inset,
+                (layout.play_btn.width() - play_inset * 2.0).max(8.0 * ui_scale),
+                (layout.play_btn.height() - play_inset * 2.0).max(8.0 * ui_scale),
             ],
-            color: [0.97, 0.99, 1.0, 1.0],
+            color: [0.059, 0.059, 0.063, 1.0],
             border_color: [0.0; 4],
             params: [0.0, 0.0, if state.is_playing { 3.0 } else { 2.0 }, 0.0],
         });
 
+        // Next button (32x32 hardware keycap).
         solid_instances.push(UiInstance {
             rect: [
                 layout.next_btn.left,
@@ -1889,9 +2081,24 @@ impl VisualizerSceneRenderer {
                 layout.next_btn.height(),
             ],
             color: if next_hover {
-                [accent_hi[0], accent_hi[1], accent_hi[2], 1.0]
+                [0.165, 0.165, 0.176, 1.0]
             } else {
-                [0.88, 0.92, 0.98, 0.85]
+                [0.137, 0.137, 0.145, 0.92]
+            },
+            border_color: [0.93, 0.93, 0.93, if next_hover { 0.22 } else { 0.08 }],
+            params: [8.0 * ui_scale, 1.0 * ui_scale, 0.0, 1.0],
+        });
+        solid_instances.push(UiInstance {
+            rect: [
+                layout.next_btn.left + small_inset,
+                layout.next_btn.top + small_inset,
+                (layout.next_btn.width() - small_inset * 2.0).max(8.0 * ui_scale),
+                (layout.next_btn.height() - small_inset * 2.0).max(8.0 * ui_scale),
+            ],
+            color: if next_hover {
+                [0.93, 0.93, 0.93, 1.0]
+            } else {
+                [0.63, 0.63, 0.65, 1.0]
             },
             border_color: [0.0; 4],
             params: [0.0, 0.0, 5.0, 0.0],
@@ -1919,8 +2126,10 @@ impl VisualizerSceneRenderer {
                 height: ch as u32,
                 font_size: (ch * 0.58).clamp(12.0 * ui_scale, 48.0 * ui_scale),
                 bold: false,
-                color_rgba: [255, 255, 255, 255],
-                centered: true,
+                monospace: true,
+                single_line: true,
+                color_rgba: [237, 237, 237, 255],
+                align: TextAlign::Center,
             },
         );
         label_draws.push((
@@ -2955,7 +3164,10 @@ impl VisualizerSceneRenderer {
                 }
 
                 for (key, inst_idx) in label_ranges {
-                    if let Some(cached) = self.label_cache.get(key) {
+                    if key == "__album_art__" {
+                        pass.set_bind_group(1, &self.album_ui_bind_group, &[]);
+                        pass.draw(0..6, *inst_idx..(*inst_idx + 1));
+                    } else if let Some(cached) = self.label_cache.get(key) {
                         pass.set_bind_group(1, &cached.bind_group, &[]);
                         pass.draw(0..6, *inst_idx..(*inst_idx + 1));
                     }
@@ -3107,6 +3319,9 @@ impl VisualizerSceneRenderer {
                         timer: state.timer_text.to_string(),
                         is_playing: state.is_playing,
                         progress_px,
+                        hovered_control: state.hovered_control,
+                        has_album_art: self.has_album_art,
+                        album_art_gen: self.album_art_gen,
                         show_timer: widget.style.show_timer,
                         show_progress_bar: widget.style.show_progress_bar,
                         glass_bits: widget.style.glass_opacity.to_bits(),
@@ -3542,4 +3757,41 @@ fn create_tex_bind_group(
             },
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ControlButton, PixelRect, controls_layout, hit_test_controls};
+
+    #[test]
+    fn controls_layout_hit_tests_buttons_and_seek_bar_cleanly() {
+        let rect = PixelRect {
+            left: 100.0,
+            top: 800.0,
+            right: 676.0,
+            bottom: 930.0,
+        };
+        let layout = controls_layout(rect);
+        assert!(layout.album_area.is_some());
+
+        assert_eq!(
+            hit_test_controls(rect, layout.prev_btn.center_x(), layout.prev_btn.center_y()),
+            Some((ControlButton::Previous, 0.0))
+        );
+        assert_eq!(
+            hit_test_controls(rect, layout.play_btn.center_x(), layout.play_btn.center_y()),
+            Some((ControlButton::PlayPause, 0.0))
+        );
+        assert_eq!(
+            hit_test_controls(rect, layout.next_btn.center_x(), layout.next_btn.center_y()),
+            Some((ControlButton::Next, 0.0))
+        );
+
+        let seek_hit = hit_test_controls(
+            rect,
+            layout.progress_bar.center_x(),
+            layout.progress_bar.center_y(),
+        );
+        assert!(matches!(seek_hit, Some((ControlButton::SeekBar, r)) if (r - 0.5).abs() < 0.02));
+    }
 }
