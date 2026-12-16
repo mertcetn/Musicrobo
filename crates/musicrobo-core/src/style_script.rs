@@ -253,6 +253,10 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "glow",
     "glow_color",
     "shadow",
+    "shadow_blur",
+    "shadow_color",
+    "shadow_offset_x",
+    "shadow_offset_y",
     "blur",
     "rotation",
     "skew",
@@ -1343,5 +1347,30 @@ mod tests {
         assert!((eval.get_f32("offset_y").unwrap() - 0.25).abs() < 1e-4);
         assert!((eval.get_f32("scale_x").unwrap() - 0.85).abs() < 1e-4);
         assert!((eval.get_f32("scale_y").unwrap() - 1.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn evaluates_shadow_properties_without_diagnostics() {
+        let src = r#"
+            shadow = 1.2
+            shadow-blur = 10
+            shadow-color = rgba(20, 40, 80, 204)
+            shadow-offset-x = -4
+            shadow-offset-y = 6
+        "#;
+        let parsed = parse_style_script(src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+        let eval = evaluate_script(&parsed, &EvalContext::default());
+        assert!((eval.get_f32("shadow").unwrap() - 1.2).abs() < 1e-4);
+        assert!((eval.get_f32("shadow_blur").unwrap() - 10.0).abs() < 1e-4);
+        assert!((eval.get_f32("shadow_offset_x").unwrap() + 4.0).abs() < 1e-4);
+        assert!((eval.get_f32("shadow_offset_y").unwrap() - 6.0).abs() < 1e-4);
+
+        let c = eval.get_color("shadow_color").unwrap();
+        assert!((c[0] - 20.0 / 255.0).abs() < 1e-3);
+        assert!((c[1] - 40.0 / 255.0).abs() < 1e-3);
+        assert!((c[2] - 80.0 / 255.0).abs() < 1e-3);
+        assert!((c[3] - 204.0 / 255.0).abs() < 1e-3);
     }
 }

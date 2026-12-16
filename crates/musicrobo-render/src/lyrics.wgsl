@@ -20,10 +20,10 @@ struct VsIn {
     @location(3) glow_color: vec4<f32>,   // glow RGB + glow intensity (gradient bottom RGB in mode 3)
     @location(4) border_color: vec4<f32>, // character border RGB + border_alpha
     @location(5) bg_color: vec4<f32>,     // per-character box RGB + bg_alpha (0.0 by default)
-    @location(6) style_params: vec4<f32>, // x=mode(-1 deco, 0 solid, 2 neon, 3 grad), y=border_w, z=shadow, w=blur
+    @location(6) style_params: vec4<f32>, // x=mode(-1 deco, 0 solid, 2 neon, 3 grad, 4 soft shadow), y=border_w, z=is_hollow (mode 4), w=blur (modes 0..3) / shadow_blur_px (mode 4)
     @location(7) xform: vec4<f32>,        // x=rot_rad, y=skew_x, z=mirror_x, w=mirror_y
     @location(8) pivot_anim: vec4<f32>,   // x=pivot_x, y=pivot_y, z=anim_alpha, w=bg_inset_px
-    @location(9) bg_meta: vec4<f32>,      // x=bg_radius_px, yzw=reserved
+    @location(9) bg_meta: vec4<f32>,      // x=bg_radius_px, y=shadow_expand_px (mode 4), zw=reserved
 };
 
 struct VsOut {
@@ -50,7 +50,18 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: VsIn) -> VsOut {
         vec2<f32>(0.0, 1.0),
     );
     let c = corners[v_idx];
-    let raw_px = inst.rect.xy + c * inst.rect.zw;
+    let is_shadow_pass = inst.style_params.x > 3.5;
+    let sx = max(abs(select(1.0, inst.xform.z, abs(inst.xform.z) > 0.1)), 0.2);
+    let sy = max(abs(select(1.0, inst.xform.w, abs(inst.xform.w) > 0.1)), 0.2);
+    let exp_px = max(inst.bg_meta.y, 0.0);
+    let ex = (exp_px / sx) / max(inst.rect.z, 1.0);
+    let ey = (exp_px / sy) / max(inst.rect.w, 1.0);
+    let c_eval = select(
+        c,
+        vec2<f32>(mix(-ex, 1.0 + ex, c.x), mix(-ey, 1.0 + ey, c.y)),
+        is_shadow_pass
+    );
+    let raw_px = inst.rect.xy + c_eval * inst.rect.zw;
     let pivot = inst.pivot_anim.xy;
     var local = raw_px - pivot;
     local.x *= select(1.0, inst.xform.z, abs(inst.xform.z) > 0.1);
@@ -74,7 +85,7 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: VsIn) -> VsOut {
 
     var out: VsOut;
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
-    out.uv = inst.uv_rect.xy + c * inst.uv_rect.zw;
+    out.uv = inst.uv_rect.xy + c_eval * inst.uv_rect.zw;
     out.color = inst.color;
     out.glow_color = inst.glow_color;
     out.border_color = inst.border_color;
@@ -105,8 +116,35 @@ fn over(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
     return src + dst * (1.0 - src.a);
 }
 
+fn sample_shadow_cov(
+    tap_uv: vec2<f32>,
+    uv_bounds: vec4<f32>,
+    px_range: f32,
+    half_border: f32,
+    tap_soft: f32,
+    is_hollow: bool,
+) -> f32 {
+    if tap_uv.x < uv_bounds.x || tap_uv.x > uv_bounds.z || tap_uv.y < uv_bounds.y || tap_uv.y > uv_bounds.w {
+        return 0.0;
+    }
+    let s = textureSampleLevel(msdf_tex, msdf_sampler, tap_uv, 0.0).rgb;
+    let sd = median(s.r, s.g, s.b) - 0.5;
+    let px_dist = sd * px_range;
+    let outer = smoothstep(-half_border - tap_soft, -half_border + tap_soft, px_dist);
+    let edge_fade = smoothstep(-0.48, -0.06, sd);
+    if is_hollow {
+        let inner = smoothstep(half_border - tap_soft, half_border + tap_soft, px_dist);
+        return clamp(outer - inner, 0.0, 1.0) * edge_fade;
+    }
+    return outer * edge_fade;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let duv_dx = dpdx(in.uv);
+    let duv_dy = dpdy(in.uv);
+    let px_range = screen_px_range(in.uv);
+
     let anim_alpha = clamp(in.local_uv_anim.z, 0.0, 1.0);
     let mode = i32(round(in.style_params.x));
 
@@ -116,10 +154,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb * a, a);
     }
 
-    let msdf = textureSample(msdf_tex, msdf_sampler, in.uv).rgb;
-    let sd = median(msdf.r, msdf.g, msdf.b) - 0.5;
-    let px_range = screen_px_range(in.uv);
     let half_px_range = 0.5 * px_range;
+
+    // Mode 4: dedicated soft Gaussian MSDF drop shadow pass.
+    if mode == 4 {
+        let border_w = max(in.style_params.y, 0.0);
+        let is_hollow = in.style_params.z > 0.5;
+        let blur_px = clamp(in.style_params.w, 0.0, 48.0);
+        let tap_soft = min(0.65 + blur_px * 0.45, max(half_px_range * 0.65, 0.65));
+        let max_half = max(half_px_range - tap_soft - 0.35, 0.25);
+        let half_border = select(0.0, min(border_w * 0.5, max_half), border_w > 0.05);
+
+        var sh_cov = 0.0;
+        if blur_px <= 0.5 {
+            sh_cov = sample_shadow_cov(in.uv, in.uv_bounds, px_range, half_border, tap_soft, is_hollow);
+        } else {
+            let golden_angle = 2.39996323;
+            let spread = blur_px * 1.15;
+            var sum_cov = 0.0;
+            var sum_w = 0.0;
+            for (var i = 0; i < 16; i = i + 1) {
+                let fi = f32(i);
+                let t = (fi + 0.5) / 16.0;
+                let r = sqrt(t) * spread;
+                let theta = fi * golden_angle;
+                let d_px = vec2<f32>(cos(theta), sin(theta)) * r;
+                let tap_uv = in.uv + duv_dx * d_px.x + duv_dy * d_px.y;
+                let cov = sample_shadow_cov(tap_uv, in.uv_bounds, px_range, half_border, tap_soft, is_hollow);
+                let w = exp(-3.0 * t);
+                sum_cov += cov * w;
+                sum_w += w;
+            }
+            sh_cov = sum_cov / max(sum_w, 1e-4);
+        }
+
+        let a = clamp(sh_cov * in.color.a, 0.0, 1.0) * anim_alpha;
+        return vec4<f32>(in.color.rgb * a, a);
+    }
+
+    let msdf = textureSampleLevel(msdf_tex, msdf_sampler, in.uv, 0.0).rgb;
+    let sd = median(msdf.r, msdf.g, msdf.b) - 0.5;
     let px_dist = sd * px_range;
 
     let softness = min(
@@ -172,26 +246,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
     }
 
-    // Clamped drop shadow inside glyph tile bounds; ring-only when character fill is hollow.
-    let shadow_strength = clamp(in.style_params.z, 0.0, 2.0);
-    var shadow_alpha = 0.0;
-    if shadow_strength > 0.01 {
-        let shadow_uv = clamp(in.uv - vec2<f32>(0.0016, 0.0022), in.uv_bounds.xy, in.uv_bounds.zw);
-        let shadow_sample = textureSample(msdf_tex, msdf_sampler, shadow_uv).rgb;
-        let shadow_sd = median(shadow_sample.r, shadow_sample.g, shadow_sample.b) - 0.5;
-        let shadow_px = shadow_sd * px_range;
-        let sh_outer = smoothstep(-half_border - softness - 0.6, -half_border + softness + 0.6, shadow_px);
-        let sh_inner = smoothstep(half_border - softness - 0.6, half_border + softness + 0.6, shadow_px);
-        let is_hollow = in.color.a < 0.08 && has_border;
-        let sh_cov = select(sh_outer, clamp(sh_outer - sh_inner, 0.0, 1.0), is_hollow);
-        let shadow_edge_fade = smoothstep(-0.46, -0.04, shadow_sd);
-        shadow_alpha = sh_cov
-            * shadow_edge_fade
-            * 0.42
-            * shadow_strength
-            * visible_weight;
-    }
-
     // Optional per-character rounded backdrop box (100% transparent by default).
     var bg_a = 0.0;
     if in.bg_color.a > 0.001 {
@@ -208,7 +262,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var out = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     out = over(vec4<f32>(in.bg_color.rgb * bg_a, bg_a), out);
-    out = over(vec4<f32>(0.0, 0.0, 0.0, shadow_alpha), out);
     out = over(vec4<f32>(in.glow_color.rgb * glow_alpha, glow_alpha), out);
     out = over(vec4<f32>(body_rgb * body_alpha, body_alpha), out);
     out = over(vec4<f32>(in.border_color.rgb * border_alpha, border_alpha), out);

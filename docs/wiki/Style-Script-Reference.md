@@ -133,7 +133,10 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `border-radius` | Float `0.0` .. `32.0` (px) | `4.0` | Corner radius of each character's optional backdrop box. |
 | `glow` | Float `0.0` .. `2.0` | `0.0` (`1.0` in `neon`) | Outer halo strength around each character. |
 | `glow-color` | Any Color | Album accent / highlight | Outer glow color (also used as the bottom stop in `type = gradient`). |
-| `shadow` | Float `0.0` .. `2.0` | `0.0` | Drop shadow intensity (`0.0` = off; renders ring-only shadow automatically on hollow characters). |
+| `shadow` | Float `0.0` .. `2.0` | `0.0` (`1.0` if any `shadow-*` prop is set) | Drop shadow intensity (`0.0` = off; renders ring-only shadow automatically on hollow characters). |
+| `shadow-blur` | Float `0.0` .. `32.0` (px) | `4.0` | Gaussian MSDF drop shadow blur radius in pixels without blurring the character fill. |
+| `shadow-color` | Any Color (Section 2) | Black (`#000000`) | Drop shadow tint and alpha multiplier. |
+| `shadow-offset-x` / `shadow-offset-y` | Float `-64.0` .. `64.0` (px) | `3.0` / `4.0` | Drop shadow pixel offset along X and Y axes. |
 | `blur` | Float `0.0` .. `4.0` | `0.0` | Softens the MSDF glyph edge & border transition. |
 | `size` | Float `0.1` .. `12.0` | Planner tier scale | Font size multiplier applied to the base font size (`Clock Font Size` or planner lyric tier). |
 | `font-family` | String / Ident (e.g. `"Montserrat"`) | System sans-serif | Selects any installed system font family. |

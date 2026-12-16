@@ -2926,10 +2926,7 @@ impl VisualizerSceneRenderer {
             .clamp(0.0, 2.0);
 
         let default_shadow = if has_script { 0.0 } else { 0.65 };
-        let shadow_strength = clock_eval
-            .get_f32("shadow")
-            .unwrap_or(default_shadow)
-            .clamp(0.0, 2.0);
+        let shadow_style = eval_shadow_style(&clock_eval, default_shadow, ui_scale);
         let blur_softness = clock_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
 
         let rot_rad = clock_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
@@ -2956,6 +2953,9 @@ impl VisualizerSceneRenderer {
         let baseline_y = rect.center_y() + max_font_px * 0.34 + off_y;
         let pivot = [baseline_x + total_w_px * 0.5, baseline_y - max_font_px * 0.34];
 
+        let mut clock_shadows = Vec::with_capacity(shaped.glyphs.len());
+        let mut clock_glyphs = Vec::with_capacity(shaped.glyphs.len());
+
         for (g_idx, g) in shaped.glyphs.iter().enumerate() {
             let Some(entry) = self.msdf_atlas.get_or_insert_glyph(
                 &self.queue,
@@ -2973,7 +2973,7 @@ impl VisualizerSceneRenderer {
             let mut g_glow_rgb = glow_rgb;
             let mut g_glow_alpha = glow_alpha;
             let mut g_bg_color = bg_color;
-            let mut g_shadow_strength = shadow_strength;
+            let mut g_shadow = shadow_style;
             let mut g_blur_softness = blur_softness;
             let mut g_scale_x = scale_x;
             let mut g_scale_y = scale_y;
@@ -3037,7 +3037,7 @@ impl VisualizerSceneRenderer {
                 let c_glow_def = if g_render_mode == 2.0 { 1.0 } else { 0.0 };
                 g_glow_alpha = (char_eval.get_f32("glow").unwrap_or(c_glow_def) * c_glow_mult)
                     .clamp(0.0, 2.0);
-                g_shadow_strength = char_eval.get_f32("shadow").unwrap_or(0.0).clamp(0.0, 2.0);
+                g_shadow = eval_shadow_style(char_eval, 0.0, ui_scale);
                 g_blur_softness = char_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
                 g_scale_x = eval_axis_scale(char_eval, "scale_x", "stretch_x", scale_x);
                 g_scale_y = eval_axis_scale(char_eval, "scale_y", "stretch_y", scale_y);
@@ -3066,24 +3066,25 @@ impl VisualizerSceneRenderer {
                 pivot
             };
 
-            lyrics_instances.push(LyricsInstance {
+            let glyph_inst = LyricsInstance {
                 rect: [quad_left, quad_top, quad_w, quad_h],
                 uv_rect: entry.uv_rect,
                 color: [g_color_rgb[0], g_color_rgb[1], g_color_rgb[2], g_color_a],
                 glow_color: [g_glow_rgb[0], g_glow_rgb[1], g_glow_rgb[2], g_glow_alpha],
                 border_color: g_border_color,
                 bg_color: g_bg_color,
-                style_params: [
-                    g_render_mode,
-                    g_border_w,
-                    g_shadow_strength,
-                    g_blur_softness,
-                ],
+                style_params: [g_render_mode, g_border_w, 0.0, g_blur_softness],
                 xform: [rot_rad, skew_x, mirror_x * g_scale_x, mirror_y * g_scale_y],
                 pivot_anim: [g_pivot[0], g_pivot[1], 1.0, bg_inset_px],
                 bg_meta: [bg_radius_px, 0.0, 0.0, 0.0],
-            });
+            };
+            if let Some(sh) = build_shadow_instance(&glyph_inst, g_shadow, ui_scale) {
+                clock_shadows.push(sh);
+            }
+            clock_glyphs.push(glyph_inst);
         }
+        lyrics_instances.extend(clock_shadows);
+        lyrics_instances.extend(clock_glyphs);
 
         let deco_thickness = (rest_font_px * 0.065).max(1.5 * ui_scale);
         let (deco_rgb, deco_a) = if color_a < 0.08 && border_w > 0.05 {
@@ -3570,10 +3571,7 @@ impl VisualizerSceneRenderer {
                 let glow_alpha = (glow_base * glow_script_mult).clamp(0.0, 2.0);
 
                 let default_shadow = if has_script { 0.0 } else { 0.85 };
-                let shadow_strength = word_eval
-                    .get_f32("shadow")
-                    .unwrap_or(default_shadow)
-                    .clamp(0.0, 2.0);
+                let shadow = eval_shadow_style(&word_eval, default_shadow, ui_scale);
                 let blur_softness = word_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
 
                 let rot_rad = word_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
@@ -3629,7 +3627,7 @@ impl VisualizerSceneRenderer {
                     bg_radius_px,
                     glow_rgb,
                     glow_alpha,
-                    shadow_strength,
+                    shadow,
                     blur_softness,
                     rot_rad,
                     skew_x,
@@ -3686,6 +3684,9 @@ impl VisualizerSceneRenderer {
                     (prep.glow_alpha * 30.0).round().clamp(0.0, 255.0) as u8,
                 ));
 
+                let mut word_shadows = Vec::with_capacity(prep.shaped.glyphs.len());
+                let mut word_glyphs = Vec::with_capacity(prep.shaped.glyphs.len());
+
                 for (g_idx, g) in prep.shaped.glyphs.iter().enumerate() {
                     let Some(entry) = self.msdf_atlas.get_or_insert_glyph(
                         &self.queue,
@@ -3703,7 +3704,7 @@ impl VisualizerSceneRenderer {
                     let mut g_glow_rgb = prep.glow_rgb;
                     let mut g_glow_alpha = prep.glow_alpha;
                     let mut g_bg_color = prep.bg_color;
-                    let mut g_shadow_strength = prep.shadow_strength;
+                    let mut g_shadow = prep.shadow;
                     let mut g_blur_softness = prep.blur_softness;
                     let mut g_scale_x = prep.scale_x;
                     let mut g_scale_y = prep.scale_y;
@@ -3767,7 +3768,7 @@ impl VisualizerSceneRenderer {
                         let c_glow_def = if g_render_mode == 2.0 { 1.0 } else { 0.0 };
                         g_glow_alpha = (char_eval.get_f32("glow").unwrap_or(c_glow_def) * c_glow_mult)
                             .clamp(0.0, 2.0);
-                        g_shadow_strength = char_eval.get_f32("shadow").unwrap_or(0.0).clamp(0.0, 2.0);
+                        g_shadow = eval_shadow_style(char_eval, 0.0, ui_scale);
                         g_blur_softness = char_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
                         g_scale_x = eval_axis_scale(char_eval, "scale_x", "stretch_x", prep.scale_x);
                         g_scale_y = eval_axis_scale(char_eval, "scale_y", "stretch_y", prep.scale_y);
@@ -3797,19 +3798,14 @@ impl VisualizerSceneRenderer {
                         pivot
                     };
 
-                    lyrics_instances.push(LyricsInstance {
+                    let glyph_inst = LyricsInstance {
                         rect: [quad_left, quad_top, quad_w, quad_h],
                         uv_rect: entry.uv_rect,
                         color: [g_color_rgb[0], g_color_rgb[1], g_color_rgb[2], g_color_a],
                         glow_color: [g_glow_rgb[0], g_glow_rgb[1], g_glow_rgb[2], g_glow_alpha],
                         border_color: g_border_color,
                         bg_color: g_bg_color,
-                        style_params: [
-                            g_render_mode,
-                            g_border_w,
-                            g_shadow_strength,
-                            g_blur_softness,
-                        ],
+                        style_params: [g_render_mode, g_border_w, 0.0, g_blur_softness],
                         xform: [
                             prep.rot_rad,
                             prep.skew_x,
@@ -3818,8 +3814,14 @@ impl VisualizerSceneRenderer {
                         ],
                         pivot_anim: [g_pivot[0], g_pivot[1], prep.anim_alpha, bg_inset_px],
                         bg_meta: [prep.bg_radius_px, 0.0, 0.0, 0.0],
-                    });
+                    };
+                    if let Some(sh) = build_shadow_instance(&glyph_inst, g_shadow, ui_scale) {
+                        word_shadows.push(sh);
+                    }
+                    word_glyphs.push(glyph_inst);
                 }
+                lyrics_instances.extend(word_shadows);
+                lyrics_instances.extend(word_glyphs);
 
                 // Optional text-decoration lines (underline, overline, strike) transformed with the word.
                 let deco_thickness = (font_px * 0.065).max(1.5 * ui_scale);
@@ -5074,6 +5076,102 @@ fn eval_word_scale_value(eval: &EvaluatedStyle, fallback_scale: f32) -> f32 {
         .unwrap_or(fallback_scale)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ShadowStyle {
+    strength: f32,
+    blur_px: f32,
+    color: [f32; 4],
+    offset_x_px: f32,
+    offset_y_px: f32,
+}
+
+fn eval_shadow_style(
+    eval: &EvaluatedStyle,
+    default_strength: f32,
+    ui_scale: f32,
+) -> ShadowStyle {
+    let has_shadow_detail = eval.get_f32("shadow_blur").is_some()
+        || eval.get_color("shadow_color").is_some()
+        || eval.get_f32("shadow_offset_x").is_some()
+        || eval.get_f32("shadow_offset_y").is_some();
+    let fallback_strength = if has_shadow_detail { 1.0 } else { default_strength };
+    let strength = eval
+        .get_f32("shadow")
+        .unwrap_or(fallback_strength)
+        .clamp(0.0, 2.0);
+    let blur_px = eval
+        .get_f32("shadow_blur")
+        .unwrap_or(4.0)
+        .clamp(0.0, 32.0)
+        * ui_scale;
+    let color = eval
+        .get_color("shadow_color")
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let offset_x_px = eval
+        .get_f32("shadow_offset_x")
+        .unwrap_or(3.0)
+        .clamp(-64.0, 64.0)
+        * ui_scale;
+    let offset_y_px = eval
+        .get_f32("shadow_offset_y")
+        .unwrap_or(4.0)
+        .clamp(-64.0, 64.0)
+        * ui_scale;
+    ShadowStyle {
+        strength,
+        blur_px,
+        color,
+        offset_x_px,
+        offset_y_px,
+    }
+}
+
+fn build_shadow_instance(
+    glyph: &LyricsInstance,
+    shadow: ShadowStyle,
+    ui_scale: f32,
+) -> Option<LyricsInstance> {
+    let g_color_a = glyph.color[3];
+    let g_border_w = glyph.style_params[1];
+    let g_border_a = glyph.border_color[3];
+    let visible_weight = g_color_a.max(if g_border_w > 0.05 { g_border_a } else { 0.0 });
+    let shadow_a = (0.48 * shadow.strength * shadow.color[3] * visible_weight).clamp(0.0, 1.0);
+    if shadow.strength <= 0.01 || shadow_a <= 0.005 {
+        return None;
+    }
+    let is_hollow = if g_color_a < 0.08 && g_border_w > 0.05 && g_border_a > 0.005 {
+        1.0
+    } else {
+        0.0
+    };
+    let effective_blur_px =
+        (shadow.blur_px + glyph.style_params[3] * 1.5 * ui_scale).clamp(0.0, 48.0 * ui_scale);
+    let expand_px = (effective_blur_px * 1.35).clamp(0.0, 48.0 * ui_scale);
+
+    Some(LyricsInstance {
+        rect: [
+            glyph.rect[0] + shadow.offset_x_px,
+            glyph.rect[1] + shadow.offset_y_px,
+            glyph.rect[2],
+            glyph.rect[3],
+        ],
+        uv_rect: glyph.uv_rect,
+        color: [shadow.color[0], shadow.color[1], shadow.color[2], shadow_a],
+        glow_color: [0.0; 4],
+        border_color: [0.0; 4],
+        bg_color: [0.0; 4],
+        style_params: [4.0, g_border_w, is_hollow, effective_blur_px],
+        xform: glyph.xform,
+        pivot_anim: [
+            glyph.pivot_anim[0] + shadow.offset_x_px,
+            glyph.pivot_anim[1] + shadow.offset_y_px,
+            glyph.pivot_anim[2],
+            0.0,
+        ],
+        bg_meta: [0.0, expand_px, 0.0, 0.0],
+    })
+}
+
 struct PreparedLyricWord {
     shaped: crate::msdf::ShapedWordEm,
     word_scale: f32,
@@ -5095,7 +5193,7 @@ struct PreparedLyricWord {
     bg_radius_px: f32,
     glow_rgb: [f32; 3],
     glow_alpha: f32,
-    shadow_strength: f32,
+    shadow: ShadowStyle,
     blur_softness: f32,
     rot_rad: f32,
     skew_x: f32,
@@ -5303,8 +5401,8 @@ fn format_playback_labels(
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlButton, MeasuredWord, PixelRect, controls_layout, eval_word_scale_value,
-        hit_test_controls, reflow_measured_words,
+        ControlButton, MeasuredWord, PixelRect, controls_layout, eval_shadow_style,
+        eval_word_scale_value, hit_test_controls, reflow_measured_words,
     };
     use musicrobo_core::style_script::{
         EvalContext, evaluate_script, parse_style_script,
@@ -5473,5 +5571,37 @@ mod tests {
         let script_high = parse_style_script("size = 20.0");
         let eval_high = evaluate_script(&script_high, &ctx);
         assert!((eval_word_scale_value(&eval_high, 1.0) - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn eval_shadow_style_auto_enables_applies_defaults_and_clamps() {
+        let ctx = EvalContext::default();
+
+        // Setting shadow-blur without explicit shadow auto-enables shadow strength = 1.0.
+        let blur_only = evaluate_script(&parse_style_script("shadow-blur = 8"), &ctx);
+        let st = eval_shadow_style(&blur_only, 0.0, 2.0);
+        assert!((st.strength - 1.0).abs() < 1e-6);
+        assert!((st.blur_px - 16.0).abs() < 1e-6);
+        assert!((st.offset_x_px - 6.0).abs() < 1e-6);
+        assert!((st.offset_y_px - 8.0).abs() < 1e-6);
+        assert_eq!(st.color, [0.0, 0.0, 0.0, 1.0]);
+
+        // Explicit shadow = 0 stays disabled even if shadow-blur is present.
+        let disabled = evaluate_script(&parse_style_script("shadow = 0\nshadow-blur = 8"), &ctx);
+        let st_off = eval_shadow_style(&disabled, 0.85, 1.0);
+        assert!((st_off.strength - 0.0).abs() < 1e-6);
+
+        // Out-of-range values clamp cleanly.
+        let extreme = evaluate_script(
+            &parse_style_script(
+                "shadow = 5\nshadow-blur = 99\nshadow-offset-x = -200\nshadow-offset-y = 200",
+            ),
+            &ctx,
+        );
+        let st_clamped = eval_shadow_style(&extreme, 0.0, 1.0);
+        assert!((st_clamped.strength - 2.0).abs() < 1e-6);
+        assert!((st_clamped.blur_px - 32.0).abs() < 1e-6);
+        assert!((st_clamped.offset_x_px + 64.0).abs() < 1e-6);
+        assert!((st_clamped.offset_y_px - 64.0).abs() < 1e-6);
     }
 }
