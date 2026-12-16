@@ -157,14 +157,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let border_alpha = border_cov * in.border_color.a;
     let visible_weight = max(in.color.a, select(0.0, in.border_color.a, has_border));
 
-    // Glow fades strictly to zero before the quad boundary (sd = -0.5) and uses squared sRGB falloff.
+    // Glow radiates strictly outward (masked out inside the border and character interior)
+    // and fades to zero before the quad boundary (sd = -0.5) using squared sRGB falloff.
     var glow_alpha = 0.0;
     if in.glow_color.a > 0.005 {
         let outside_dist = max(-(px_dist + half_border), 0.0);
         let edge_fade = smoothstep(-0.46, -0.04, sd);
         let g_falloff = exp(-outside_dist * glow_decay) * edge_fade;
+        let outside_mask = 1.0 - outer_cov;
         glow_alpha = clamp(
-            g_falloff * g_falloff * glow_gain * in.glow_color.a * visible_weight,
+            g_falloff * g_falloff * glow_gain * in.glow_color.a * visible_weight * outside_mask,
             0.0,
             0.85
         );
