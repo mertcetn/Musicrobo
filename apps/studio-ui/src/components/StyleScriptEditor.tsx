@@ -282,7 +282,7 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
                     <li><code>padding</code> / <code>border-radius</code>: px <code>0..24</code> / <code>0..32</code> (def <code>2</code> / <code>4</code>)</li>
                     <li><code>glow</code> / <code>glow-color</code>: <code>0..2.0</code> (def <code>0</code>, <code>1</code> in neon) / color</li>
                     <li><code>shadow</code> / <code>blur</code>: <code>0..2.0</code> (def <code>0</code>) / <code>0..4.0</code> (def <code>0</code>)</li>
-                    <li><code>size</code>: multiplier <code>0.1..4.0</code> (&gt;4 = px)</li>
+                    <li><code>size</code>: multiplier <code>0.1..12.0</code></li>
                     <li><code>font-family</code>, <code>weight</code> (<code>100..900</code>), <code>italic</code> (bool), <code>letter-spacing</code> (em <code>-0.5..2</code>)</li>
                     <li><code>text-case</code>: <code>upper</code> | <code>lower</code> | <code>capitalize</code> | <code>none</code>; <code>text-decoration</code>: <code>underline</code> | <code>overline</code> | <code>strike</code></li>
                     <li><code>direction</code>: <code>auto</code> | <code>ltr</code> | <code>rtl</code>; <code>anim</code>: <code>spring</code> | <code>fade</code> | <code>slide-up</code> | <code>typewriter</code> | <code>bounce</code></li>

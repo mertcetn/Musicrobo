@@ -2817,7 +2817,7 @@ impl VisualizerSceneRenderer {
             * ui_scale;
 
         let base_font = widget.style.clock_font_size.clamp(12.0, 120.0) * ui_scale;
-        let clock_scale = eval_word_scale_value(&clock_eval, 1.0, ui_scale, base_font);
+        let clock_scale = eval_word_scale_value(&clock_eval, 1.0);
         let rest_font_px = base_font * clock_scale;
 
         let display_text = apply_text_case(
@@ -2878,7 +2878,7 @@ impl VisualizerSceneRenderer {
                     ..Default::default()
                 };
                 let ce = evaluate_script(&self.cached_clock_script.1, &char_ctx);
-                let c_scale = eval_word_scale_value(&ce, clock_scale, ui_scale, base_font);
+                let c_scale = eval_word_scale_value(&ce, clock_scale);
                 if (c_scale - clock_scale).abs() > 0.001 {
                     has_custom_char_offsets = true;
                 }
@@ -3449,7 +3449,7 @@ impl VisualizerSceneRenderer {
                     .clamp(0.0, 32.0)
                     * ui_scale;
 
-                let word_scale = eval_word_scale_value(&word_eval, word.scale, ui_scale, base_font);
+                let word_scale = eval_word_scale_value(&word_eval, word.scale);
                 let rest_font_px = base_font * word_scale;
 
                 let display_word = apply_text_case(
@@ -3515,7 +3515,7 @@ impl VisualizerSceneRenderer {
                             ..Default::default()
                         };
                         let ce = evaluate_script(&self.cached_lyrics_script.1, &char_ctx);
-                        let c_scale = eval_word_scale_value(&ce, word_scale, ui_scale, base_font);
+                        let c_scale = eval_word_scale_value(&ce, word_scale);
                         if (c_scale - word_scale).abs() > 0.001 {
                             has_custom_char_offsets = true;
                         }
@@ -5068,17 +5068,10 @@ fn eval_axis_scale(eval: &EvaluatedStyle, primary: &str, alias: &str, fallback: 
         .clamp(0.2, 4.0)
 }
 
-fn eval_word_scale_value(
-    eval: &EvaluatedStyle,
-    fallback_scale: f32,
-    ui_scale: f32,
-    base_font: f32,
-) -> f32 {
-    match eval.get_f32("size") {
-        Some(s) if s > 4.0 => (s * ui_scale / base_font.max(1.0)).clamp(0.1, 4.0),
-        Some(s) => s.clamp(0.1, 4.0),
-        None => fallback_scale,
-    }
+fn eval_word_scale_value(eval: &EvaluatedStyle, fallback_scale: f32) -> f32 {
+    eval.get_f32("size")
+        .map(|s| s.clamp(0.1, 12.0))
+        .unwrap_or(fallback_scale)
 }
 
 struct PreparedLyricWord {
@@ -5310,8 +5303,11 @@ fn format_playback_labels(
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlButton, MeasuredWord, PixelRect, controls_layout, hit_test_controls,
-        reflow_measured_words,
+        ControlButton, MeasuredWord, PixelRect, controls_layout, eval_word_scale_value,
+        hit_test_controls, reflow_measured_words,
+    };
+    use musicrobo_core::style_script::{
+        EvalContext, evaluate_script, parse_style_script,
     };
 
     #[test]
@@ -5454,5 +5450,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn eval_word_scale_value_is_monotonic_above_four_and_clamped() {
+        let ctx = EvalContext::default();
+
+        let script_4 = parse_style_script("size = 4.0");
+        let eval_4 = evaluate_script(&script_4, &ctx);
+        let scale_4 = eval_word_scale_value(&eval_4, 1.0);
+
+        let script_5 = parse_style_script("size = 5.0");
+        let eval_5 = evaluate_script(&script_5, &ctx);
+        let scale_5 = eval_word_scale_value(&eval_5, 1.0);
+        assert!((scale_5 - 5.0).abs() < 1e-6);
+        assert!(scale_5 > scale_4);
+
+        let script_low = parse_style_script("size = 0.0");
+        let eval_low = evaluate_script(&script_low, &ctx);
+        assert!((eval_word_scale_value(&eval_low, 1.0) - 0.1).abs() < 1e-6);
+
+        let script_high = parse_style_script("size = 20.0");
+        let eval_high = evaluate_script(&script_high, &ctx);
+        assert!((eval_word_scale_value(&eval_high, 1.0) - 12.0).abs() < 1e-6);
     }
 }

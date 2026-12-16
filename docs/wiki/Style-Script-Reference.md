@@ -135,7 +135,7 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `glow-color` | Any Color | Album accent / highlight | Outer glow color (also used as the bottom stop in `type = gradient`). |
 | `shadow` | Float `0.0` .. `2.0` | `0.0` | Drop shadow intensity (`0.0` = off; renders ring-only shadow automatically on hollow characters). |
 | `blur` | Float `0.0` .. `4.0` | `0.0` | Softens the MSDF glyph edge & border transition. |
-| `size` | Float `0.1` .. `4.0` (scale) **or** `> 4.0` (px) | Planner tier scale | Values `<= 4.0` act as multipliers on base font size; values `> 4.0` are treated as absolute pixels before `ui_scale`. |
+| `size` | Float `0.1` .. `12.0` | Planner tier scale | Font size multiplier applied to the base font size (`Clock Font Size` or planner lyric tier). |
 | `font-family` | String / Ident (e.g. `"Montserrat"`) | System sans-serif | Selects any installed system font family. |
 | `weight` | `100`..`900` \| `thin`, `extralight`, `light`, `normal`, `regular`, `medium`, `semibold`, `bold`, `extrabold`, `black` | `700` (Normal/Emphasis) / `400` (Connector) | Font weight passed to `cosmic-text` shaper. |
 | `italic` | `true` / `false` | `false` | Italic font style. |
