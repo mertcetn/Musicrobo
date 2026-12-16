@@ -232,29 +232,29 @@ export interface AudioSourcesPayload {
 export const PRESET_LIST = [
   {
     name: 'Cosmic Clarity',
-    subtitle: 'Radial circle, album-art palette, editorial synced lyrics',
+    subtitle: 'Radial ring, album palette, kinetic lyrics',
   },
   {
     name: 'Neon Heartbeat',
-    subtitle: 'Heart contour bars with magenta-cyan glow aura',
+    subtitle: 'Heart contour bars, magenta and cyan palette',
   },
   {
     name: 'Starlight Pulse',
-    subtitle: '5-point star geometry with amber-violet spectrum spikes',
+    subtitle: 'Five-point star spikes, amber and violet palette',
   },
   {
     name: 'Minimal Wave',
-    subtitle: 'Clean horizontal audio ribbon without center artwork',
+    subtitle: 'Mirrored horizontal ribbon without center cover',
   },
 ] as const;
 
 export const BUILTIN_SHAPES: { mode: ShapeMode; label: string; hint: string }[] = [
-  { mode: 'radial_circle', label: 'Radial Circle', hint: 'Classic ring & vinyl core' },
-  { mode: 'linear_wave', label: 'Linear Wave', hint: 'Horizontal mirrored spectrum' },
-  { mode: 'star_polygon', label: 'Star', hint: '5-point geometric spikes' },
-  { mode: 'heart', label: 'Heart', hint: 'Smooth Bezier heart loop' },
-  { mode: 'hexagon', label: 'Hexagon', hint: '6-sided precision frame' },
-  { mode: 'custom_svg', label: 'Custom Studio', hint: 'Spline canvas or .svg file' },
+  { mode: 'radial_circle', label: 'Radial circle', hint: 'Ring & vinyl core' },
+  { mode: 'linear_wave', label: 'Linear wave', hint: 'Mirrored spectrum' },
+  { mode: 'star_polygon', label: 'Star', hint: 'Five-point frame' },
+  { mode: 'heart', label: 'Heart', hint: 'Bezier heart loop' },
+  { mode: 'hexagon', label: 'Hexagon', hint: 'Six-sided frame' },
+  { mode: 'custom_svg', label: 'Custom SVG', hint: 'Spline or vector file' },
 ];
 
 export function rgbToHex([r, g, b]: [number, number, number]): string {

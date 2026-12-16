@@ -39,12 +39,12 @@ export const MonitorPicker: React.FC<MonitorPickerProps> = ({
   }, [monitors]);
 
   if (monitors.length === 0) {
-    return <p className="muted-note">No active displays detected.</p>;
+    return <p className="muted-note">No active displays detected</p>;
   }
 
   return (
     <div className="monitor-picker">
-      <div className="monitor-spatial-map" aria-label="Monitor Arrangement">
+      <div className="monitor-spatial-map" aria-label="Monitor arrangement">
         {layoutBoxes.map(({ monitor, idx, leftPct, topPct, widthPct, heightPct }) => {
           const active = monitor.id === effectiveSelected;
           return (
@@ -64,7 +64,7 @@ export const MonitorPicker: React.FC<MonitorPickerProps> = ({
               <span className="monitor-res">
                 {monitor.width}x{monitor.height}
               </span>
-              {monitor.is_primary && <span className="monitor-badge">Primary</span>}
+              {monitor.is_primary && <span className="monitor-tag">Primary</span>}
             </button>
           );
         })}

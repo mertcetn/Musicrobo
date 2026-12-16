@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CustomShapeDef, pointsToSvgPath } from '../types';
+import { UploadIcon } from './Icons';
 
 interface ShapeStudioCanvasProps {
   customShape: CustomShapeDef;
@@ -114,12 +115,12 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
 
   const loadSvgFile = async (file: File) => {
     if (file.size > 262_144) {
-      onError('SVG file exceeds 256 KB limit.');
+      onError('SVG file exceeds 256 KB limit');
       return;
     }
     const text = await file.text();
     if (!text.includes('<svg') && !text.includes('<path')) {
-      onError('Selected file does not look like a valid SVG vector file.');
+      onError('Selected file is not a valid SVG vector file');
       return;
     }
     const cleanName = file.name.replace(/\.svg$/i, '') || 'Imported SVG';
@@ -161,8 +162,8 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
         <div className="canvas-toolbar">
           <span className="canvas-hint">
             {isSvgDoc
-              ? 'Previewing imported SVG vector'
-              : 'Click to add point · Drag handle to sculpt · Right-click point to remove'}
+              ? 'Imported SVG vector document'
+              : 'Click to add point, drag to sculpt, right-click to remove'}
           </span>
           <div className="canvas-actions">
             <button
@@ -170,21 +171,22 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
               className="btn-subtle"
               onClick={() => updatePoints(DEFAULT_SPLINE_POINTS, false)}
             >
-              Wave Spline
+              Wave spline
             </button>
             <button
               type="button"
               className="btn-subtle"
               onClick={() => updatePoints(RING_TEMPLATE_POINTS, true)}
             >
-              Petal Loop
+              Petal loop
             </button>
             <button
               type="button"
               className="btn-subtle"
               onClick={() => fileInputRef.current?.click()}
             >
-              Import .svg
+              <UploadIcon />
+              <span>Import .svg</span>
             </button>
             <input
               ref={fileInputRef}
@@ -229,39 +231,29 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
                   <stop offset="100%" stopColor={secondaryHex} />
                 </linearGradient>
               </defs>
-              {/* Subtle reference grid & origin circle */}
+
               <circle
                 cx="0.5"
                 cy="0.5"
                 r="0.34"
                 fill="none"
-                stroke="rgba(255,255,255,0.06)"
-                strokeWidth="0.004"
+                stroke="rgba(237,237,237,0.08)"
+                strokeWidth="0.003"
                 strokeDasharray="0.015 0.015"
               />
-              <line x1="0.5" y1="0" x2="0.5" y2="1" stroke="rgba(255,255,255,0.05)" strokeWidth="0.002" />
-              <line x1="0" y1="0.5" x2="1" y2="0.5" stroke="rgba(255,255,255,0.05)" strokeWidth="0.002" />
+              <line x1="0.5" y1="0" x2="0.5" y2="1" stroke="rgba(237,237,237,0.06)" strokeWidth="0.002" />
+              <line x1="0" y1="0.5" x2="1" y2="0.5" stroke="rgba(237,237,237,0.06)" strokeWidth="0.002" />
+              <circle cx="0.5" cy="0.5" r="0.007" fill="rgba(237,237,237,0.22)" />
 
               {previewPath && (
-                <>
-                  <path
-                    d={previewPath}
-                    fill="none"
-                    stroke="url(#shapePreviewGrad)"
-                    strokeWidth="0.022"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    opacity="0.22"
-                  />
-                  <path
-                    d={previewPath}
-                    fill="none"
-                    stroke="url(#shapePreviewGrad)"
-                    strokeWidth="0.009"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </>
+                <path
+                  d={previewPath}
+                  fill="none"
+                  stroke="url(#shapePreviewGrad)"
+                  strokeWidth="0.009"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
               )}
 
               {customShape.control_points.map(([px, py], idx) => (
@@ -270,8 +262,8 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
                   cx={px}
                   cy={py}
                   r={draggingIdx === idx ? 0.022 : 0.016}
-                  fill={draggingIdx === idx ? secondaryHex : '#0c1016'}
-                  stroke={primaryHex}
+                  fill={draggingIdx === idx ? '#e5a03b' : '#141415'}
+                  stroke={draggingIdx === idx ? '#ededed' : '#e5a03b'}
                   strokeWidth="0.006"
                   className="control-dot"
                   onPointerDown={(e) => handlePointPointerDown(idx, e)}
@@ -284,7 +276,7 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
 
       <div className="shape-inspector">
         <label className="field-group">
-          <span>Shape Label</span>
+          <span>Shape label</span>
           <input
             type="text"
             value={customShape.name}
@@ -294,7 +286,7 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
 
         <label className="slider-row">
           <div className="slider-meta">
-            <span>SVG / Shape Size</span>
+            <span>SVG / shape scale</span>
             <span className="mono">{(customShape.scale ?? 1.0).toFixed(2)}x</span>
           </div>
           <input
@@ -310,45 +302,63 @@ export const ShapeStudioCanvas: React.FC<ShapeStudioCanvasProps> = ({
         </label>
 
         <div className="toggle-row">
-          <label className="checkbox-pill">
-            <input
-              type="checkbox"
-              checked={customShape.closed}
-              onChange={(e) => {
-                if (customShape.control_points.length >= 2) {
-                  updatePoints(customShape.control_points, e.target.checked);
-                } else {
-                  onChange({ ...customShape, closed: e.target.checked });
-                }
-              }}
-            />
-            <span>Closed Loop</span>
-          </label>
-          <label className="checkbox-pill">
-            <input
-              type="checkbox"
-              checked={customShape.show_contour}
-              onChange={(e) => onChange({ ...customShape, show_contour: e.target.checked })}
-            />
-            <span>Neon Contour</span>
-          </label>
-          {isSvgDoc && (
-            <label className="checkbox-pill">
+          <label className="toggle-switch">
+            <span>Closed loop</span>
+            <span className="toggle-switch-control">
               <input
                 type="checkbox"
-                checked={customShape.show_svg_artwork ?? true}
-                onChange={(e) =>
-                  onChange({ ...customShape, show_svg_artwork: e.target.checked })
-                }
+                checked={customShape.closed}
+                onChange={(e) => {
+                  if (customShape.control_points.length >= 2) {
+                    updatePoints(customShape.control_points, e.target.checked);
+                  } else {
+                    onChange({ ...customShape, closed: e.target.checked });
+                  }
+                }}
               />
-              <span>Show SVG Artwork</span>
+              <span className="toggle-track">
+                <span className="toggle-thumb" />
+              </span>
+            </span>
+          </label>
+
+          <label className="toggle-switch">
+            <span>Neon contour</span>
+            <span className="toggle-switch-control">
+              <input
+                type="checkbox"
+                checked={customShape.show_contour}
+                onChange={(e) => onChange({ ...customShape, show_contour: e.target.checked })}
+              />
+              <span className="toggle-track">
+                <span className="toggle-thumb" />
+              </span>
+            </span>
+          </label>
+
+          {isSvgDoc && (
+            <label className="toggle-switch">
+              <span>Show SVG artwork</span>
+              <span className="toggle-switch-control">
+                <input
+                  type="checkbox"
+                  checked={customShape.show_svg_artwork ?? true}
+                  onChange={(e) =>
+                    onChange({ ...customShape, show_svg_artwork: e.target.checked })
+                  }
+                />
+                <span className="toggle-track">
+                  <span className="toggle-thumb" />
+                </span>
+              </span>
             </label>
           )}
         </div>
 
         <label className="field-group">
-          <span>SVG Path Data (`d="..."`) or SVG Document</span>
+          <span>SVG path data or document</span>
           <textarea
+            className="code-input"
             rows={7}
             spellCheck={false}
             value={customShape.svg_path_or_doc}
