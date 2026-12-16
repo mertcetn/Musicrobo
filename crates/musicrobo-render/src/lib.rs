@@ -42,7 +42,7 @@ struct RadialUniforms {
     rms: f32,
     spin_angle: f32,
     has_album_art: f32,
-    _pad: f32,
+    show_center_core: f32,
     bands: [[f32; 4]; 16],
 }
 
@@ -931,7 +931,7 @@ impl VisualizerSceneRenderer {
             rms: 0.0,
             spin_angle: 0.0,
             has_album_art: 0.0,
-            _pad: 0.0,
+            show_center_core: 1.0,
             bands: [[0.0; 4]; 16],
         };
 
@@ -3078,7 +3078,7 @@ impl VisualizerSceneRenderer {
                 } else {
                     0.0
                 },
-                _pad: 0.0,
+                show_center_core: if vis.style.show_album_art { 1.0 } else { 0.0 },
                 bands: packed,
             };
             self.queue

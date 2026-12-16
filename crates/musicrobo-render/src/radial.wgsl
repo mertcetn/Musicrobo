@@ -10,7 +10,7 @@ struct RadialUniforms {
     rms: f32,
     spin_angle: f32,
     has_album_art: f32,
-    _pad: f32,
+    show_center_core: f32,
     bands: array<vec4<f32>, 16>,
 };
 
@@ -105,10 +105,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var out_rgb = bar_color * bar_alpha + u.primary_color.rgb * (ring_line + aura_glow);
     var out_alpha = clamp(bar_alpha + ring_line * 0.85 + aura_glow, 0.0, 1.0);
 
-    // Center circular album art or dark vinyl core.
+    // Center circular album art or dark vinyl core (hidden completely when disabled).
     let art_radius = base_radius - 0.022;
     let art_mask = 1.0 - smoothstep(art_radius - 0.009, art_radius + 0.006, r);
-    if art_mask > 0.001 {
+    if u.show_center_core > 0.5 && art_mask > 0.001 {
         let s = sin(u.spin_angle);
         let c = cos(u.spin_angle);
         let local = delta / max(art_radius, 0.001);
