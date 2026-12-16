@@ -648,7 +648,7 @@ pub fn compute_widget_surface_rect(
             }
         }
         WidgetKind::KineticLyrics => (cx - hw - 36.0, cy - hh - 36.0, cx + hw + 36.0, cy + hh + 36.0),
-        WidgetKind::PlaybackControls => (cx - hw - 8.0, cy - hh - 8.0, cx + hw + 8.0, cy + hh + 8.0),
+        WidgetKind::PlaybackControls => (cx - hw - 36.0, cy - hh - 24.0, cx + hw + 36.0, cy + hh + 52.0),
         WidgetKind::ClockInfo => {
             let chw = hw.max(40.0);
             let chh = hh.max(20.0);

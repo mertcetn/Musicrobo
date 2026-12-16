@@ -12,14 +12,20 @@ use musicrobo_media::{
 };
 use musicrobo_platform::{
     DesktopAttachment, MediaKeyFallback, TrayCommand, TrayHandle,
-    attach_behind_desktop_icons_on_monitor, close_windows_for_process_name, cursor_screen_pos,
-    ensure_z_order_above_wallpaper, enumerate_display_monitors, find_pids_by_name,
-    is_desktop_clickable_at, is_desktop_monitor_occluded, is_left_mouse_down, local_clock_hhmm,
-    reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
+    attach_behind_desktop_icons_on_monitor, capture_wallpaper_backdrop_for_rect,
+    close_windows_for_process_name, current_desktop_wallpaper_path, cursor_screen_pos,
+    desktop_background_color_rgb, ensure_z_order_above_wallpaper, enumerate_display_monitors,
+    find_pids_by_name, is_desktop_clickable_at, is_desktop_monitor_occluded, is_left_mouse_down,
+    local_clock_hhmm, reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
+};
+use musicrobo_render::backdrop::{
+    StaticWallpaperCache, blur_and_saturate_backdrop, fallback_glass_backdrop,
 };
 use musicrobo_render::{
     ControlButton, SceneRenderState, VisualizerSceneRenderer, hit_test_controls,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -236,6 +242,11 @@ fn main() {
         duration_secs,
         playback_clock: PlaybackClock::default(),
         last_prewarmed_lyrics_key: String::new(),
+        wallpaper_cache: StaticWallpaperCache::new(),
+        last_backdrop_refresh: Instant::now() - Duration::from_secs(10),
+        last_backdrop_rect: None,
+        last_backdrop_hash: 0,
+        backdrop_gen: 0,
     };
 
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -504,9 +515,105 @@ struct DaemonApp {
     duration_secs: u64,
     playback_clock: PlaybackClock,
     last_prewarmed_lyrics_key: String,
+    wallpaper_cache: StaticWallpaperCache,
+    last_backdrop_refresh: Instant,
+    last_backdrop_rect: Option<(i32, i32, u32, u32)>,
+    last_backdrop_hash: u64,
+    backdrop_gen: u64,
 }
 
 impl DaemonApp {
+    fn maybe_refresh_controls_backdrop(&mut self) {
+        if self.is_occluded {
+            return;
+        }
+        let Some(ctrl) = self
+            .profile
+            .widgets
+            .iter()
+            .find(|w| w.visible && w.kind == WidgetKind::PlaybackControls)
+        else {
+            return;
+        };
+        let Some(ref mut renderer) = self.renderer else {
+            return;
+        };
+
+        let (mon_x, mon_y, mon_w, mon_h) = self
+            .attachment
+            .as_ref()
+            .map(|a| a.monitor_rect)
+            .unwrap_or_else(|| {
+                let (w, h) = renderer.surface_size();
+                (0, 0, w.round().max(1.0) as u32, h.round().max(1.0) as u32)
+            });
+
+        let r = PixelRect::from_normalized(ctrl.bounds, mon_w as f32, mon_h as f32);
+        let card_rect = (
+            r.left.round() as i32,
+            r.top.round() as i32,
+            r.width().round().max(1.0) as u32,
+            r.height().round().max(1.0) as u32,
+        );
+
+        let rect_changed = self.last_backdrop_rect != Some(card_rect);
+        if !rect_changed && self.last_backdrop_refresh.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_backdrop_rect = Some(card_rect);
+        self.last_backdrop_refresh = Instant::now();
+
+        const DOWNSAMPLE: u32 = 4;
+        const PAD_PX: i32 = 44; // divisible by DOWNSAMPLE -> 11 px cropped border
+        const PAD_DS: u32 = (PAD_PX as u32) / DOWNSAMPLE;
+
+        let padded_local = (
+            card_rect.0 - PAD_PX,
+            card_rect.1 - PAD_PX,
+            card_rect.2 + (PAD_PX as u32) * 2,
+            card_rect.3 + (PAD_PX as u32) * 2,
+        );
+
+        let overlay_hwnd = self.attachment.as_ref().map(|a| a.overlay_hwnd).unwrap_or(0);
+        let padded_screen = (
+            mon_x + padded_local.0,
+            mon_y + padded_local.1,
+            padded_local.2,
+            padded_local.3,
+        );
+
+        let raw_padded = capture_wallpaper_backdrop_for_rect(overlay_hwnd, padded_screen, DOWNSAMPLE)
+            .map(|c| (c.width, c.height, c.rgba))
+            .or_else(|| {
+                let path = current_desktop_wallpaper_path();
+                self.wallpaper_cache.sample_padded_rect(
+                    path.as_deref(),
+                    (mon_w, mon_h),
+                    padded_local,
+                    DOWNSAMPLE,
+                )
+            });
+
+        let (out_w, out_h, out_rgba) = if let Some((bw, bh, raw)) = raw_padded {
+            blur_and_saturate_backdrop(&raw, bw, bh, PAD_DS, PAD_DS, 5.5, 1.5)
+        } else {
+            let w = card_rect.2.div_ceil(DOWNSAMPLE).max(16);
+            let h = card_rect.3.div_ceil(DOWNSAMPLE).max(8);
+            (w, h, fallback_glass_backdrop(w, h, desktop_background_color_rgb()))
+        };
+
+        let mut h = DefaultHasher::new();
+        out_w.hash(&mut h);
+        out_h.hash(&mut h);
+        out_rgba.hash(&mut h);
+        let sig = h.finish();
+        if sig != self.last_backdrop_hash {
+            self.last_backdrop_hash = sig;
+            self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
+            renderer.set_controls_backdrop_rgba(out_w, out_h, &out_rgba, self.backdrop_gen);
+        }
+    }
+
     fn toggle_edit_mode(&mut self, enable: Option<bool>) {
         let next = enable.unwrap_or(!self.edit_mode);
         if next == self.edit_mode {
@@ -949,6 +1056,8 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                         guard.spectrum.clone(),
                     )
                 };
+
+                self.maybe_refresh_controls_backdrop();
 
                 if let Some(ref mut renderer) = self.renderer {
                     if let Some(art_opt) = pending_art {

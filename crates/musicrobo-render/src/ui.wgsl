@@ -14,7 +14,7 @@ var label_sampler: sampler;
 
 struct VsIn {
     @location(0) rect: vec4<f32>,       // left, top, width, height (px)
-    @location(1) color: vec4<f32>,      // RGBA (straight alpha for SDF modes, tint for text)
+    @location(1) color: vec4<f32>,      // RGBA (straight alpha for SDF/icon modes, tint for text)
     @location(2) border_color: vec4<f32>,
     @location(3) params: vec4<f32>,     // radius_px, border_px, kind, extra
 };
@@ -32,12 +32,13 @@ struct VsOut {
 // Instance quad kinds:
 // 0 = Rounded SDF box (cards, progress bar, edit handles)
 // 1 = Textured premultiplied RGBA label quad
-// 2 = SDF Play icon (triangle)
-// 3 = SDF Pause icon (two rounded bars)
-// 4 = SDF Previous icon (bar + left triangle)
-// 5 = SDF Next icon (right triangle + bar)
-// 7 = Frosted light glass card (cool frost gradient + grain + specular rim)
-// 8 = Soft Gaussian-like rounded/circular drop shadow (params.w = spread px)
+// 2 = SDF Play icon (fallback)
+// 3 = SDF Pause icon (fallback)
+// 4 = SDF Previous icon (fallback)
+// 5 = SDF Next icon (fallback)
+// 7 = Real blurred wallpaper frosted glass card (135deg frost tint + overlay fractal grain + inner rim highlights + crisp border)
+// 8 = Soft Gaussian outer drop shadow (params.w = spread px)
+// 9 = Linear alpha-mask vector SVG icon quad tinted by `color`
 
 @vertex
 fn vs_main(
@@ -70,6 +71,45 @@ fn vs_main(
     return out;
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = clamped / 12.92;
+    let hi = pow((clamped + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, clamped <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = clamped * 12.92;
+    let hi = 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, clamped <= vec3<f32>(0.0031308));
+}
+
+fn hash21(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn frost_noise(p: vec2<f32>) -> f32 {
+    return value_noise(p) * 0.67 + value_noise(p * 2.03 + vec2<f32>(17.3, 9.1)) * 0.33;
+}
+
+fn overlay_blend(base: vec3<f32>, blend: vec3<f32>) -> vec3<f32> {
+    let dark = 2.0 * base * blend;
+    let light = 1.0 - 2.0 * (1.0 - base) * (1.0 - blend);
+    return select(light, dark, base < vec3<f32>(0.5));
+}
+
 fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     let q = abs(p) - b + vec2<f32>(r, r);
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
@@ -90,6 +130,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if kind == 1 {
         // Textured premultiplied label quad.
         return tex_sample * in.color;
+    }
+
+    if kind == 9 {
+        // Gamma-correct linear alpha-mask vector SVG icon quad.
+        let a = tex_sample.a * in.color.a;
+        return vec4<f32>(in.color.rgb * a, a);
     }
 
     let half_size = in.size_px * 0.5;
@@ -119,45 +165,52 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if kind == 7 {
-        // Frosted light glass card (diagonal cool-white frost + micro-grain + specular rim).
+        // Real wallpaper-blurred frosted glass card matching the CSS spec in sRGB space.
         let radius = min(in.params.x, min(half_size.x, half_size.y));
         let border_w = in.params.y;
-        let d = sd_rounded_box(p, half_size - vec2<f32>(0.8, 0.8), radius);
+        let d = sd_rounded_box(p, half_size - vec2<f32>(0.5, 0.5), radius);
         let fill_mask = 1.0 - smoothstep(-0.75, 0.75, d);
 
-        let diag = clamp(in.uv.x * 0.55 + in.uv.y * 0.45, 0.0, 1.0);
-        var frost_rgb = mix(
-            vec3<f32>(0.80, 0.86, 0.98),
-            vec3<f32>(0.36, 0.46, 0.72),
-            diag
-        );
+        let bg_srgb = linear_to_srgb(tex_sample.rgb);
+        let dir = vec2<f32>(0.70710678, 0.70710678);
+        let diag = clamp(dot(in.local_px, dir) / max(dot(in.size_px, dir), 1.0), 0.0, 1.0);
+        let frost_a = clamp(mix(0.72, 0.46, diag) * in.color.a, 0.18, 0.92);
+        var col_srgb = mix(bg_srgb, vec3<f32>(1.0, 1.0, 1.0), frost_a);
 
-        let grain = fract(sin(dot(floor(in.local_px), vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
-        frost_rgb = clamp(frost_rgb + vec3<f32>(grain * 0.028), vec3<f32>(0.0), vec3<f32>(1.0));
+        // Soft SVG feTurbulence fractalNoise (baseFrequency=0.85, overlay @ 0.22).
+        let n = frost_noise(in.local_px * 0.85);
+        col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.22);
 
-        let top_sheen = smoothstep(3.0, 0.5, in.local_px.y);
-        frost_rgb = mix(frost_rgb, vec3<f32>(1.0, 1.0, 1.0), top_sheen * 0.16);
+        // Inset top (0.95) and bottom (0.35) glass rim highlights along the interior border.
+        let inside_band = smoothstep(0.5, -1.0, d) * smoothstep(-2.4, -0.4, d);
+        let top_rim = smoothstep(0.2, -0.35, in.uv.y - 0.15) * smoothstep(2.5, 0.4, in.local_px.y);
+        let bot_rim = smoothstep(2.5, 0.4, in.size_px.y - in.local_px.y);
+        let rim_strength = max(top_rim * 0.65, max(bot_rim * 0.28, inside_band * max(0.0, -p.y / max(half_size.y, 1.0)) * 0.35));
+        col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.75));
 
-        let fill_a = in.color.a * fill_mask;
-        let fill_prem = vec4<f32>(frost_rgb * fill_a, fill_a);
+        let fill_lin = srgb_to_linear(col_srgb);
+        let fill_prem = vec4<f32>(fill_lin * fill_mask, fill_mask);
 
-        let rim_fade = mix(0.92, 0.52, diag);
-        let border_mask = 1.0 - smoothstep(-0.75, 0.75, abs(d) - border_w * 0.5);
-        let b_a = in.border_color.a * border_mask * rim_fade;
-        let b_prem = vec4<f32>(in.border_color.rgb * b_a, b_a);
-        return b_prem + fill_prem * (1.0 - b_prem.a);
+        if border_w > 0.01 && in.border_color.a > 0.005 {
+            let border_mask = 1.0 - smoothstep(-0.75, 0.75, abs(d) - border_w * 0.5);
+            let b_a = in.border_color.a * border_mask;
+            let b_prem = vec4<f32>(in.border_color.rgb * b_a, b_a);
+            return b_prem + fill_prem * (1.0 - b_prem.a);
+        }
+        return fill_prem;
     }
 
     if kind == 8 {
-        // Soft Gaussian-like rounded/circular shadow with smooth edge falloff.
+        // Soft Gaussian outer drop shadow.
         let spread = max(in.params.w, 2.0);
         let inner_half = max(half_size - vec2<f32>(spread, spread), vec2<f32>(1.0, 1.0));
         let radius = min(in.params.x, min(inner_half.x, inner_half.y));
         let d = sd_rounded_box(p, inner_half, radius);
         let outside = max(d, 0.0);
-        let edge_fade = 1.0 - smoothstep(spread * 0.55, spread, outside);
-        let falloff = exp(-outside * (2.6 / spread)) * edge_fade;
-        let a = clamp(falloff * falloff * in.color.a, 0.0, 1.0);
+        let sigma = max(spread * 0.5, 1.0);
+        let edge_fade = 1.0 - smoothstep(spread * 0.72, spread, outside);
+        let g = exp(-(outside * outside) / (2.0 * sigma * sigma)) * edge_fade;
+        let a = clamp(g * in.color.a, 0.0, 1.0);
         return vec4<f32>(in.color.rgb * a, a);
     }
 
@@ -165,21 +218,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var d_icon = 100.0;
 
     if kind == 2 {
-        // Play triangle.
         d_icon = sd_triangle_right(p, icon_r);
     } else if kind == 3 {
-        // Pause two bars.
         let bar_b = vec2<f32>(icon_r * 0.17, icon_r * 0.54);
         let d1 = sd_rounded_box(p - vec2<f32>(-icon_r * 0.27, 0.0), bar_b, 1.2);
         let d2 = sd_rounded_box(p - vec2<f32>( icon_r * 0.27, 0.0), bar_b, 1.2);
         d_icon = min(d1, d2);
     } else if kind == 4 {
-        // Previous: left bar + left-pointing triangle.
         let d_bar = sd_rounded_box(p - vec2<f32>(-icon_r * 0.42, 0.0), vec2<f32>(icon_r * 0.11, icon_r * 0.48), 0.9);
         let d_tri = sd_triangle_right(vec2<f32>(-(p.x - icon_r * 0.12), p.y), icon_r * 0.84);
         d_icon = min(d_bar, d_tri);
     } else if kind == 5 {
-        // Next: right-pointing triangle + right bar.
         let d_tri = sd_triangle_right(vec2<f32>(p.x + icon_r * 0.12, p.y), icon_r * 0.84);
         let d_bar = sd_rounded_box(p - vec2<f32>(icon_r * 0.42, 0.0), vec2<f32>(icon_r * 0.11, icon_r * 0.48), 0.9);
         d_icon = min(d_tri, d_bar);

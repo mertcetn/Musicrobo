@@ -1,8 +1,10 @@
+pub mod backdrop;
 pub mod msdf;
 pub mod palette;
 pub mod shape;
 pub mod text;
 
+use backdrop::fallback_glass_backdrop;
 use bytemuck::{Pod, Zeroable};
 use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas, TextShapeOptions};
 use musicrobo_core::{
@@ -266,18 +268,20 @@ pub fn controls_layout(rect: PixelRect) -> ControlsLayout {
 fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
     let s = scale.clamp(0.5, 1.0);
     let pad_x = 24.0 * s;
-    let pad_y = 14.0 * s;
+    let pad_top = 16.0 * s;
+    let pad_bottom = 18.0 * s;
     let content_left = rect.left + pad_x;
     let content_right = (rect.right - pad_x).max(content_left + 160.0 * s);
 
-    let eyebrow_h = 18.0 * s;
-    let eyebrow_top = rect.top + pad_y;
-    let eq_size = 14.0 * s;
+    let eyebrow_h = 14.0 * s;
+    let eyebrow_top = rect.top + pad_top;
+    let eq_w = 13.0 * s; // 3 bars * 3px + 2 gaps * 2px
+    let eq_h = 12.0 * s;
     let eq_area = PixelRect {
         left: content_left,
-        top: eyebrow_top + 2.0 * s,
-        right: content_left + eq_size,
-        bottom: eyebrow_top + 2.0 * s + eq_size,
+        top: eyebrow_top + (eyebrow_h - eq_h) * 0.5,
+        right: content_left + eq_w,
+        bottom: eyebrow_top + (eyebrow_h + eq_h) * 0.5,
     };
 
     let timer_w = (96.0 * s).min((content_right - content_left) * 0.34);
@@ -296,7 +300,7 @@ fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
         bottom: eyebrow_top + eyebrow_h,
     };
 
-    let pb_bottom = rect.bottom - pad_y;
+    let pb_bottom = rect.bottom - pad_bottom;
     let progress_bar = PixelRect {
         left: content_left,
         top: pb_bottom - 4.0 * s,
@@ -305,12 +309,12 @@ fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
     };
 
     let mid_top = eyebrow_top + eyebrow_h + 4.0 * s;
-    let mid_bottom = (progress_bar.top - 8.0 * s).max(mid_top + 48.0 * s);
+    let mid_bottom = (progress_bar.top - 6.0 * s).max(mid_top + 48.0 * s);
     let mid_cy = (mid_top + mid_bottom) * 0.5;
 
-    let small_size = 34.0 * s;
-    let play_size = 50.0 * s;
-    let gap = 12.0 * s;
+    let small_size = 44.0 * s;
+    let play_size = 52.0 * s;
+    let gap = 6.0 * s;
 
     let next_btn = PixelRect {
         left: content_right - small_size,
@@ -331,9 +335,9 @@ fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
         bottom: mid_cy + small_size * 0.5,
     };
 
-    let text_right = (prev_btn.left - 16.0 * s).max(content_left + 48.0 * s);
-    let title_h = 28.0 * s;
-    let artist_h = 18.0 * s;
+    let text_right = (prev_btn.left - 14.0 * s).max(content_left + 48.0 * s);
+    let title_h = 30.0 * s;
+    let artist_h = 19.0 * s;
     let text_total_h = title_h + 2.0 * s + artist_h;
     let text_top = mid_cy - text_total_h * 0.5;
 
@@ -436,11 +440,24 @@ struct CachedLabel {
     width: u32,
     height: u32,
     font_bits: u32,
-    bold: bool,
+    weight: u16,
+    letter_spacing_bits: u32,
+    line_height_bits: u32,
     monospace: bool,
     single_line: bool,
     align: TextAlign,
     bind_group: wgpu::BindGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UiTexSource {
+    Dummy,
+    ControlsBackdrop,
+    IconPrev,
+    IconPlay,
+    IconPause,
+    IconNext,
+    Label(String),
 }
 
 struct CachedShape {
@@ -665,6 +682,7 @@ enum WidgetDirtySignature {
         show_progress_bar: bool,
         glass_bits: u32,
         accent_bits: [u32; 3],
+        backdrop_gen: u64,
         rect: (i32, i32, u32, u32),
         scale_bits: u32,
     },
@@ -762,6 +780,13 @@ pub struct VisualizerSceneRenderer {
     ui_tex_bind_layout: wgpu::BindGroupLayout,
     ui_sampler: wgpu::Sampler,
     dummy_label_bind_group: wgpu::BindGroup,
+    controls_backdrop_tex: wgpu::Texture,
+    controls_backdrop_bg: wgpu::BindGroup,
+    controls_backdrop_gen: u64,
+    icon_prev_bg: wgpu::BindGroup,
+    icon_play_bg: wgpu::BindGroup,
+    icon_pause_bg: wgpu::BindGroup,
+    icon_next_bg: wgpu::BindGroup,
     label_cache: HashMap<String, CachedLabel>,
     text_rasterizer: TextRasterizer,
     ui_vertex_buf: wgpu::Buffer,
@@ -1168,6 +1193,55 @@ impl VisualizerSceneRenderer {
         let dummy_label_bind_group =
             create_tex_bind_group(&device, &ui_tex_bind_layout, &dummy_tex, &ui_sampler);
 
+        let initial_backdrop = fallback_glass_backdrop(150, 30, [28, 52, 138]);
+        let controls_backdrop_tex = create_rgba_texture(
+            &device,
+            &queue,
+            150,
+            30,
+            &initial_backdrop,
+            "controls-backdrop-tex",
+        );
+        let controls_backdrop_bg = create_tex_bind_group(
+            &device,
+            &ui_tex_bind_layout,
+            &controls_backdrop_tex,
+            &ui_sampler,
+        );
+
+        let icon_prev_bg = rasterize_svg_icon_unorm(
+            &device,
+            &queue,
+            &ui_tex_bind_layout,
+            &ui_sampler,
+            ICON_PREV_SVG,
+            "icon-prev",
+        );
+        let icon_play_bg = rasterize_svg_icon_unorm(
+            &device,
+            &queue,
+            &ui_tex_bind_layout,
+            &ui_sampler,
+            ICON_PLAY_SVG,
+            "icon-play",
+        );
+        let icon_pause_bg = rasterize_svg_icon_unorm(
+            &device,
+            &queue,
+            &ui_tex_bind_layout,
+            &ui_sampler,
+            ICON_PAUSE_SVG,
+            "icon-pause",
+        );
+        let icon_next_bg = rasterize_svg_icon_unorm(
+            &device,
+            &queue,
+            &ui_tex_bind_layout,
+            &ui_sampler,
+            ICON_NEXT_SVG,
+            "icon-next",
+        );
+
         let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ui-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),
@@ -1313,6 +1387,13 @@ impl VisualizerSceneRenderer {
             ui_tex_bind_layout,
             ui_sampler,
             dummy_label_bind_group,
+            controls_backdrop_tex,
+            controls_backdrop_bg,
+            controls_backdrop_gen: 0,
+            icon_prev_bg,
+            icon_play_bg,
+            icon_pause_bg,
+            icon_next_bg,
             label_cache: HashMap::new(),
             text_rasterizer: TextRasterizer::new(),
             ui_vertex_buf,
@@ -1444,17 +1525,52 @@ impl VisualizerSceneRenderer {
         }
     }
 
+    /// Updates the blurred desktop/wallpaper backdrop sampled by `PlaybackControls`.
+    pub fn set_controls_backdrop_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        generation: u64,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if rgba.len() < (w as usize) * (h as usize) * 4 {
+            return;
+        }
+        let tex = create_rgba_texture(
+            &self.device,
+            &self.queue,
+            w,
+            h,
+            &rgba[..(w as usize) * (h as usize) * 4],
+            "controls-backdrop-tex",
+        );
+        self.controls_backdrop_bg = create_tex_bind_group(
+            &self.device,
+            &self.ui_tex_bind_layout,
+            &tex,
+            &self.ui_sampler,
+        );
+        self.controls_backdrop_tex = tex;
+        self.controls_backdrop_gen = generation;
+    }
+
     fn ensure_label_bind_group(&mut self, slot: &str, text: &str, spec: LabelSpec) {
         let w = spec.width.max(4);
         let h = spec.height.max(4);
         let font_bits = spec.font_size.to_bits();
+        let ls_bits = spec.letter_spacing_em.to_bits();
+        let lh_bits = spec.line_height_mult.to_bits();
         let needs_rebuild = match self.label_cache.get(slot) {
             Some(existing) => {
                 existing.text != text
                     || existing.width != w
                     || existing.height != h
                     || existing.font_bits != font_bits
-                    || existing.bold != spec.bold
+                    || existing.weight != spec.weight
+                    || existing.letter_spacing_bits != ls_bits
+                    || existing.line_height_bits != lh_bits
                     || existing.monospace != spec.monospace
                     || existing.single_line != spec.single_line
                     || existing.align != spec.align
@@ -1484,7 +1600,9 @@ impl VisualizerSceneRenderer {
                 width: w,
                 height: h,
                 font_bits,
-                bold: spec.bold,
+                weight: spec.weight,
+                letter_spacing_bits: ls_bits,
+                line_height_bits: lh_bits,
                 monospace: spec.monospace,
                 single_line: spec.single_line,
                 align: spec.align,
@@ -1535,9 +1653,9 @@ impl VisualizerSceneRenderer {
         let screen_h = self.config.height as f32;
         self.write_screen_uniforms(screen_w, screen_h);
 
-        // Collect UI draw batches: (solid cards + icons first, then textured labels).
-        let mut solid_instances: Vec<UiInstance> = Vec::new();
-        let mut label_draws: Vec<(String, UiInstance)> = Vec::new();
+        // Collect UI draw batches in exact paint order so cards, backdrop, SVG icons, and labels
+        // compose cleanly without breaking layering.
+        let mut ui_draws: Vec<(UiTexSource, UiInstance)> = Vec::new();
         let mut lyrics_instances: Vec<LyricsInstance> = Vec::new();
         let mut radial_widget: Option<&WidgetConfig> = None;
 
@@ -1551,12 +1669,15 @@ impl VisualizerSceneRenderer {
         if state.edit_mode {
             let banner_w = 560.0f32.min(screen_w - 40.0);
             let banner_left = (screen_w - banner_w) * 0.5;
-            solid_instances.push(UiInstance {
-                rect: [banner_left, 16.0, banner_w, 36.0],
-                color: [0.06, 0.08, 0.13, 0.85],
-                border_color: [accent[0], accent[1], accent[2], 0.85],
-                params: [18.0, 1.5, 0.0, 0.0],
-            });
+            ui_draws.push((
+                UiTexSource::Dummy,
+                UiInstance {
+                    rect: [banner_left, 16.0, banner_w, 36.0],
+                    color: [0.06, 0.08, 0.13, 0.85],
+                    border_color: [accent[0], accent[1], accent[2], 0.85],
+                    params: [18.0, 1.5, 0.0, 0.0],
+                },
+            ));
             self.ensure_label_bind_group(
                 "edit_banner",
                 "EDIT MODE  ·  Drag widgets, resize corner, or click controls  ·  Ctrl+Shift+E / Esc to lock",
@@ -1564,15 +1685,17 @@ impl VisualizerSceneRenderer {
                     width: banner_w as u32,
                     height: 26,
                     font_size: 13.0,
-                    bold: false,
+                    weight: 400,
+                    letter_spacing_em: 0.0,
+                    line_height_mult: 1.25,
                     monospace: false,
                     single_line: true,
                     color_rgba: [237, 237, 237, 255],
                     align: TextAlign::Center,
                 },
             );
-            label_draws.push((
-                "edit_banner".to_string(),
+            ui_draws.push((
+                UiTexSource::Label("edit_banner".to_string()),
                 UiInstance {
                     rect: [banner_left, 23.0, banner_w, 26.0],
                     color: [0.95, 0.98, 1.0, 1.0],
@@ -1582,20 +1705,26 @@ impl VisualizerSceneRenderer {
             ));
 
             if state.snap_guides.vertical_center {
-                solid_instances.push(UiInstance {
-                    rect: [screen_w * 0.5 - 1.0, 0.0, 2.0, screen_h],
-                    color: [accent[0], accent[1], accent[2], 0.45],
-                    border_color: [0.0; 4],
-                    params: [0.0, 0.0, 0.0, 0.0],
-                });
+                ui_draws.push((
+                    UiTexSource::Dummy,
+                    UiInstance {
+                        rect: [screen_w * 0.5 - 1.0, 0.0, 2.0, screen_h],
+                        color: [accent[0], accent[1], accent[2], 0.45],
+                        border_color: [0.0; 4],
+                        params: [0.0, 0.0, 0.0, 0.0],
+                    },
+                ));
             }
             if state.snap_guides.horizontal_center {
-                solid_instances.push(UiInstance {
-                    rect: [0.0, screen_h * 0.5 - 1.0, screen_w, 2.0],
-                    color: [accent[0], accent[1], accent[2], 0.45],
-                    border_color: [0.0; 4],
-                    params: [0.0, 0.0, 0.0, 0.0],
-                });
+                ui_draws.push((
+                    UiTexSource::Dummy,
+                    UiInstance {
+                        rect: [0.0, screen_h * 0.5 - 1.0, screen_w, 2.0],
+                        color: [accent[0], accent[1], accent[2], 0.45],
+                        border_color: [0.0; 4],
+                        params: [0.0, 0.0, 0.0, 0.0],
+                    },
+                ));
             }
         }
 
@@ -1640,12 +1769,11 @@ impl VisualizerSceneRenderer {
                         state,
                         accent,
                         accent_hi,
-                        &mut solid_instances,
-                        &mut label_draws,
+                        &mut ui_draws,
                     );
                 }
                 WidgetKind::ClockInfo => {
-                    self.prepare_clock(widget, rect, ui_scale, state.clock_text, &mut label_draws);
+                    self.prepare_clock(widget, rect, ui_scale, state.clock_text, &mut ui_draws);
                 }
                 WidgetKind::KineticLyrics => {
                     let _ = self.prepare_lyrics(
@@ -1663,23 +1791,29 @@ impl VisualizerSceneRenderer {
             // Edit mode selection frame + corner resize handle.
             if state.edit_mode {
                 let is_sel = state.selected_widget == Some(idx);
-                solid_instances.push(UiInstance {
-                    rect: [rect.left, rect.top, rect.width(), rect.height()],
-                    color: [accent[0], accent[1], accent[2], if is_sel { 0.12 } else { 0.04 }],
-                    border_color: [
-                        accent[0],
-                        accent[1],
-                        accent[2],
-                        if is_sel { 0.95 } else { 0.45 },
-                    ],
-                    params: [12.0, if is_sel { 2.0 } else { 1.2 }, 0.0, 0.0],
-                });
-                solid_instances.push(UiInstance {
-                    rect: [rect.right - 14.0, rect.bottom - 14.0, 14.0, 14.0],
-                    color: [accent_hi[0], accent_hi[1], accent_hi[2], 0.95],
-                    border_color: [0.04, 0.06, 0.10, 1.0],
-                    params: [4.0, 1.0, 0.0, 0.0],
-                });
+                ui_draws.push((
+                    UiTexSource::Dummy,
+                    UiInstance {
+                        rect: [rect.left, rect.top, rect.width(), rect.height()],
+                        color: [accent[0], accent[1], accent[2], if is_sel { 0.12 } else { 0.04 }],
+                        border_color: [
+                            accent[0],
+                            accent[1],
+                            accent[2],
+                            if is_sel { 0.95 } else { 0.45 },
+                        ],
+                        params: [12.0, if is_sel { 2.0 } else { 1.2 }, 0.0, 0.0],
+                    },
+                ));
+                ui_draws.push((
+                    UiTexSource::Dummy,
+                    UiInstance {
+                        rect: [rect.right - 14.0, rect.bottom - 14.0, 14.0, 14.0],
+                        color: [accent_hi[0], accent_hi[1], accent_hi[2], 0.95],
+                        border_color: [0.04, 0.06, 0.10, 1.0],
+                        params: [4.0, 1.0, 0.0, 0.0],
+                    },
+                ));
             }
         }
 
@@ -1726,16 +1860,7 @@ impl VisualizerSceneRenderer {
             );
         }
 
-        // Build unified instance buffer: [solid_instances..., label_instances...]
-        let mut all_instances = solid_instances;
-        let solid_count = all_instances.len() as u32;
-        let mut label_ranges: Vec<(String, u32)> = Vec::with_capacity(label_draws.len());
-        for (key, inst) in label_draws {
-            let start = all_instances.len() as u32;
-            all_instances.push(inst);
-            label_ranges.push((key, start));
-        }
-
+        let (all_instances, ui_batches) = pack_ui_batches(ui_draws);
         let ui_count = all_instances.len() as u32;
         if ui_count > 0 {
             upload_vertex_instances(
@@ -1771,8 +1896,7 @@ impl VisualizerSceneRenderer {
             shape_count,
             lyrics_count,
             ui_count,
-            solid_count,
-            &label_ranges,
+            &ui_batches,
         );
         Ok(())
     }
@@ -1786,39 +1910,64 @@ impl VisualizerSceneRenderer {
         state: &SceneRenderState<'_>,
         _accent: [f32; 3],
         _accent_hi: [f32; 3],
-        solid_instances: &mut Vec<UiInstance>,
-        label_draws: &mut Vec<(String, UiInstance)>,
+        ui_draws: &mut Vec<(UiTexSource, UiInstance)>,
     ) -> i32 {
         let layout = controls_layout_scaled(rect, ui_scale);
-        let glass_a = widget.style.glass_opacity.clamp(0.62, 0.90);
+        let frost_strength = (widget.style.glass_opacity / 0.52).clamp(0.45, 1.35);
 
-        let cobalt = srgb_rgb(27, 78, 216);
-        let cobalt_hover = srgb_rgb(36, 89, 235);
-        let dark_ink = srgb_rgb(18, 23, 38);
+        let primary_ink = srgb_rgb(11, 18, 38);     // #0b1226
+        let cobalt = srgb_rgb(22, 66, 208);         // #1642d0
+        let cobalt_hover = srgb_rgb(30, 79, 226);   // subtle hover lift
+        let shadow_navy = srgb_rgb(3, 10, 50);      // rgba(3, 10, 50, 0.32)
         let eq_muted = srgb_rgb(90, 99, 122);
+        let radius = 26.0 * ui_scale;
 
-        // Frosted light glass card with micro-grain and luminous white specular rim (kind = 7).
-        solid_instances.push(UiInstance {
-            rect: [rect.left, rect.top, rect.width(), rect.height()],
-            color: [1.0, 1.0, 1.0, glass_a],
-            border_color: [1.0, 1.0, 1.0, 0.92],
-            params: [24.0 * ui_scale, 1.4 * ui_scale, 7.0, 0.0],
-        });
+        // 1. Soft Gaussian outer card drop shadow: 0 14px 32px rgba(3, 10, 50, 0.32).
+        let card_spread = 32.0 * ui_scale;
+        ui_draws.push((
+            UiTexSource::Dummy,
+            UiInstance {
+                rect: [
+                    rect.left - card_spread,
+                    rect.top - card_spread + 14.0 * ui_scale,
+                    rect.width() + card_spread * 2.0,
+                    rect.height() + card_spread * 2.0,
+                ],
+                color: [shadow_navy[0], shadow_navy[1], shadow_navy[2], 0.32],
+                border_color: [0.0; 4],
+                params: [radius, 0.0, 8.0, card_spread],
+            },
+        ));
 
-        // 3-bar cobalt equalizer glyph in top-left corner.
+        // 2. Real blurred wallpaper frosted glass card (kind = 7, bound to ControlsBackdrop).
+        ui_draws.push((
+            UiTexSource::ControlsBackdrop,
+            UiInstance {
+                rect: [rect.left, rect.top, rect.width(), rect.height()],
+                color: [1.0, 1.0, 1.0, frost_strength],
+                border_color: [1.0, 1.0, 1.0, 0.80],
+                params: [radius, 1.0 * ui_scale, 7.0, 0.0],
+            },
+        ));
+
+        // 3. 3-bar cobalt equalizer glyph in top-left corner (3px bars, 2px gap, heights 0.59/0.92/0.99 of 12px).
         let eq_col = if state.is_playing { cobalt } else { eq_muted };
-        let eq_heights = [8.0 * ui_scale, 13.0 * ui_scale, 10.0 * ui_scale];
+        let eq_h_full = layout.eq_area.height();
+        let eq_heights = [eq_h_full * 0.59, eq_h_full * 0.92, eq_h_full * 0.99];
         let bar_w = 3.0 * ui_scale;
         let bar_gap = 2.0 * ui_scale;
         for (idx, h) in eq_heights.iter().enumerate() {
             let x = layout.eq_area.left + idx as f32 * (bar_w + bar_gap);
             let y = layout.eq_area.bottom - *h;
-            solid_instances.push(UiInstance {
-                rect: [x, y, bar_w, *h],
-                color: [eq_col[0], eq_col[1], eq_col[2], 1.0],
-                border_color: [0.0; 4],
-                params: [1.5 * ui_scale, 0.0, 0.0, 0.0],
-            });
+            ui_draws.push((
+                UiTexSource::Dummy,
+                UiInstance {
+                    rect: [x, y, bar_w, *h],
+                    color: [eq_col[0], eq_col[1], eq_col[2], 1.0],
+                    border_color: [0.0; 4],
+                    params: [1.5 * ui_scale, 0.0, 0.0, 0.0],
+                },
+            ));
         }
 
         let (eyebrow_text, display_title, display_artist) = format_playback_labels(
@@ -1835,16 +1984,18 @@ impl VisualizerSceneRenderer {
             LabelSpec {
                 width: layout.eyebrow_area.width() as u32,
                 height: layout.eyebrow_area.height() as u32,
-                font_size: 11.5 * ui_scale,
-                bold: true,
+                font_size: 11.0 * ui_scale,
+                weight: 600,
+                letter_spacing_em: 0.08,
+                line_height_mult: 1.15,
                 monospace: false,
                 single_line: true,
-                color_rgba: [29, 36, 54, 235],
+                color_rgba: [30, 41, 59, 255],
                 align: TextAlign::Left,
             },
         );
-        label_draws.push((
-            eyebrow_slot,
+        ui_draws.push((
+            UiTexSource::Label(eyebrow_slot),
             UiInstance {
                 rect: [
                     layout.eyebrow_area.left,
@@ -1852,12 +2003,14 @@ impl VisualizerSceneRenderer {
                     layout.eyebrow_area.width(),
                     layout.eyebrow_area.height(),
                 ],
-                color: [1.0, 1.0, 1.0, 0.96],
+                color: [1.0, 1.0, 1.0, 1.0],
                 border_color: [0.0; 4],
                 params: [0.0, 0.0, 1.0, 0.0],
             },
         ));
 
+        let height_fit = (rect.height() / (118.0 * ui_scale)).clamp(0.75, 1.0);
+        let title_font = (26.0 * ui_scale * height_fit).clamp(16.0 * ui_scale, 28.0 * ui_scale);
         let title_slot = format!("{}:track_title", widget.id);
         self.ensure_label_bind_group(
             &title_slot,
@@ -1865,16 +2018,18 @@ impl VisualizerSceneRenderer {
             LabelSpec {
                 width: layout.title_area.width() as u32,
                 height: layout.title_area.height() as u32,
-                font_size: 22.0 * ui_scale,
-                bold: true,
+                font_size: title_font,
+                weight: 700,
+                letter_spacing_em: -0.01,
+                line_height_mult: 1.10,
                 monospace: false,
                 single_line: true,
-                color_rgba: [15, 19, 32, 255],
+                color_rgba: [11, 18, 38, 255],
                 align: TextAlign::Left,
             },
         );
-        label_draws.push((
-            title_slot,
+        ui_draws.push((
+            UiTexSource::Label(title_slot),
             UiInstance {
                 rect: [
                     layout.title_area.left,
@@ -1882,7 +2037,7 @@ impl VisualizerSceneRenderer {
                     layout.title_area.width(),
                     layout.title_area.height(),
                 ],
-                color: [1.0, 1.0, 1.0, 0.98],
+                color: [1.0, 1.0, 1.0, 1.0],
                 border_color: [0.0; 4],
                 params: [0.0, 0.0, 1.0, 0.0],
             },
@@ -1895,16 +2050,18 @@ impl VisualizerSceneRenderer {
             LabelSpec {
                 width: layout.artist_area.width() as u32,
                 height: layout.artist_area.height() as u32,
-                font_size: 13.5 * ui_scale,
-                bold: false,
+                font_size: 14.0 * ui_scale,
+                weight: 400,
+                letter_spacing_em: 0.0,
+                line_height_mult: 1.25,
                 monospace: false,
                 single_line: true,
-                color_rgba: [44, 53, 73, 240],
+                color_rgba: [30, 41, 59, 255],
                 align: TextAlign::Left,
             },
         );
-        label_draws.push((
-            artist_slot,
+        ui_draws.push((
+            UiTexSource::Label(artist_slot),
             UiInstance {
                 rect: [
                     layout.artist_area.left,
@@ -1912,7 +2069,7 @@ impl VisualizerSceneRenderer {
                     layout.artist_area.width(),
                     layout.artist_area.height(),
                 ],
-                color: [1.0, 1.0, 1.0, 0.96],
+                color: [1.0, 1.0, 1.0, 1.0],
                 border_color: [0.0; 4],
                 params: [0.0, 0.0, 1.0, 0.0],
             },
@@ -1927,15 +2084,17 @@ impl VisualizerSceneRenderer {
                     width: layout.timer_area.width() as u32,
                     height: layout.timer_area.height() as u32,
                     font_size: 12.0 * ui_scale,
-                    bold: false,
+                    weight: 400,
+                    letter_spacing_em: 0.0,
+                    line_height_mult: 1.15,
                     monospace: false,
                     single_line: true,
-                    color_rgba: [34, 42, 60, 235],
+                    color_rgba: [30, 41, 59, 255],
                     align: TextAlign::Right,
                 },
             );
-            label_draws.push((
-                timer_slot,
+            ui_draws.push((
+                UiTexSource::Label(timer_slot),
                 UiInstance {
                     rect: [
                         layout.timer_area.left,
@@ -1943,7 +2102,7 @@ impl VisualizerSceneRenderer {
                         layout.timer_area.width(),
                         layout.timer_area.height(),
                     ],
-                    color: [1.0, 1.0, 1.0, 0.96],
+                    color: [1.0, 1.0, 1.0, 1.0],
                     border_color: [0.0; 4],
                     params: [0.0, 0.0, 1.0, 0.0],
                 },
@@ -1954,12 +2113,15 @@ impl VisualizerSceneRenderer {
         let mut progress_px = 0;
         if widget.style.show_progress_bar {
             let pb = layout.progress_bar;
-            solid_instances.push(UiInstance {
-                rect: [pb.left, pb.top, pb.width(), pb.height()],
-                color: [dark_ink[0], dark_ink[1], dark_ink[2], 0.16],
-                border_color: [0.0; 4],
-                params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
-            });
+            ui_draws.push((
+                UiTexSource::Dummy,
+                UiInstance {
+                    rect: [pb.left, pb.top, pb.width(), pb.height()],
+                    color: [primary_ink[0], primary_ink[1], primary_ink[2], 0.20],
+                    border_color: [0.0; 4],
+                    params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
+                },
+            ));
             let progress = if state.duration_ms > 0 {
                 (state.position_ms as f32 / state.duration_ms as f32).clamp(0.0, 1.0)
             } else {
@@ -1967,26 +2129,32 @@ impl VisualizerSceneRenderer {
             };
             let fill_w = (pb.width() * progress).max(6.0 * ui_scale);
             progress_px = fill_w.round() as i32;
-            solid_instances.push(UiInstance {
-                rect: [pb.left, pb.top, fill_w, pb.height()],
-                color: [cobalt[0], cobalt[1], cobalt[2], 1.0],
-                border_color: [0.0; 4],
-                params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
-            });
+            ui_draws.push((
+                UiTexSource::Dummy,
+                UiInstance {
+                    rect: [pb.left, pb.top, fill_w, pb.height()],
+                    color: [cobalt[0], cobalt[1], cobalt[2], 1.0],
+                    border_color: [0.0; 4],
+                    params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
+                },
+            ));
 
             if seek_hover {
                 let dot_d = 9.0 * ui_scale;
-                solid_instances.push(UiInstance {
-                    rect: [
-                        pb.left + fill_w - dot_d * 0.5,
-                        pb.center_y() - dot_d * 0.5,
-                        dot_d,
-                        dot_d,
-                    ],
-                    color: [cobalt_hover[0], cobalt_hover[1], cobalt_hover[2], 1.0],
-                    border_color: [1.0, 1.0, 1.0, 0.9],
-                    params: [dot_d * 0.5, 1.0 * ui_scale, 0.0, 0.0],
-                });
+                ui_draws.push((
+                    UiTexSource::Dummy,
+                    UiInstance {
+                        rect: [
+                            pb.left + fill_w - dot_d * 0.5,
+                            pb.center_y() - dot_d * 0.5,
+                            dot_d,
+                            dot_d,
+                        ],
+                        color: [cobalt_hover[0], cobalt_hover[1], cobalt_hover[2], 1.0],
+                        border_color: [1.0, 1.0, 1.0, 0.9],
+                        params: [dot_d * 0.5, 1.0 * ui_scale, 0.0, 0.0],
+                    },
+                ));
             }
         }
 
@@ -1994,98 +2162,123 @@ impl VisualizerSceneRenderer {
         let play_hover = state.hovered_control == Some(ControlButton::PlayPause);
         let next_hover = state.hovered_control == Some(ControlButton::Next);
 
-        // Previous icon button (subtle frosted circle only on hover).
+        // Previous icon button (44x44 hit circle, 20x20 resvg SVG glyph).
         if prev_hover {
-            solid_instances.push(UiInstance {
-                rect: [
-                    layout.prev_btn.left,
-                    layout.prev_btn.top,
-                    layout.prev_btn.width(),
-                    layout.prev_btn.height(),
-                ],
-                color: [dark_ink[0], dark_ink[1], dark_ink[2], 0.10],
-                border_color: [0.0; 4],
-                params: [layout.prev_btn.width() * 0.5, 0.0, 0.0, 0.0],
-            });
+            ui_draws.push((
+                UiTexSource::Dummy,
+                UiInstance {
+                    rect: [
+                        layout.prev_btn.left,
+                        layout.prev_btn.top,
+                        layout.prev_btn.width(),
+                        layout.prev_btn.height(),
+                    ],
+                    color: [primary_ink[0], primary_ink[1], primary_ink[2], 0.10],
+                    border_color: [0.0; 4],
+                    params: [layout.prev_btn.width() * 0.5, 0.0, 0.0, 0.0],
+                },
+            ));
         }
-        let small_inset = 7.0 * ui_scale;
-        solid_instances.push(UiInstance {
-            rect: [
-                layout.prev_btn.left + small_inset,
-                layout.prev_btn.top + small_inset,
-                (layout.prev_btn.width() - small_inset * 2.0).max(8.0 * ui_scale),
-                (layout.prev_btn.height() - small_inset * 2.0).max(8.0 * ui_scale),
-            ],
-            color: [dark_ink[0], dark_ink[1], dark_ink[2], if prev_hover { 1.0 } else { 0.88 }],
-            border_color: [0.0; 4],
-            params: [0.0, 0.0, 4.0, 0.0],
-        });
+        let small_icon = 20.0 * ui_scale;
+        ui_draws.push((
+            UiTexSource::IconPrev,
+            UiInstance {
+                rect: [
+                    layout.prev_btn.center_x() - small_icon * 0.5,
+                    layout.prev_btn.center_y() - small_icon * 0.5,
+                    small_icon,
+                    small_icon,
+                ],
+                color: [primary_ink[0], primary_ink[1], primary_ink[2], 1.0],
+                border_color: [0.0; 4],
+                params: [0.0, 0.0, 9.0, 0.0],
+            },
+        ));
 
-        // Soft cobalt drop shadow under the circular Play/Pause button (kind = 8).
-        let spread = 14.0 * ui_scale;
-        solid_instances.push(UiInstance {
-            rect: [
-                layout.play_btn.left - spread,
-                layout.play_btn.top - spread + 5.0 * ui_scale,
-                layout.play_btn.width() + spread * 2.0,
-                layout.play_btn.height() + spread * 2.0,
-            ],
-            color: [cobalt[0], cobalt[1], cobalt[2], if play_hover { 0.42 } else { 0.30 }],
-            border_color: [0.0; 4],
-            params: [layout.play_btn.width() * 0.5, 0.0, 8.0, spread],
-        });
+        // Play/Pause shadow: 0 6px 14px rgba(22, 66, 208, 0.40).
+        let play_spread = 14.0 * ui_scale;
+        ui_draws.push((
+            UiTexSource::Dummy,
+            UiInstance {
+                rect: [
+                    layout.play_btn.left - play_spread,
+                    layout.play_btn.top - play_spread + 6.0 * ui_scale,
+                    layout.play_btn.width() + play_spread * 2.0,
+                    layout.play_btn.height() + play_spread * 2.0,
+                ],
+                color: [cobalt[0], cobalt[1], cobalt[2], if play_hover { 0.50 } else { 0.40 }],
+                border_color: [0.0; 4],
+                params: [layout.play_btn.width() * 0.5, 0.0, 8.0, play_spread],
+            },
+        ));
 
-        // Prominent circular cobalt Play/Pause button with crisp white glyph.
+        // 52x52 cobalt circle + 22x22 white resvg Play/Pause SVG glyph.
         let play_fill = if play_hover { cobalt_hover } else { cobalt };
-        solid_instances.push(UiInstance {
-            rect: [
-                layout.play_btn.left,
-                layout.play_btn.top,
-                layout.play_btn.width(),
-                layout.play_btn.height(),
-            ],
-            color: [play_fill[0], play_fill[1], play_fill[2], 1.0],
-            border_color: [1.0, 1.0, 1.0, 0.25],
-            params: [layout.play_btn.width() * 0.5, 1.0 * ui_scale, 0.0, 0.0],
-        });
-        let play_inset = 13.0 * ui_scale;
-        solid_instances.push(UiInstance {
-            rect: [
-                layout.play_btn.left + play_inset,
-                layout.play_btn.top + play_inset,
-                (layout.play_btn.width() - play_inset * 2.0).max(10.0 * ui_scale),
-                (layout.play_btn.height() - play_inset * 2.0).max(10.0 * ui_scale),
-            ],
-            color: [1.0, 1.0, 1.0, 0.98],
-            border_color: [0.0; 4],
-            params: [0.0, 0.0, if state.is_playing { 3.0 } else { 2.0 }, 0.0],
-        });
-
-        // Next icon button.
-        if next_hover {
-            solid_instances.push(UiInstance {
+        ui_draws.push((
+            UiTexSource::Dummy,
+            UiInstance {
                 rect: [
-                    layout.next_btn.left,
-                    layout.next_btn.top,
-                    layout.next_btn.width(),
-                    layout.next_btn.height(),
+                    layout.play_btn.left,
+                    layout.play_btn.top,
+                    layout.play_btn.width(),
+                    layout.play_btn.height(),
                 ],
-                color: [dark_ink[0], dark_ink[1], dark_ink[2], 0.10],
+                color: [play_fill[0], play_fill[1], play_fill[2], 1.0],
                 border_color: [0.0; 4],
-                params: [layout.next_btn.width() * 0.5, 0.0, 0.0, 0.0],
-            });
+                params: [layout.play_btn.width() * 0.5, 0.0, 0.0, 0.0],
+            },
+        ));
+        let play_icon = 22.0 * ui_scale;
+        ui_draws.push((
+            if state.is_playing {
+                UiTexSource::IconPause
+            } else {
+                UiTexSource::IconPlay
+            },
+            UiInstance {
+                rect: [
+                    layout.play_btn.center_x() - play_icon * 0.5,
+                    layout.play_btn.center_y() - play_icon * 0.5,
+                    play_icon,
+                    play_icon,
+                ],
+                color: [1.0, 1.0, 1.0, 1.0],
+                border_color: [0.0; 4],
+                params: [0.0, 0.0, 9.0, 0.0],
+            },
+        ));
+
+        // Next icon button (44x44 hit circle, 20x20 resvg SVG glyph).
+        if next_hover {
+            ui_draws.push((
+                UiTexSource::Dummy,
+                UiInstance {
+                    rect: [
+                        layout.next_btn.left,
+                        layout.next_btn.top,
+                        layout.next_btn.width(),
+                        layout.next_btn.height(),
+                    ],
+                    color: [primary_ink[0], primary_ink[1], primary_ink[2], 0.10],
+                    border_color: [0.0; 4],
+                    params: [layout.next_btn.width() * 0.5, 0.0, 0.0, 0.0],
+                },
+            ));
         }
-        solid_instances.push(UiInstance {
-            rect: [
-                layout.next_btn.left + small_inset,
-                layout.next_btn.top + small_inset,
-                (layout.next_btn.width() - small_inset * 2.0).max(8.0 * ui_scale),
-                (layout.next_btn.height() - small_inset * 2.0).max(8.0 * ui_scale),
-            ],
-            color: [dark_ink[0], dark_ink[1], dark_ink[2], if next_hover { 1.0 } else { 0.88 }],
-            border_color: [0.0; 4],
-            params: [0.0, 0.0, 5.0, 0.0],
-        });
+        ui_draws.push((
+            UiTexSource::IconNext,
+            UiInstance {
+                rect: [
+                    layout.next_btn.center_x() - small_icon * 0.5,
+                    layout.next_btn.center_y() - small_icon * 0.5,
+                    small_icon,
+                    small_icon,
+                ],
+                color: [primary_ink[0], primary_ink[1], primary_ink[2], 1.0],
+                border_color: [0.0; 4],
+                params: [0.0, 0.0, 9.0, 0.0],
+            },
+        ));
 
         progress_px
     }
@@ -2096,7 +2289,7 @@ impl VisualizerSceneRenderer {
         rect: PixelRect,
         ui_scale: f32,
         clock_text: &str,
-        label_draws: &mut Vec<(String, UiInstance)>,
+        ui_draws: &mut Vec<(UiTexSource, UiInstance)>,
     ) {
         let cw = rect.width().max(80.0 * ui_scale);
         let ch = rect.height().max(40.0 * ui_scale);
@@ -2108,15 +2301,17 @@ impl VisualizerSceneRenderer {
                 width: cw as u32,
                 height: ch as u32,
                 font_size: (ch * 0.58).clamp(12.0 * ui_scale, 48.0 * ui_scale),
-                bold: false,
+                weight: 400,
+                letter_spacing_em: 0.0,
+                line_height_mult: 1.25,
                 monospace: true,
                 single_line: true,
                 color_rgba: [237, 237, 237, 255],
                 align: TextAlign::Center,
             },
         );
-        label_draws.push((
-            clock_slot,
+        ui_draws.push((
+            UiTexSource::Label(clock_slot),
             UiInstance {
                 rect: [rect.left, rect.top, cw, ch],
                 color: [0.92, 0.96, 1.0, 0.92],
@@ -3086,8 +3281,7 @@ impl VisualizerSceneRenderer {
         shape_count: u32,
         lyrics_count: u32,
         ui_count: u32,
-        solid_count: u32,
-        label_ranges: &[(String, u32)],
+        ui_batches: &[(UiTexSource, std::ops::Range<u32>)],
     ) {
         let view = frame
             .texture
@@ -3141,15 +3335,21 @@ impl VisualizerSceneRenderer {
                 pass.set_bind_group(0, &self.ui_uniform_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.ui_vertex_buf.slice(..));
 
-                if solid_count > 0 {
-                    pass.set_bind_group(1, &self.dummy_label_bind_group, &[]);
-                    pass.draw(0..6, 0..solid_count);
-                }
-
-                for (key, inst_idx) in label_ranges {
-                    if let Some(cached) = self.label_cache.get(key) {
-                        pass.set_bind_group(1, &cached.bind_group, &[]);
-                        pass.draw(0..6, *inst_idx..(*inst_idx + 1));
+                for (src, range) in ui_batches {
+                    let bg = match src {
+                        UiTexSource::Dummy => Some(&self.dummy_label_bind_group),
+                        UiTexSource::ControlsBackdrop => Some(&self.controls_backdrop_bg),
+                        UiTexSource::IconPrev => Some(&self.icon_prev_bg),
+                        UiTexSource::IconPlay => Some(&self.icon_play_bg),
+                        UiTexSource::IconPause => Some(&self.icon_pause_bg),
+                        UiTexSource::IconNext => Some(&self.icon_next_bg),
+                        UiTexSource::Label(key) => {
+                            self.label_cache.get(key).map(|c| &c.bind_group)
+                        }
+                    };
+                    if let Some(bind_group) = bg {
+                        pass.set_bind_group(1, bind_group, &[]);
+                        pass.draw(0..6, range.clone());
                     }
                 }
             }
@@ -3176,7 +3376,6 @@ impl VisualizerSceneRenderer {
             self.config.height.max(32)
         };
         let rscale = state.render_scale.clamp(0.5, 1.0);
-        let scale_bits = rscale.to_bits();
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
 
         // Drop slots for widgets removed from the profile (surface drops before visual).
@@ -3197,10 +3396,21 @@ impl VisualizerSceneRenderer {
                 continue;
             }
 
+            // Always keep PlaybackControls and ClockInfo at 100% native DPI for razor-sharp text & vectors.
+            let widget_rscale = if matches!(
+                widget.kind,
+                WidgetKind::PlaybackControls | WidgetKind::ClockInfo
+            ) {
+                1.0
+            } else {
+                rscale
+            };
+            let widget_scale_bits = widget_rscale.to_bits();
+
             let phys_vp = compute_widget_surface_rect(widget, mon_w, mon_h);
             let (wx, wy, ww, wh) = phys_vp;
-            let sw = ((ww as f32 * rscale).round().max(32.0) as u32).min(max_dim);
-            let sh = ((wh as f32 * rscale).round().max(32.0) as u32).min(max_dim);
+            let sw = ((ww as f32 * widget_rscale).round().max(32.0) as u32).min(max_dim);
+            let sh = ((wh as f32 * widget_rscale).round().max(32.0) as u32).min(max_dim);
             let sx = (sw as f32) / (ww as f32);
             let sy = (sh as f32) / (wh as f32);
             let local_ui_scale = sx.min(sy).clamp(0.5, 1.0);
@@ -3213,8 +3423,7 @@ impl VisualizerSceneRenderer {
                 bottom: (phys_widget.bottom - wy as f32) * sy,
             };
 
-            let mut solid_instances: Vec<UiInstance> = Vec::new();
-            let mut label_draws: Vec<(String, UiInstance)> = Vec::new();
+            let mut ui_draws: Vec<(UiTexSource, UiInstance)> = Vec::new();
             let mut lyrics_instances: Vec<LyricsInstance> = Vec::new();
             let mut shape_instances: Vec<ShapeInstance> = Vec::new();
             let mut has_radial = false;
@@ -3243,7 +3452,7 @@ impl VisualizerSceneRenderer {
                         idle_static,
                         key: VisualizerStaticKey {
                             rect: phys_vp,
-                            scale_bits,
+                            scale_bits: widget_scale_bits,
                             shape_mode: widget.style.shape_mode,
                             palette_mode: widget.style.palette_mode,
                             primary_bits: p_col.map(f32::to_bits),
@@ -3274,12 +3483,12 @@ impl VisualizerSceneRenderer {
                         local_rect,
                         local_ui_scale,
                         state.clock_text,
-                        &mut label_draws,
+                        &mut ui_draws,
                     );
                     WidgetDirtySignature::Clock {
                         text: state.clock_text.to_string(),
                         rect: phys_vp,
-                        scale_bits,
+                        scale_bits: widget_scale_bits,
                     }
                 }
                 WidgetKind::PlaybackControls => {
@@ -3290,8 +3499,7 @@ impl VisualizerSceneRenderer {
                         state,
                         accent,
                         accent_hi,
-                        &mut solid_instances,
-                        &mut label_draws,
+                        &mut ui_draws,
                     );
                     WidgetDirtySignature::PlaybackControls {
                         title: state.track_title.to_string(),
@@ -3305,8 +3513,9 @@ impl VisualizerSceneRenderer {
                         show_progress_bar: widget.style.show_progress_bar,
                         glass_bits: widget.style.glass_opacity.to_bits(),
                         accent_bits: accent.map(f32::to_bits),
+                        backdrop_gen: self.controls_backdrop_gen,
                         rect: phys_vp,
-                        scale_bits,
+                        scale_bits: widget_scale_bits,
                     }
                 }
                 WidgetKind::KineticLyrics => {
@@ -3334,7 +3543,7 @@ impl VisualizerSceneRenderer {
                         script_hash: info.script_hash,
                         dynamic_tick: info.dynamic_tick,
                         rect: phys_vp,
-                        scale_bits,
+                        scale_bits: widget_scale_bits,
                     }
                 }
             };
@@ -3371,7 +3580,7 @@ impl VisualizerSceneRenderer {
                     visual,
                     scale_transform,
                     physical_rect: phys_vp,
-                    render_scale_bits: scale_bits,
+                    render_scale_bits: widget_scale_bits,
                     last_dirty: None,
                 }
             };
@@ -3379,7 +3588,7 @@ impl VisualizerSceneRenderer {
             if slot.physical_rect != phys_vp
                 || slot.config.width != sw
                 || slot.config.height != sh
-                || slot.render_scale_bits != scale_bits
+                || slot.render_scale_bits != widget_scale_bits
             {
                 slot.config.width = sw;
                 slot.config.height = sh;
@@ -3391,7 +3600,7 @@ impl VisualizerSceneRenderer {
                     let _ = slot.scale_transform.SetScaleY2((wh as f32) / (sh as f32));
                 }
                 slot.physical_rect = phys_vp;
-                slot.render_scale_bits = scale_bits;
+                slot.render_scale_bits = widget_scale_bits;
                 slot.last_dirty = None;
                 needs_commit = true;
             }
@@ -3427,14 +3636,7 @@ impl VisualizerSceneRenderer {
                 );
             }
 
-            let mut all_instances = solid_instances;
-            let solid_count = all_instances.len() as u32;
-            let mut label_ranges: Vec<(String, u32)> = Vec::with_capacity(label_draws.len());
-            for (key, inst) in label_draws {
-                let start = all_instances.len() as u32;
-                all_instances.push(inst);
-                label_ranges.push((key, start));
-            }
+            let (all_instances, ui_batches) = pack_ui_batches(ui_draws);
             let ui_count = all_instances.len() as u32;
             if ui_count > 0 {
                 upload_vertex_instances(
@@ -3460,8 +3662,7 @@ impl VisualizerSceneRenderer {
                         shape_count,
                         lyrics_count,
                         ui_count,
-                        solid_count,
-                        &label_ranges,
+                        &ui_batches,
                     );
                     slot.last_dirty = Some(sig);
                 }
@@ -3519,6 +3720,110 @@ fn upload_vertex_instances<T: Pod>(
         *cap = next_cap;
     }
     queue.write_buffer(buf, 0, bytemuck::cast_slice(items));
+}
+
+const ICON_PREV_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"><path d="M6 5h2v14H6z"/><path d="M20 5v14L9 12z"/></svg>"##;
+const ICON_PAUSE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"><path d="M7 5h3.6v14H7z"/><path d="M13.4 5H17v14h-3.6z"/></svg>"##;
+const ICON_PLAY_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"><path d="M7 5v14l12-7z"/></svg>"##;
+const ICON_NEXT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"><path d="M16 5h2v14h-2z"/><path d="M4 5v14l11-7z"/></svg>"##;
+
+fn pack_ui_batches(
+    draws: Vec<(UiTexSource, UiInstance)>,
+) -> (Vec<UiInstance>, Vec<(UiTexSource, std::ops::Range<u32>)>) {
+    let mut instances = Vec::with_capacity(draws.len());
+    let mut batches: Vec<(UiTexSource, std::ops::Range<u32>)> = Vec::new();
+    for (src, inst) in draws {
+        let idx = instances.len() as u32;
+        instances.push(inst);
+        if let Some((last_src, last_range)) = batches.last_mut()
+            && *last_src == src
+        {
+            last_range.end = idx + 1;
+            continue;
+        }
+        batches.push((src, idx..(idx + 1)));
+    }
+    (instances, batches)
+}
+
+fn rasterize_svg_icon_unorm(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    svg_doc: &str,
+    label: &str,
+) -> wgpu::BindGroup {
+    let dim = 64u32;
+    let mut rgba = vec![0u8; (dim * dim * 4) as usize];
+    if let Ok(tree) = usvg::Tree::from_str(
+        svg_doc,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    ) && let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(dim, dim)
+    {
+        let size = tree.size();
+        let sx = dim as f32 / size.width().max(1.0);
+        let sy = dim as f32 / size.height().max(1.0);
+        let ts = resvg::tiny_skia::Transform::from_scale(sx, sy);
+        resvg::render(&tree, ts, &mut pixmap.as_mut());
+        rgba = pixmap.take();
+        // Un-premultiply RGB so `Rgba8Unorm` holds crisp straight white alpha coverage.
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let alpha = px[3];
+            if alpha > 0 && alpha < 255 {
+                let a_u32 = alpha as u32;
+                let half = a_u32 / 2;
+                px[0] = ((px[0] as u32 * 255 + half) / a_u32).min(255) as u8;
+                px[1] = ((px[1] as u32 * 255 + half) / a_u32).min(255) as u8;
+                px[2] = ((px[2] as u32 * 255 + half) / a_u32).min(255) as u8;
+            }
+        }
+    }
+    let tex = create_rgba_unorm_texture(device, queue, dim, dim, &rgba, label);
+    create_tex_bind_group(device, layout, &tex, sampler)
+}
+
+fn create_rgba_unorm_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    label: &str,
+) -> wgpu::Texture {
+    let size = wgpu::Extent3d {
+        width: width.max(1),
+        height: height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * size.width),
+            rows_per_image: Some(size.height),
+        },
+        size,
+    );
+    tex
 }
 
 fn create_rgba_texture(

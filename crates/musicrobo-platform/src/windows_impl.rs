@@ -4,9 +4,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW,
+    GetSysColor, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
+    MonitorFromWindow, ReleaseDC, SelectObject, COLOR_DESKTOP,
 };
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -17,16 +20,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GW_HWNDPREV,
-    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-    WindowFromPoint,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_PARENT, GA_ROOT, GW_HWNDNEXT,
+    GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOP, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SMTO_NORMAL,
+    SPI_GETDESKWALLPAPER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetParent,
+    SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WM_CLOSE, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
+    WS_EX_CLIENTEDGE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1115,6 +1119,273 @@ pub fn is_desktop_clickable_at(screen_x: i32, screen_y: i32, overlay_hwnd: isize
         }
         false
     }
+}
+
+/// Downsampled RGBA8 snapshot of a wallpaper window region behind the overlay.
+#[derive(Debug, Clone)]
+pub struct WallpaperBackdropCapture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub is_live: bool,
+}
+
+/// Captures pixels from the first visible wallpaper/sibling window strictly behind `overlay_hwnd`
+/// covering at least 50% of `screen_rect`, downsampled cleanly to `downsample`.
+pub fn capture_wallpaper_backdrop_for_rect(
+    overlay_hwnd: isize,
+    screen_rect: (i32, i32, u32, u32),
+    downsample: u32,
+) -> Option<WallpaperBackdropCapture> {
+    let (rx, ry, rw, rh) = screen_rect;
+    if overlay_hwnd == 0 || rw == 0 || rh == 0 {
+        return None;
+    }
+    let scale = downsample.max(1);
+    let out_w = rw.div_ceil(scale).max(1);
+    let out_h = rh.div_ceil(scale).max(1);
+    let target_area = (rw as i64) * (rh as i64);
+
+    unsafe {
+        let overlay = isize_to_hwnd(overlay_hwnd);
+        if !IsWindow(Some(overlay)).as_bool() {
+            return None;
+        }
+
+        let mut candidate = GetWindow(overlay, GW_HWNDNEXT).ok();
+        for _ in 0..16 {
+            let Some(sib) = candidate.filter(|h| !h.0.is_null()) else {
+                break;
+            };
+            let next = GetWindow(sib, GW_HWNDNEXT).ok();
+
+            if !IsWindowVisible(sib).as_bool() {
+                candidate = next;
+                continue;
+            }
+            let cls = get_class_name(sib);
+            if matches!(cls.as_str(), "SHELLDLL_DefView" | "SysListView32") {
+                candidate = next;
+                continue;
+            }
+
+            let mut sib_rc = RECT::default();
+            if GetWindowRect(sib, &mut sib_rc).is_err() {
+                candidate = next;
+                continue;
+            }
+            let sw = sib_rc.right - sib_rc.left;
+            let sh = sib_rc.bottom - sib_rc.top;
+            if sw <= 0 || sh <= 0 {
+                candidate = next;
+                continue;
+            }
+
+            let ov_l = rx.max(sib_rc.left);
+            let ov_t = ry.max(sib_rc.top);
+            let ov_r = (rx + rw as i32).min(sib_rc.right);
+            let ov_b = (ry + rh as i32).min(sib_rc.bottom);
+            let ov_area = ((ov_r - ov_l).max(0) as i64) * ((ov_b - ov_t).max(0) as i64);
+            if ov_area * 2 < target_area {
+                candidate = next;
+                continue;
+            }
+
+            if let Some(rgba) = capture_hwnd_cropped_rgba(
+                sib,
+                &sib_rc,
+                screen_rect,
+                (out_w, out_h),
+                scale,
+            ) {
+                return Some(WallpaperBackdropCapture {
+                    width: out_w,
+                    height: out_h,
+                    rgba,
+                    is_live: true,
+                });
+            }
+            candidate = next;
+        }
+    }
+    None
+}
+
+unsafe fn capture_hwnd_cropped_rgba(
+    hwnd: HWND,
+    sib_rc: &RECT,
+    screen_rect: (i32, i32, u32, u32),
+    out_size: (u32, u32),
+    scale: u32,
+) -> Option<Vec<u8>> {
+    let (rx, ry, rw, rh) = screen_rect;
+    let (out_w, out_h) = out_size;
+    let win_w = (sib_rc.right - sib_rc.left).max(1);
+    let win_h = (sib_rc.bottom - sib_rc.top).max(1);
+
+    // Guard against huge virtual buffers on pathological windows.
+    if win_w > 8192 || win_h > 8192 {
+        return None;
+    }
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.0.is_null() {
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: win_w,
+                biHeight: -win_h, // Top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default(); 1],
+        };
+
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(
+            Some(screen_dc),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        ) else {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return None;
+        };
+        if dib.0.is_null() || bits_ptr.is_null() {
+            if !dib.0.is_null() {
+                let _ = DeleteObject(dib.into());
+            }
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let old_obj = SelectObject(mem_dc, dib.into());
+        // PW_CLIENTONLY (0x1) | PW_RENDERFULLCONTENT (0x2)
+        let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0x0000_0003)).as_bool();
+
+        let result = if ok {
+            let bgra = std::slice::from_raw_parts(
+                bits_ptr as *const u8,
+                (win_w as usize) * (win_h as usize) * 4,
+            );
+            let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+            let mut non_black = false;
+
+            for oy in 0..out_h {
+                let sy0 = (ry + (oy * scale) as i32 - sib_rc.top).clamp(0, win_h - 1);
+                let sy1 = (sy0 + scale as i32).min(win_h);
+                for ox in 0..out_w {
+                    let sx0 = (rx + (ox * scale) as i32 - sib_rc.left).clamp(0, win_w - 1);
+                    let sx1 = (sx0 + scale as i32).min(win_w);
+
+                    let mut r_acc = 0u32;
+                    let mut g_acc = 0u32;
+                    let mut b_acc = 0u32;
+                    let mut cnt = 0u32;
+
+                    for py in sy0..sy1 {
+                        let row_off = (py as usize) * (win_w as usize) * 4;
+                        for px in sx0..sx1 {
+                            let idx = row_off + (px as usize) * 4;
+                            b_acc += bgra[idx] as u32;
+                            g_acc += bgra[idx + 1] as u32;
+                            r_acc += bgra[idx + 2] as u32;
+                            cnt += 1;
+                        }
+                    }
+
+                    let c = cnt.max(1);
+                    let r = (r_acc / c).min(255) as u8;
+                    let g = (g_acc / c).min(255) as u8;
+                    let b = (b_acc / c).min(255) as u8;
+                    if r != 0 || g != 0 || b != 0 {
+                        non_black = true;
+                    }
+                    let dst = ((oy as usize) * (out_w as usize) + (ox as usize)) * 4;
+                    out[dst] = r;
+                    out[dst + 1] = g;
+                    out[dst + 2] = b;
+                    out[dst + 3] = 255;
+                }
+            }
+
+            if non_black && rw > 0 && rh > 0 {
+                Some(out)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        result
+    }
+}
+
+/// Returns the active Windows desktop static wallpaper image path if configured and readable.
+pub fn current_desktop_wallpaper_path() -> Option<std::path::PathBuf> {
+    let mut buf = [0u16; 1024];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr().cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_ok() {
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let path_str = OsString::from_wide(&buf[..nul])
+            .to_string_lossy()
+            .into_owned();
+        let trimmed = path_str.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let transcoded = std::path::PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Themes")
+            .join("TranscodedWallpaper");
+        if transcoded.is_file() {
+            return Some(transcoded);
+        }
+    }
+    None
+}
+
+/// Returns the Windows desktop solid background color (`COLOR_DESKTOP`) as sRGB `[r, g, b]`.
+pub fn desktop_background_color_rgb() -> [u8; 3] {
+    let c = unsafe { GetSysColor(COLOR_DESKTOP) };
+    [
+        (c & 0xFF) as u8,
+        ((c >> 8) & 0xFF) as u8,
+        ((c >> 16) & 0xFF) as u8,
+    ]
 }
 
 /// Hardware media key fallback when SMTC `Try*Async` rejects a browser or desktop player.
