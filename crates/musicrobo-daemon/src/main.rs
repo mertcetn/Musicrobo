@@ -11,18 +11,17 @@ use musicrobo_media::{
     read_session_thumbnail_bytes, send_media_command,
 };
 use musicrobo_platform::{
-    DesktopAttachment, MediaKeyFallback, TrayCommand, TrayHandle,
+    BackdropCaptureResult, DesktopAttachment, MediaKeyFallback, TrayCommand, TrayHandle,
     attach_behind_desktop_icons_on_monitor, capture_wallpaper_backdrop_for_rect,
     close_windows_for_process_name, current_desktop_wallpaper_path, cursor_screen_pos,
-    desktop_background_color_rgb, ensure_z_order_above_wallpaper, enumerate_display_monitors,
-    find_pids_by_name, is_desktop_clickable_at, is_desktop_monitor_occluded, is_left_mouse_down,
-    local_clock_hhmm, reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
+    ensure_z_order_above_wallpaper, enumerate_display_monitors, find_pids_by_name,
+    is_desktop_clickable_at, is_desktop_monitor_occluded, is_left_mouse_down, local_clock_hhmm,
+    reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
 };
-use musicrobo_render::backdrop::{
-    StaticWallpaperCache, blur_and_saturate_backdrop, fallback_glass_backdrop,
-};
+use musicrobo_render::backdrop::{StaticWallpaperCache, blur_and_saturate_backdrop};
 use musicrobo_render::{
-    ControlButton, SceneRenderState, VisualizerSceneRenderer, hit_test_controls,
+    ControlButton, ControlsBackdropMode, SceneRenderState, VisualizerSceneRenderer,
+    hit_test_controls,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -582,35 +581,101 @@ impl DaemonApp {
             padded_local.3,
         );
 
-        let raw_padded = capture_wallpaper_backdrop_for_rect(overlay_hwnd, padded_screen, DOWNSAMPLE)
-            .map(|c| (c.width, c.height, c.rgba))
-            .or_else(|| {
+        enum ResolvedBackdrop {
+            Blurred {
+                width: u32,
+                height: u32,
+                rgba: Vec<u8>,
+                mode: ControlsBackdropMode,
+            },
+            Translucent,
+        }
+
+        let resolved = match capture_wallpaper_backdrop_for_rect(
+            overlay_hwnd,
+            padded_screen,
+            DOWNSAMPLE,
+        ) {
+            BackdropCaptureResult::Captured(cap) => {
+                let (w, h, rgba) = blur_and_saturate_backdrop(
+                    &cap.rgba,
+                    cap.width,
+                    cap.height,
+                    PAD_DS,
+                    PAD_DS,
+                    5.5,
+                    1.5,
+                );
+                ResolvedBackdrop::Blurred {
+                    width: w,
+                    height: h,
+                    rgba,
+                    mode: ControlsBackdropMode::LiveBlurred,
+                }
+            }
+            BackdropCaptureResult::LiveWallpaperUnreadable => ResolvedBackdrop::Translucent,
+            BackdropCaptureResult::NoLiveWallpaper => {
                 let path = current_desktop_wallpaper_path();
-                self.wallpaper_cache.sample_padded_rect(
+                if let Some((bw, bh, raw)) = self.wallpaper_cache.sample_padded_rect(
                     path.as_deref(),
                     (mon_w, mon_h),
                     padded_local,
                     DOWNSAMPLE,
-                )
-            });
-
-        let (out_w, out_h, out_rgba) = if let Some((bw, bh, raw)) = raw_padded {
-            blur_and_saturate_backdrop(&raw, bw, bh, PAD_DS, PAD_DS, 5.5, 1.5)
-        } else {
-            let w = card_rect.2.div_ceil(DOWNSAMPLE).max(16);
-            let h = card_rect.3.div_ceil(DOWNSAMPLE).max(8);
-            (w, h, fallback_glass_backdrop(w, h, desktop_background_color_rgb()))
+                ) {
+                    let (w, h, rgba) =
+                        blur_and_saturate_backdrop(&raw, bw, bh, PAD_DS, PAD_DS, 5.5, 1.5);
+                    ResolvedBackdrop::Blurred {
+                        width: w,
+                        height: h,
+                        rgba,
+                        mode: ControlsBackdropMode::StaticBlurred,
+                    }
+                } else {
+                    ResolvedBackdrop::Translucent
+                }
+            }
         };
 
         let mut h = DefaultHasher::new();
-        out_w.hash(&mut h);
-        out_h.hash(&mut h);
-        out_rgba.hash(&mut h);
+        match &resolved {
+            ResolvedBackdrop::Blurred {
+                width,
+                height,
+                rgba,
+                mode,
+            } => {
+                (*mode as u8).hash(&mut h);
+                width.hash(&mut h);
+                height.hash(&mut h);
+                rgba.hash(&mut h);
+            }
+            ResolvedBackdrop::Translucent => {
+                0u8.hash(&mut h);
+            }
+        }
         let sig = h.finish();
         if sig != self.last_backdrop_hash {
             self.last_backdrop_hash = sig;
             self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
-            renderer.set_controls_backdrop_rgba(out_w, out_h, &out_rgba, self.backdrop_gen);
+            match resolved {
+                ResolvedBackdrop::Blurred {
+                    width,
+                    height,
+                    rgba,
+                    mode,
+                } => {
+                    renderer.set_controls_backdrop_rgba(
+                        width,
+                        height,
+                        &rgba,
+                        mode,
+                        self.backdrop_gen,
+                    );
+                }
+                ResolvedBackdrop::Translucent => {
+                    renderer.set_controls_backdrop_translucent(self.backdrop_gen);
+                }
+            }
         }
     }
 

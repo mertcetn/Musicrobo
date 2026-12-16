@@ -449,6 +449,18 @@ struct CachedLabel {
     bind_group: wgpu::BindGroup,
 }
 
+/// Backdrop compositing mode for the `PlaybackControls` frosted glass card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ControlsBackdropMode {
+    /// Pure real-alpha translucent frosted glass (lets live wallpapers shine through directly).
+    PureTranslucent = 0,
+    /// Verified static Windows wallpaper blurred (`22px`) + saturated (`1.5`).
+    StaticBlurred = 1,
+    /// Verified live wallpaper capture blurred (`22px`) + saturated (`1.5`).
+    LiveBlurred = 2,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UiTexSource {
     Dummy,
@@ -682,6 +694,7 @@ enum WidgetDirtySignature {
         show_progress_bar: bool,
         glass_bits: u32,
         accent_bits: [u32; 3],
+        backdrop_mode: u8,
         backdrop_gen: u64,
         rect: (i32, i32, u32, u32),
         scale_bits: u32,
@@ -782,6 +795,7 @@ pub struct VisualizerSceneRenderer {
     dummy_label_bind_group: wgpu::BindGroup,
     controls_backdrop_tex: wgpu::Texture,
     controls_backdrop_bg: wgpu::BindGroup,
+    controls_backdrop_mode: ControlsBackdropMode,
     controls_backdrop_gen: u64,
     icon_prev_bg: wgpu::BindGroup,
     icon_play_bg: wgpu::BindGroup,
@@ -1389,6 +1403,7 @@ impl VisualizerSceneRenderer {
             dummy_label_bind_group,
             controls_backdrop_tex,
             controls_backdrop_bg,
+            controls_backdrop_mode: ControlsBackdropMode::PureTranslucent,
             controls_backdrop_gen: 0,
             icon_prev_bg,
             icon_play_bg,
@@ -1531,6 +1546,7 @@ impl VisualizerSceneRenderer {
         width: u32,
         height: u32,
         rgba: &[u8],
+        mode: ControlsBackdropMode,
         generation: u64,
     ) {
         let w = width.max(1);
@@ -1553,6 +1569,14 @@ impl VisualizerSceneRenderer {
             &self.ui_sampler,
         );
         self.controls_backdrop_tex = tex;
+        self.controls_backdrop_mode = mode;
+        self.controls_backdrop_gen = generation;
+    }
+
+    /// Switches `PlaybackControls` to pure real-alpha translucent frosted glass so live
+    /// wallpapers behind the overlay shine straight through without a static fallback slab.
+    pub fn set_controls_backdrop_translucent(&mut self, generation: u64) {
+        self.controls_backdrop_mode = ControlsBackdropMode::PureTranslucent;
         self.controls_backdrop_gen = generation;
     }
 
@@ -1913,7 +1937,7 @@ impl VisualizerSceneRenderer {
         ui_draws: &mut Vec<(UiTexSource, UiInstance)>,
     ) -> i32 {
         let layout = controls_layout_scaled(rect, ui_scale);
-        let frost_strength = (widget.style.glass_opacity / 0.52).clamp(0.45, 1.35);
+        let frost_strength = (widget.style.glass_opacity / 0.52).clamp(0.30, 1.65);
 
         let primary_ink = srgb_rgb(11, 18, 38);     // #0b1226
         let cobalt = srgb_rgb(22, 66, 208);         // #1642d0
@@ -1939,14 +1963,19 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        // 2. Real blurred wallpaper frosted glass card (kind = 7, bound to ControlsBackdrop).
+        // 2. Translucent frosted glass card (kind = 7, mode in params[3]).
         ui_draws.push((
             UiTexSource::ControlsBackdrop,
             UiInstance {
                 rect: [rect.left, rect.top, rect.width(), rect.height()],
                 color: [1.0, 1.0, 1.0, frost_strength],
                 border_color: [1.0, 1.0, 1.0, 0.80],
-                params: [radius, 1.0 * ui_scale, 7.0, 0.0],
+                params: [
+                    radius,
+                    1.0 * ui_scale,
+                    7.0,
+                    self.controls_backdrop_mode as u8 as f32,
+                ],
             },
         ));
 
@@ -3513,6 +3542,7 @@ impl VisualizerSceneRenderer {
                         show_progress_bar: widget.style.show_progress_bar,
                         glass_bits: widget.style.glass_opacity.to_bits(),
                         accent_bits: accent.map(f32::to_bits),
+                        backdrop_mode: self.controls_backdrop_mode as u8,
                         backdrop_gen: self.controls_backdrop_gen,
                         rect: phys_vp,
                         scale_bits: widget_scale_bits,

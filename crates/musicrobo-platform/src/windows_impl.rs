@@ -1130,27 +1130,54 @@ pub struct WallpaperBackdropCapture {
     pub is_live: bool,
 }
 
-/// Captures pixels from the first visible wallpaper/sibling window strictly behind `overlay_hwnd`
+/// Result of probing wallpaper/sibling windows behind the desktop overlay.
+#[derive(Debug, Clone)]
+pub enum BackdropCaptureResult {
+    Captured(WallpaperBackdropCapture),
+    LiveWallpaperUnreadable,
+    NoLiveWallpaper,
+}
+
+fn rect_covers_half(cand: &RECT, target: (i32, i32, u32, u32)) -> bool {
+    let (rx, ry, rw, rh) = target;
+    let cw = cand.right - cand.left;
+    let ch = cand.bottom - cand.top;
+    if cw <= 0 || ch <= 0 || rw == 0 || rh == 0 {
+        return false;
+    }
+    let ov_l = rx.max(cand.left);
+    let ov_t = ry.max(cand.top);
+    let ov_r = (rx + rw as i32).min(cand.right);
+    let ov_b = (ry + rh as i32).min(cand.bottom);
+    let ov_area = ((ov_r - ov_l).max(0) as i64) * ((ov_b - ov_t).max(0) as i64);
+    let target_area = (rw as i64) * (rh as i64);
+    ov_area * 2 >= target_area
+}
+
+/// Captures pixels from the first visible wallpaper window strictly behind `overlay_hwnd`
+/// (including nested child windows inside `WorkerW` such as Wallpaper Engine / `frame-rust`)
 /// covering at least 50% of `screen_rect`, downsampled cleanly to `downsample`.
 pub fn capture_wallpaper_backdrop_for_rect(
     overlay_hwnd: isize,
     screen_rect: (i32, i32, u32, u32),
     downsample: u32,
-) -> Option<WallpaperBackdropCapture> {
-    let (rx, ry, rw, rh) = screen_rect;
+) -> BackdropCaptureResult {
+    let (_rx, _ry, rw, rh) = screen_rect;
     if overlay_hwnd == 0 || rw == 0 || rh == 0 {
-        return None;
+        return BackdropCaptureResult::NoLiveWallpaper;
     }
     let scale = downsample.max(1);
     let out_w = rw.div_ceil(scale).max(1);
     let out_h = rh.div_ceil(scale).max(1);
-    let target_area = (rw as i64) * (rh as i64);
 
     unsafe {
         let overlay = isize_to_hwnd(overlay_hwnd);
         if !IsWindow(Some(overlay)).as_bool() {
-            return None;
+            return BackdropCaptureResult::NoLiveWallpaper;
         }
+
+        let mut live_candidates: Vec<(HWND, RECT)> = Vec::new();
+        let mut workerw_candidates: Vec<(HWND, RECT)> = Vec::new();
 
         let mut candidate = GetWindow(overlay, GW_HWNDNEXT).ok();
         for _ in 0..16 {
@@ -1170,45 +1197,79 @@ pub fn capture_wallpaper_backdrop_for_rect(
             }
 
             let mut sib_rc = RECT::default();
-            if GetWindowRect(sib, &mut sib_rc).is_err() {
-                candidate = next;
-                continue;
-            }
-            let sw = sib_rc.right - sib_rc.left;
-            let sh = sib_rc.bottom - sib_rc.top;
-            if sw <= 0 || sh <= 0 {
+            if GetWindowRect(sib, &mut sib_rc).is_err() || !rect_covers_half(&sib_rc, screen_rect) {
                 candidate = next;
                 continue;
             }
 
-            let ov_l = rx.max(sib_rc.left);
-            let ov_t = ry.max(sib_rc.top);
-            let ov_r = (rx + rw as i32).min(sib_rc.right);
-            let ov_b = (ry + rh as i32).min(sib_rc.bottom);
-            let ov_area = ((ov_r - ov_l).max(0) as i64) * ((ov_b - ov_t).max(0) as i64);
-            if ov_area * 2 < target_area {
-                candidate = next;
-                continue;
+            if cls != "WorkerW" && cls != "Progman" {
+                live_candidates.push((sib, sib_rc));
+            } else {
+                workerw_candidates.push((sib, sib_rc));
             }
 
-            if let Some(rgba) = capture_hwnd_cropped_rgba(
-                sib,
-                &sib_rc,
-                screen_rect,
-                (out_w, out_h),
-                scale,
-            ) {
-                return Some(WallpaperBackdropCapture {
+            // Inspect visible overlapping child windows inside `WorkerW` / sibling containers
+            // (e.g. Wallpaper Engine / Lively / frame-rust surfaces parented inside WorkerW).
+            struct ChildCollector {
+                target: (i32, i32, u32, u32),
+                found: Vec<(HWND, RECT)>,
+            }
+            unsafe extern "system" fn collect_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let state = unsafe { &mut *(lparam.0 as *mut ChildCollector) };
+                if state.found.len() >= 16 {
+                    return BOOL(0);
+                }
+                if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                    return BOOL(1);
+                }
+                let cls = get_class_name(hwnd);
+                if matches!(cls.as_str(), "SHELLDLL_DefView" | "SysListView32") {
+                    return BOOL(1);
+                }
+                let mut rc = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() && rect_covers_half(&rc, state.target)
+                {
+                    state.found.push((hwnd, rc));
+                }
+                BOOL(1)
+            }
+
+            let mut collector = ChildCollector {
+                target: screen_rect,
+                found: Vec::new(),
+            };
+            let _ = EnumChildWindows(
+                Some(sib),
+                Some(collect_child),
+                LPARAM(&mut collector as *mut ChildCollector as isize),
+            );
+            for (ch, ch_rc) in collector.found {
+                live_candidates.push((ch, ch_rc));
+            }
+
+            candidate = next;
+        }
+
+        let saw_live_wallpaper = !live_candidates.is_empty();
+        for (hwnd, rc) in live_candidates.into_iter().chain(workerw_candidates) {
+            if let Some(rgba) =
+                capture_hwnd_cropped_rgba(hwnd, &rc, screen_rect, (out_w, out_h), scale)
+            {
+                return BackdropCaptureResult::Captured(WallpaperBackdropCapture {
                     width: out_w,
                     height: out_h,
                     rgba,
                     is_live: true,
                 });
             }
-            candidate = next;
+        }
+
+        if saw_live_wallpaper {
+            BackdropCaptureResult::LiveWallpaperUnreadable
+        } else {
+            BackdropCaptureResult::NoLiveWallpaper
         }
     }
-    None
 }
 
 unsafe fn capture_hwnd_cropped_rgba(

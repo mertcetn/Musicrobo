@@ -165,31 +165,53 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if kind == 7 {
-        // Real wallpaper-blurred frosted glass card matching the CSS spec in sRGB space.
+        // Real translucent frosted glass card in sRGB space.
+        // params.w: 0 = PureTranslucent (live wallpaper pass-through), 1 = StaticBlurred, 2 = LiveBlurred.
         let radius = min(in.params.x, min(half_size.x, half_size.y));
         let border_w = in.params.y;
+        let mode = i32(round(in.params.w));
         let d = sd_rounded_box(p, half_size - vec2<f32>(0.5, 0.5), radius);
         let fill_mask = 1.0 - smoothstep(-0.75, 0.75, d);
 
-        let bg_srgb = linear_to_srgb(tex_sample.rgb);
         let dir = vec2<f32>(0.70710678, 0.70710678);
         let diag = clamp(dot(in.local_px, dir) / max(dot(in.size_px, dir), 1.0), 0.0, 1.0);
-        let frost_a = clamp(mix(0.72, 0.46, diag) * in.color.a, 0.18, 0.92);
-        var col_srgb = mix(bg_srgb, vec3<f32>(1.0, 1.0, 1.0), frost_a);
+        let frost_scale = in.color.a;
 
-        // Soft SVG feTurbulence fractalNoise (baseFrequency=0.85, overlay @ 0.22).
-        let n = frost_noise(in.local_px * 0.85);
-        col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.22);
+        var col_srgb = vec3<f32>(1.0, 1.0, 1.0);
+        var card_alpha = 1.0;
 
-        // Inset top (0.95) and bottom (0.35) glass rim highlights along the interior border.
         let inside_band = smoothstep(0.5, -1.0, d) * smoothstep(-2.4, -0.4, d);
         let top_rim = smoothstep(0.2, -0.35, in.uv.y - 0.15) * smoothstep(2.5, 0.4, in.local_px.y);
         let bot_rim = smoothstep(2.5, 0.4, in.size_px.y - in.local_px.y);
-        let rim_strength = max(top_rim * 0.65, max(bot_rim * 0.28, inside_band * max(0.0, -p.y / max(half_size.y, 1.0)) * 0.35));
-        col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.75));
+        let rim_strength = max(
+            top_rim * 0.55,
+            max(bot_rim * 0.22, inside_band * max(0.0, -p.y / max(half_size.y, 1.0)) * 0.30)
+        );
+        let n = frost_noise(in.local_px * 0.85);
 
+        if mode == 0 {
+            col_srgb = mix(vec3<f32>(0.97, 0.985, 1.0), vec3<f32>(0.88, 0.93, 1.0), diag);
+            col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.16);
+            col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.70));
+            card_alpha = clamp(mix(0.46, 0.24, diag) * frost_scale, 0.14, 0.82);
+        } else {
+            let bg_srgb = linear_to_srgb(tex_sample.rgb);
+            let frost_haze = clamp(mix(0.44, 0.22, diag) * frost_scale, 0.12, 0.78);
+            col_srgb = mix(bg_srgb, vec3<f32>(1.0, 1.0, 1.0), frost_haze);
+            col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.18);
+            col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.72));
+
+            let alpha_mult = clamp(0.65 + 0.35 * frost_scale, 0.45, 1.0);
+            if mode == 2 {
+                card_alpha = clamp(mix(0.78, 0.62, diag) * alpha_mult, 0.35, 0.90);
+            } else {
+                card_alpha = clamp(mix(0.90, 0.76, diag) * alpha_mult, 0.40, 0.94);
+            }
+        }
+
+        let fill_a = card_alpha * fill_mask;
         let fill_lin = srgb_to_linear(col_srgb);
-        let fill_prem = vec4<f32>(fill_lin * fill_mask, fill_mask);
+        let fill_prem = vec4<f32>(fill_lin * fill_a, fill_a);
 
         if border_w > 0.01 && in.border_color.a > 0.005 {
             let border_mask = 1.0 - smoothstep(-0.75, 0.75, abs(d) - border_w * 0.5);
