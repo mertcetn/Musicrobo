@@ -67,7 +67,12 @@ impl TextRasterizer {
             };
             let mut attrs = Attrs::new().family(family);
             if spec.bold {
-                attrs = attrs.weight(Weight::SEMIBOLD);
+                let weight = if spec.font_size >= 18.0 {
+                    Weight::BOLD
+                } else {
+                    Weight::SEMIBOLD
+                };
+                attrs = attrs.weight(weight);
             }
             let align = match spec.align {
                 TextAlign::Left => Some(Align::Left),

@@ -7,8 +7,8 @@ use musicrobo_core::{
 use musicrobo_lyrics::lrclib::SidecarForcedAligner;
 use musicrobo_lyrics::{LyricsTrack, default_lyrics_cache_dir, fetch_lyrics_for_track};
 use musicrobo_media::{
-    MediaCommand, SmtcSessionSnapshot, extrapolate_position_ms, format_duration_ms,
-    query_current_smtc_session, read_session_thumbnail_bytes, send_media_command,
+    MediaCommand, SmtcSessionSnapshot, extrapolate_position_ms, query_current_smtc_session,
+    read_session_thumbnail_bytes, send_media_command,
 };
 use musicrobo_platform::{
     DesktopAttachment, MediaKeyFallback, TrayCommand, TrayHandle,
@@ -962,32 +962,34 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     }
 
                     if !self.is_occluded {
-                        let (title, artist, is_playing, pos_ms, dur_ms) =
+                        let (title, artist, source_id, is_playing, pos_ms, dur_ms) =
                             if let Some(ref s) = session_opt {
                                 let live_pos = self.playback_clock.sample(s, received_at);
                                 (
                                     s.title.as_str(),
                                     s.artist.as_str(),
+                                    s.app_id.as_str(),
                                     s.is_playing,
                                     live_pos,
                                     s.duration_ms,
                                 )
                             } else {
-                                ("", "", false, 0, 0)
+                                ("", "", "", false, 0, 0)
                             };
 
                         if is_playing {
                             self.spin_angle = (self.spin_angle + dt * 0.65) % std::f32::consts::TAU;
                         }
 
+                        let source_label = friendly_source_name(source_id);
                         let timer_text = if dur_ms > 0 {
                             format!(
                                 "{} / {}",
-                                format_duration_ms(pos_ms),
-                                format_duration_ms(dur_ms)
+                                format_compact_duration_ms(pos_ms),
+                                format_compact_duration_ms(dur_ms)
                             )
                         } else {
-                            format_duration_ms(pos_ms)
+                            format_compact_duration_ms(pos_ms)
                         };
                         let clock_text = local_clock_hhmm();
 
@@ -1008,6 +1010,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             is_playing,
                             track_title: title,
                             track_artist: artist,
+                            track_source: &source_label,
                             position_ms: pos_ms,
                             duration_ms: dur_ms,
                             timer_text: &timer_text,
@@ -1174,6 +1177,42 @@ fn reconcile_audio_capture(
                 }
             }
         }
+    }
+}
+
+fn format_compact_duration_ms(ms: i64) -> String {
+    let total_secs = (ms.max(0) / 1000) as u64;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    }
+}
+
+fn friendly_source_name(app_id: &str) -> String {
+    let base = app_id
+        .trim()
+        .rsplit('!')
+        .next()
+        .unwrap_or("")
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    let stem = base.strip_suffix(".exe").unwrap_or(base).trim();
+    match stem.to_ascii_lowercase().as_str() {
+        "" => "Media".to_string(),
+        "msedge" => "Microsoft Edge".to_string(),
+        "chrome" => "Chrome".to_string(),
+        "firefox" => "Firefox".to_string(),
+        "brave" => "Brave".to_string(),
+        "opera" => "Opera".to_string(),
+        "spotify" => "Spotify".to_string(),
+        "applemusic" | "itunes" => "Apple Music".to_string(),
+        "vlc" => "VLC".to_string(),
+        _ => stem.to_string(),
     }
 }
 

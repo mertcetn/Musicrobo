@@ -420,6 +420,7 @@ impl ApplicationHandler for OverlayApp {
                         is_playing: !snap.is_silent,
                         track_title: "Phase 0 PoC",
                         track_artist: "Musicrobo",
+                        track_source: "Musicrobo",
                         position_ms: 0,
                         duration_ms: 0,
                         timer_text: "00:00 / 00:00",
