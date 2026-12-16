@@ -79,6 +79,8 @@ export interface WidgetStyle {
   bar_direction?: BarDirection;
   bar_style_script?: string;
   lyrics_style_script?: string;
+  clock_font_size?: number;
+  clock_style_script?: string;
   controls_theme?: ControlsThemeMode;
   controls_accent_mode?: ControlsAccentMode;
   controls_accent_color?: [number, number, number];
@@ -197,6 +199,45 @@ glow = clamp(0.6 + freq * 2.0, 0.4, 2.5)`,
   },
 ];
 
+export const CLOCK_SCRIPT_EXAMPLES: { name: string; script: string }[] = [
+  {
+    name: 'Sequential Rainbow',
+    script: `color = rainbow(char_t + time * 0.2)
+border = 1.2
+border-color = black
+glow = 0.65
+glow-color = rainbow(char_t + time * 0.2)`,
+  },
+  {
+    name: 'Hollow Outline',
+    script: `transparency = 1
+border = 2.0
+border-color = #ffffff
+glow = 0.8`,
+  },
+  {
+    name: 'Neon Accent',
+    script: `type = neon
+color = #ffffff
+glow-color = album_primary
+glow = 1.2`,
+  },
+  {
+    name: 'Frosted Pill',
+    script: `color = #f8fafc
+background-color = rgba(15, 23, 42, 210)
+background-transparency = 0.35
+border-radius = 8
+padding = 6`,
+  },
+  {
+    name: 'Beat Reactive',
+    script: `size = 1.0 + beat * 0.18
+glow = 0.3 + beat * 1.2
+glow-color = album_secondary`,
+  },
+];
+
 export interface WidgetConfig {
   id: string;
   kind: WidgetKind;
@@ -238,25 +279,6 @@ export interface AudioSourcesPayload {
   running_processes: string[];
 }
 
-export const PRESET_LIST = [
-  {
-    name: 'Cosmic Clarity',
-    subtitle: 'Radial ring, album palette, kinetic lyrics',
-  },
-  {
-    name: 'Neon Heartbeat',
-    subtitle: 'Heart contour bars, magenta and cyan palette',
-  },
-  {
-    name: 'Starlight Pulse',
-    subtitle: 'Five-point star spikes, amber and violet palette',
-  },
-  {
-    name: 'Minimal Wave',
-    subtitle: 'Mirrored horizontal ribbon without center cover',
-  },
-] as const;
-
 export const BUILTIN_SHAPES: { mode: ShapeMode; label: string; hint: string }[] = [
   { mode: 'radial_circle', label: 'Radial circle', hint: 'Ring & vinyl core' },
   { mode: 'linear_wave', label: 'Linear wave', hint: 'Mirrored spectrum' },
@@ -274,13 +296,53 @@ export function rgbToHex([r, g, b]: [number, number, number]): string {
   return `#${toByte(r)}${toByte(g)}${toByte(b)}`;
 }
 
-export function hexToRgb(hex: string): [number, number, number] {
+export function rgbaToHex8([r, g, b, a]: [number, number, number, number]): string {
+  const toByte = (v: number) =>
+    Math.round(Math.max(0, Math.min(1, v)) * 255)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${toByte(r)}${toByte(g)}${toByte(b)}${toByte(a)}`;
+}
+
+export function hex6ToRgb(hex: string): [number, number, number] | null {
   const cleaned = hex.replace('#', '').trim();
-  if (cleaned.length !== 6) return [0.24, 0.84, 0.96];
-  const r = parseInt(cleaned.slice(0, 2), 16) / 255;
-  const g = parseInt(cleaned.slice(2, 4), 16) / 255;
-  const b = parseInt(cleaned.slice(4, 6), 16) / 255;
-  return [r, g, b];
+  if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+    const r = parseInt(cleaned[0] + cleaned[0], 16) / 255;
+    const g = parseInt(cleaned[1] + cleaned[1], 16) / 255;
+    const b = parseInt(cleaned[2] + cleaned[2], 16) / 255;
+    return [r, g, b];
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    const r = parseInt(cleaned.slice(0, 2), 16) / 255;
+    const g = parseInt(cleaned.slice(2, 4), 16) / 255;
+    const b = parseInt(cleaned.slice(4, 6), 16) / 255;
+    return [r, g, b];
+  }
+  return null;
+}
+
+export function hex8ToRgba(hex: string): [number, number, number, number] | null {
+  const cleaned = hex.replace('#', '').trim();
+  if (/^[0-9a-fA-F]{4}$/.test(cleaned)) {
+    const r = parseInt(cleaned[0] + cleaned[0], 16) / 255;
+    const g = parseInt(cleaned[1] + cleaned[1], 16) / 255;
+    const b = parseInt(cleaned[2] + cleaned[2], 16) / 255;
+    const a = parseInt(cleaned[3] + cleaned[3], 16) / 255;
+    return [r, g, b, a];
+  }
+  if (/^[0-9a-fA-F]{8}$/.test(cleaned)) {
+    const r = parseInt(cleaned.slice(0, 2), 16) / 255;
+    const g = parseInt(cleaned.slice(2, 4), 16) / 255;
+    const b = parseInt(cleaned.slice(4, 6), 16) / 255;
+    const a = parseInt(cleaned.slice(6, 8), 16) / 255;
+    return [r, g, b, a];
+  }
+  const rgb = hex6ToRgb(cleaned);
+  return rgb ? [rgb[0], rgb[1], rgb[2], 1] : null;
+}
+
+export function hexToRgb(hex: string): [number, number, number] {
+  return hex6ToRgb(hex) ?? [0.24, 0.84, 0.96];
 }
 
 export function pointsToSvgPath(points: [number, number][], closed: boolean): string {

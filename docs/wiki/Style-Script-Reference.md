@@ -1,6 +1,6 @@
 # Style Script Reference
 
-Musicrobo's **Style Script** is a lightweight CSS-like rule language evaluated in real time on both **Kinetic Lyrics** and **Visualizer Bars**. You can author scripts inside **Musicrobo Studio -> Style Scripts** with live line-by-line syntax validation.
+Musicrobo's **Style Script** is a lightweight CSS-like rule language evaluated in real time on **Kinetic Lyrics**, **Desktop Clock**, and **Visualizer Bars**. You can author scripts inside **Musicrobo Studio -> Style Scripts** with live line-by-line syntax validation.
 
 ---
 
@@ -109,15 +109,15 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `rms` | `number` | `0.0 .. ~1.0` | Overall track RMS loudness. |
 | `bass` / `mid` / `high` | `number` | `0.0 .. ~1.0` | Band-averaged energy (`0..7`, `8..27`, `28..63`). |
 | `beat` | `number` | `0.0 .. 1.5` | Transient bass punch (`clamp(bass * 1.4 - rms * 0.6, 0, 1.5)`). |
-| `time` | `number` | `>= 0.0` (seconds) | Current playback position in seconds (triggers smooth animation frames automatically when referenced). |
+| `time` | `number` | `>= 0.0` (seconds) | Current playback position in seconds on Lyrics & Bars, or continuous elapsed time on Desktop Clock (triggers smooth animation frames automatically when referenced). |
 | `album_primary` | `color` | RGBA | Dominant album art accent color. |
 | `album_secondary` | `color` | RGBA | Secondary album art highlight color. |
 
 ---
 
-## 5. Kinetic Lyrics Properties
+## 5. Kinetic Lyrics & Desktop Clock Properties
 
-*(When a custom Lyrics Style Script is active, hidden built-in `glow`, `shadow`, and tier dimming (`0.80`/`0.94`) are turned off by default so `color = #ffffff` renders pure `#FFFFFF` with no unexpected gray halo or outline.)*
+*(Both **Kinetic Lyrics** and **Desktop Clock** render through the MSDF GPU pipeline and support all properties below, including per-character variables `char_idx`, `char_t`, and `char_count`. When a custom Style Script is active, hidden built-in `glow`, `shadow`, and tier dimming (`0.80`/`0.94`) are turned off by default so `color = #ffffff` renders pure `#FFFFFF` with no unexpected gray halo or outline.)*
 
 | Property | Accepted Value & Range | Default (when script active) | Behavior Notes |
 | --- | --- | --- | --- |

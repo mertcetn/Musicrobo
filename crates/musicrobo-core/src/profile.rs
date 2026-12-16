@@ -104,6 +104,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_clock_font_size() -> f32 {
+    36.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomShapeDef {
@@ -211,6 +215,10 @@ pub struct WidgetStyle {
     pub bar_style_script: String,
     #[serde(default)]
     pub lyrics_style_script: String,
+    #[serde(default = "default_clock_font_size")]
+    pub clock_font_size: f32,
+    #[serde(default)]
+    pub clock_style_script: String,
     #[serde(default)]
     pub controls_theme: ControlsThemeMode,
     #[serde(default)]
@@ -250,6 +258,8 @@ impl Default for WidgetStyle {
             bar_direction: BarDirection::Outward,
             bar_style_script: String::new(),
             lyrics_style_script: String::new(),
+            clock_font_size: default_clock_font_size(),
+            clock_style_script: String::new(),
             controls_theme: ControlsThemeMode::System,
             controls_accent_mode: ControlsAccentMode::Custom,
             controls_accent_color: default_controls_accent_color(),
@@ -294,56 +304,15 @@ pub struct WidgetProfile {
 }
 
 impl WidgetProfile {
-    /// Lists the built-in curated aesthetic presets available in Studio.
+    /// Lists the built-in curated aesthetic presets seeded into Studio on first launch.
     pub fn preset_names() -> &'static [&'static str] {
-        &[
-            "Cosmic Clarity",
-            "Neon Heartbeat",
-            "Starlight Pulse",
-            "Minimal Wave",
-        ]
+        &["Cosmic Clarity", "Minimal Wave"]
     }
 
     /// Builds one of the built-in curated presets by display name.
     pub fn preset_by_name(name: &str) -> Option<Self> {
         match name {
             "Cosmic Clarity" => Some(Self::default_cosmic_clarity()),
-            "Neon Heartbeat" => {
-                let mut profile = Self::default_cosmic_clarity();
-                profile.profile_name = "Neon Heartbeat".to_string();
-                if let Some(vis) = profile
-                    .widgets
-                    .iter_mut()
-                    .find(|w| w.kind == WidgetKind::Visualizer)
-                {
-                    vis.style.shape_mode = ShapeMode::Heart;
-                    vis.style.palette_mode = PaletteMode::Custom;
-                    vis.style.primary_color = [1.0, 0.24, 0.56];
-                    vis.style.secondary_color = [0.26, 0.92, 1.0];
-                    vis.style.glow_intensity = 0.96;
-                    vis.style.sensitivity = 1.35;
-                    vis.style.show_album_art = true;
-                    vis.style.spin_album_art = false;
-                }
-                Some(profile)
-            }
-            "Starlight Pulse" => {
-                let mut profile = Self::default_cosmic_clarity();
-                profile.profile_name = "Starlight Pulse".to_string();
-                if let Some(vis) = profile
-                    .widgets
-                    .iter_mut()
-                    .find(|w| w.kind == WidgetKind::Visualizer)
-                {
-                    vis.style.shape_mode = ShapeMode::StarPolygon;
-                    vis.style.palette_mode = PaletteMode::Custom;
-                    vis.style.primary_color = [0.98, 0.78, 0.26];
-                    vis.style.secondary_color = [0.58, 0.42, 1.0];
-                    vis.style.bar_count = 64;
-                    vis.style.glow_intensity = 0.90;
-                }
-                Some(profile)
-            }
             "Minimal Wave" => {
                 let mut profile = Self::default_cosmic_clarity();
                 profile.profile_name = "Minimal Wave".to_string();
@@ -519,7 +488,47 @@ fn resolve_preset_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Err(format!("User preset '{name}' not found"))
 }
 
+const DEFAULTS_SEEDED_MARKER: &str = ".defaults-seeded";
+
+/// Seeds the built-in presets (`Cosmic Clarity`, `Minimal Wave`) as ordinary preset JSON files
+/// once per presets directory so users can freely edit, rename, or delete them afterward.
+pub fn ensure_default_presets(dir: &Path) -> Result<(), String> {
+    if dir.join(DEFAULTS_SEEDED_MARKER).exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create presets dir '{}': {e}", dir.display()))?;
+    for &name in WidgetProfile::preset_names() {
+        if let Some(preset) = WidgetProfile::preset_by_name(name)
+            && let Ok(stem) = sanitize_preset_stem(name)
+        {
+            let target = dir.join(format!("{stem}.json"));
+            if !target.exists() {
+                let _ = save_user_preset(dir, name, &preset)?;
+            }
+        }
+    }
+    fs::write(dir.join(DEFAULTS_SEEDED_MARKER), b"1")
+        .map_err(|e| format!("Failed to write defaults marker in '{}': {e}", dir.display()))?;
+    Ok(())
+}
+
+/// Restores (or overwrites) the built-in default presets in `dir` and returns the updated list.
+pub fn restore_default_presets(dir: &Path) -> Result<Vec<UserPresetMeta>, String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create presets dir '{}': {e}", dir.display()))?;
+    for &name in WidgetProfile::preset_names() {
+        if let Some(preset) = WidgetProfile::preset_by_name(name) {
+            let _ = save_user_preset(dir, name, &preset)?;
+        }
+    }
+    fs::write(dir.join(DEFAULTS_SEEDED_MARKER), b"1")
+        .map_err(|e| format!("Failed to write defaults marker in '{}': {e}", dir.display()))?;
+    list_user_presets(dir)
+}
+
 pub fn list_user_presets(dir: &Path) -> Result<Vec<UserPresetMeta>, String> {
+    ensure_default_presets(dir)?;
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -692,7 +701,7 @@ pub fn compute_widget_surface_rect(
         WidgetKind::ClockInfo => {
             let chw = hw.max(40.0);
             let chh = hh.max(20.0);
-            (cx - chw - 8.0, cy - chh - 8.0, cx + chw + 8.0, cy + chh + 8.0)
+            (cx - chw - 36.0, cy - chh - 36.0, cx + chw + 36.0, cy + chh + 36.0)
         }
     };
 
@@ -870,7 +879,7 @@ mod tests {
 
         let meta = save_user_preset(&temp_dir, "My Neon Club", &prof).unwrap();
         assert_eq!(meta.file_stem, "my-neon-club");
-        assert_eq!(list_user_presets(&temp_dir).unwrap().len(), 1);
+        assert_eq!(list_user_presets(&temp_dir).unwrap().len(), 3);
 
         let loaded = load_user_preset(&temp_dir, "My Neon Club").unwrap();
         assert_eq!(loaded.widgets[0].style.bar_shape, BarShape::Needle);
@@ -881,7 +890,31 @@ mod tests {
         assert!(load_user_preset(&temp_dir, "Midnight Drive").is_ok());
 
         delete_user_preset(&temp_dir, "Midnight Drive").unwrap();
-        assert!(list_user_presets(&temp_dir).unwrap().is_empty());
+        assert_eq!(list_user_presets(&temp_dir).unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn default_presets_seed_once_and_can_be_deleted_or_restored() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "musicrobo-default-preset-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let initial = list_user_presets(&temp_dir).unwrap();
+        let names: Vec<&str> = initial.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Cosmic Clarity", "Minimal Wave"]);
+
+        delete_user_preset(&temp_dir, "Minimal Wave").unwrap();
+        let after_delete = list_user_presets(&temp_dir).unwrap();
+        assert_eq!(after_delete.len(), 1);
+        assert_eq!(after_delete[0].name, "Cosmic Clarity");
+
+        let restored = restore_default_presets(&temp_dir).unwrap();
+        let restored_names: Vec<&str> = restored.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(restored_names, vec!["Cosmic Clarity", "Minimal Wave"]);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -921,5 +954,31 @@ mod tests {
         assert!((dec_ctrl.style.controls_accent_color[0] - 0.95).abs() < 1e-5);
         assert!(dec_ctrl.style.controls_use_custom_bg);
         assert!((dec_ctrl.style.controls_bg_rgba[3] - 0.72).abs() < 1e-5);
+    }
+
+    #[test]
+    fn clock_style_script_and_font_size_roundtrip_with_defaults() {
+        let mut prof = WidgetProfile::default_cosmic_clarity();
+        let clock = prof
+            .widgets
+            .iter_mut()
+            .find(|w| w.kind == WidgetKind::ClockInfo)
+            .unwrap();
+        assert!((clock.style.clock_font_size - 36.0).abs() < 1e-5);
+        assert!(clock.style.clock_style_script.is_empty());
+
+        let expected_script = "color = rainbow(char_t)\nborder = 1.5";
+        clock.style.clock_font_size = 54.0;
+        clock.style.clock_style_script = expected_script.to_string();
+
+        let json = serde_json::to_string(&prof).unwrap();
+        let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
+        let dec_clock = decoded
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::ClockInfo)
+            .unwrap();
+        assert!((dec_clock.style.clock_font_size - 54.0).abs() < 1e-5);
+        assert_eq!(dec_clock.style.clock_style_script, expected_script);
     }
 }

@@ -36,6 +36,7 @@ pub struct ShapedGlyphEm {
     pub font_id: fontdb::ID,
     pub glyph_id: u16,
     pub x_em: f32,
+    pub w_em: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -213,11 +214,16 @@ impl MsdfAtlas {
         {
             let mut borrowed = buffer.borrow_with(&mut self.font_system);
             borrowed.set_size(Some(4000.0), Some(120.0));
-            let family = opts
-                .font_family
-                .as_deref()
-                .map(Family::Name)
-                .unwrap_or(Family::SansSerif);
+            let family = match opts.font_family.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("monospace" | "mono") => Family::Monospace,
+                Some("serif") => Family::Serif,
+                Some("sans-serif" | "sans") => Family::SansSerif,
+                _ => opts
+                    .font_family
+                    .as_deref()
+                    .map(Family::Name)
+                    .unwrap_or(Family::SansSerif),
+            };
             let mut attrs = Attrs::new()
                 .family(family)
                 .weight(Weight(opts.weight.clamp(100, 900)))
@@ -243,6 +249,7 @@ impl MsdfAtlas {
                     font_id: g.font_id,
                     glyph_id: g.glyph_id,
                     x_em: g.x / CANONICAL_SHAPE_PX,
+                    w_em: g.w / CANONICAL_SHAPE_PX,
                 });
             }
         }

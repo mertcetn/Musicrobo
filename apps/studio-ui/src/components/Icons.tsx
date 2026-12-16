@@ -230,38 +230,6 @@ export const PresetSpecimen: React.FC<{ name: string }> = ({ name }) => {
     'aria-hidden': true,
   };
 
-  if (name === 'Neon Heartbeat') {
-    return (
-      <svg {...common}>
-        <rect x="0.5" y="0.5" width="39" height="39" rx="7.5" fill="#111112" stroke="rgba(237,237,237,0.08)" />
-        <path
-          d="M20 30.2C14.5 25.6 10 21.8 10 16.8a5.4 5.4 0 0 1 10-2.8 5.4 5.4 0 0 1 10 2.8c0 5-4.5 8.8-10 13.4Z"
-          stroke="#e8589c"
-          strokeWidth="1.5"
-          strokeLinejoin="round"
-        />
-        <line x1="20" y1="8.5" x2="20" y2="11" stroke="#38d6f5" strokeWidth="1.5" strokeLinecap="round" />
-        <line x1="12" y1="11" x2="13.5" y2="13" stroke="#e8589c" strokeWidth="1.5" strokeLinecap="round" />
-        <line x1="28" y1="11" x2="26.5" y2="13" stroke="#38d6f5" strokeWidth="1.5" strokeLinecap="round" />
-      </svg>
-    );
-  }
-
-  if (name === 'Starlight Pulse') {
-    return (
-      <svg {...common}>
-        <rect x="0.5" y="0.5" width="39" height="39" rx="7.5" fill="#111112" stroke="rgba(237,237,237,0.08)" />
-        <polygon
-          points="20 9 23 15.6 30.2 16.5 24.9 21.4 26.3 28.6 20 25.1 13.7 28.6 15.1 21.4 9.8 16.5 17 15.6 20 9"
-          stroke="#e5a03b"
-          strokeWidth="1.5"
-          strokeLinejoin="round"
-        />
-        <circle cx="20" cy="20" r="2.2" fill="#a78bfa" />
-      </svg>
-    );
-  }
-
   if (name === 'Minimal Wave') {
     return (
       <svg {...common}>
@@ -276,18 +244,28 @@ export const PresetSpecimen: React.FC<{ name: string }> = ({ name }) => {
     );
   }
 
-  // Cosmic Clarity (default radial specimen)
+  if (name === 'Cosmic Clarity') {
+    return (
+      <svg {...common}>
+        <rect x="0.5" y="0.5" width="39" height="39" rx="7.5" fill="#111112" stroke="rgba(237,237,237,0.08)" />
+        <circle cx="20" cy="20" r="8.5" stroke="#ededed" strokeWidth="1.5" />
+        <circle cx="20" cy="20" r="3" stroke="#e5a03b" strokeWidth="1.5" />
+        <line x1="20" y1="7" x2="20" y2="10" stroke="#e5a03b" strokeWidth="1.5" strokeLinecap="round" />
+        <line x1="20" y1="30" x2="20" y2="33" stroke="#a1a1a6" strokeWidth="1.5" strokeLinecap="round" />
+        <line x1="7" y1="20" x2="10" y2="20" stroke="#a1a1a6" strokeWidth="1.5" strokeLinecap="round" />
+        <line x1="30" y1="20" x2="33" y2="20" stroke="#e5a03b" strokeWidth="1.5" strokeLinecap="round" />
+        <line x1="10.8" y1="10.8" x2="13" y2="13" stroke="#a1a1a6" strokeWidth="1.5" strokeLinecap="round" />
+        <line x1="29.2" y1="10.8" x2="27" y2="13" stroke="#ededed" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  // Custom saved preset specimen
   return (
     <svg {...common}>
       <rect x="0.5" y="0.5" width="39" height="39" rx="7.5" fill="#111112" stroke="rgba(237,237,237,0.08)" />
-      <circle cx="20" cy="20" r="8.5" stroke="#ededed" strokeWidth="1.5" />
-      <circle cx="20" cy="20" r="3" stroke="#e5a03b" strokeWidth="1.5" />
-      <line x1="20" y1="7" x2="20" y2="10" stroke="#e5a03b" strokeWidth="1.5" strokeLinecap="round" />
-      <line x1="20" y1="30" x2="20" y2="33" stroke="#a1a1a6" strokeWidth="1.5" strokeLinecap="round" />
-      <line x1="7" y1="20" x2="10" y2="20" stroke="#a1a1a6" strokeWidth="1.5" strokeLinecap="round" />
-      <line x1="30" y1="20" x2="33" y2="20" stroke="#e5a03b" strokeWidth="1.5" strokeLinecap="round" />
-      <line x1="10.8" y1="10.8" x2="13" y2="13" stroke="#a1a1a6" strokeWidth="1.5" strokeLinecap="round" />
-      <line x1="29.2" y1="10.8" x2="27" y2="13" stroke="#ededed" strokeWidth="1.5" strokeLinecap="round" />
+      <rect x="11" y="11" width="18" height="18" rx="4" stroke="#a1a1a6" strokeWidth="1.4" />
+      <circle cx="20" cy="20" r="4" stroke="#e5a03b" strokeWidth="1.5" />
     </svg>
   );
 };

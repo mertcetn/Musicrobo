@@ -10,7 +10,6 @@ import {
   ControlsAccentMode,
   ControlsThemeMode,
   DisplayMonitorItem,
-  PRESET_LIST,
   ShapeAspectMode,
   ShapeMode,
   SvgComplexityReport,
@@ -18,9 +17,9 @@ import {
   WidgetConfig,
   WidgetKind,
   WidgetProfile,
-  hexToRgb,
   rgbToHex,
 } from './types';
+import { HexColorPicker } from './components/HexColorPicker';
 import { MonitorPicker } from './components/MonitorPicker';
 import { ShapeStudioCanvas } from './components/ShapeStudioCanvas';
 import { StyleScriptEditor } from './components/StyleScriptEditor';
@@ -160,18 +159,6 @@ export const App: React.FC = () => {
     [persistProfile],
   );
 
-  const handleApplyPreset = async (name: string) => {
-    try {
-      const next = await invoke<WidgetProfile>('apply_preset', { name });
-      setProfile(next);
-      setStatusText(`Preset "${name}" applied`);
-      setSyncTone('ok');
-      setErrorText(null);
-    } catch (err) {
-      setErrorText(String(err));
-    }
-  };
-
   const handleRefreshSources = async () => {
     try {
       const sources = await invoke<AudioSourcesPayload>('list_audio_sources');
@@ -194,6 +181,11 @@ export const App: React.FC = () => {
 
   const controlsWidget = useMemo(
     () => profile?.widgets.find((w) => w.kind === 'playback_controls') ?? null,
+    [profile],
+  );
+
+  const clockWidget = useMemo(
+    () => profile?.widgets.find((w) => w.kind === 'clock_info') ?? null,
     [profile],
   );
 
@@ -292,6 +284,17 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleRestoreDefaultPresets = async () => {
+    try {
+      const list = await invoke<UserPresetMeta[]>('restore_default_presets_cmd');
+      setUserPresets(list);
+      setStatusText('Restored default presets');
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  };
+
   const prioritizedProcesses = useMemo(() => {
     const query = processFilter.trim().toLowerCase();
     const list = audioSources.running_processes.filter((name) =>
@@ -322,17 +325,7 @@ export const App: React.FC = () => {
     66 / 255,
     208 / 255,
   ];
-  const controlsAccentHex = rgbToHex(controlsAccent);
-  const controlsRgb = controlsAccent.map((c) => Math.round(Math.max(0, Math.min(1, c)) * 255)) as [
-    number,
-    number,
-    number,
-  ];
   const controlsBgRgba = controlsWidget?.style.controls_bg_rgba ?? [1, 1, 1, 0.55];
-  const controlsBgHex = rgbToHex([controlsBgRgba[0], controlsBgRgba[1], controlsBgRgba[2]]);
-  const controlsBgInts = controlsBgRgba.map((c) =>
-    Math.round(Math.max(0, Math.min(1, c)) * 255),
-  ) as [number, number, number, number];
 
   return (
     <div className="studio-shell">
@@ -543,68 +536,49 @@ export const App: React.FC = () => {
                     </section>
                   </div>
 
-                  <div className="grid-presets-split">
-                    <section className="card">
-                      <div className="card-header">
-                        <div>
-                          <h2>Curated presets</h2>
-                          <p>Layout geometry, colors, and lyrics timing profiles</p>
-                        </div>
+                  <section className="card">
+                    <div className="card-header">
+                      <div>
+                        <h2>Presets</h2>
+                        <p>Apply, save, rename, or delete widget presets</p>
                       </div>
-                      <div className="preset-grid">
-                        {PRESET_LIST.map((preset) => {
-                          const active = profile.profile_name === preset.name;
+                      <button
+                        type="button"
+                        className="btn-subtle"
+                        onClick={() => void handleRestoreDefaultPresets()}
+                      >
+                        <RotateCcwIcon />
+                        <span>Restore defaults</span>
+                      </button>
+                    </div>
+                    <div className="custom-proc-form">
+                      <input
+                        type="text"
+                        placeholder="Preset name"
+                        value={newPresetName}
+                        onChange={(e) => setNewPresetName(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={!newPresetName.trim()}
+                        onClick={() => void handleSaveUserPreset()}
+                      >
+                        <PlusIcon />
+                        <span>Save</span>
+                      </button>
+                    </div>
+                    {userPresets.length === 0 ? (
+                      <p className="muted-note">No presets yet</p>
+                    ) : (
+                      <div className="user-preset-list">
+                        {userPresets.map((up) => {
+                          const active = profile.profile_name === up.name;
                           return (
-                            <button
-                              key={preset.name}
-                              type="button"
-                              className={active ? 'preset-card active' : 'preset-card'}
-                              onClick={() => void handleApplyPreset(preset.name)}
+                            <div
+                              key={up.file_stem}
+                              className={active ? 'user-preset-row active' : 'user-preset-row'}
                             >
-                              <PresetSpecimen name={preset.name} />
-                              <div className="preset-meta">
-                                <div className="preset-title-row">
-                                  <strong>{preset.name}</strong>
-                                  {active && <span className="active-dot" aria-label="Active" />}
-                                </div>
-                                <span>{preset.subtitle}</span>
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </section>
-
-                    <section className="card">
-                      <div className="card-header">
-                        <div>
-                          <h2>Saved presets</h2>
-                          <p>Store and manage custom widget configurations</p>
-                        </div>
-                      </div>
-                      <div className="custom-proc-form">
-                        <input
-                          type="text"
-                          placeholder="Preset name"
-                          value={newPresetName}
-                          onChange={(e) => setNewPresetName(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          disabled={!newPresetName.trim()}
-                          onClick={() => void handleSaveUserPreset()}
-                        >
-                          <PlusIcon />
-                          <span>Save</span>
-                        </button>
-                      </div>
-                      {userPresets.length === 0 ? (
-                        <p className="muted-note">No saved presets</p>
-                      ) : (
-                        <div className="user-preset-list">
-                          {userPresets.map((up) => (
-                            <div key={up.file_stem} className="user-preset-row">
                               {renamingPreset === up.name ? (
                                 <div className="user-preset-rename">
                                   <input
@@ -632,7 +606,11 @@ export const App: React.FC = () => {
                                 </div>
                               ) : (
                                 <>
-                                  <strong>{up.name}</strong>
+                                  <div className="user-preset-info">
+                                    <PresetSpecimen name={up.name} />
+                                    <strong>{up.name}</strong>
+                                    {active && <span className="active-dot" aria-label="Active" />}
+                                  </div>
                                   <div className="user-preset-actions">
                                     <button
                                       type="button"
@@ -664,11 +642,11 @@ export const App: React.FC = () => {
                                 </>
                               )}
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </section>
-                  </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
 
                   {visWidget && (
                     <section className="card">
@@ -780,42 +758,36 @@ export const App: React.FC = () => {
                         </label>
 
                         <div className="color-pickers">
-                          <label className="color-chip">
-                            <input
-                              type="color"
-                              value={primaryHex}
-                              onChange={(e) =>
-                                updateWidget('visualizer', (w) => ({
-                                  ...w,
-                                  style: {
-                                    ...w.style,
-                                    palette_mode: 'custom',
-                                    primary_color: hexToRgb(e.target.value),
-                                  },
-                                }))
-                              }
-                            />
-                            <span>Primary</span>
-                            <span className="mono">{primaryHex}</span>
-                          </label>
-                          <label className="color-chip">
-                            <input
-                              type="color"
-                              value={secondaryHex}
-                              onChange={(e) =>
-                                updateWidget('visualizer', (w) => ({
-                                  ...w,
-                                  style: {
-                                    ...w.style,
-                                    palette_mode: 'custom',
-                                    secondary_color: hexToRgb(e.target.value),
-                                  },
-                                }))
-                              }
-                            />
-                            <span>Secondary</span>
-                            <span className="mono">{secondaryHex}</span>
-                          </label>
+                          <HexColorPicker
+                            label="Primary"
+                            color={visWidget.style.primary_color}
+                            allowAlpha={false}
+                            onChange={([r, g, b]) =>
+                              updateWidget('visualizer', (w) => ({
+                                ...w,
+                                style: {
+                                  ...w.style,
+                                  palette_mode: 'custom',
+                                  primary_color: [r, g, b],
+                                },
+                              }))
+                            }
+                          />
+                          <HexColorPicker
+                            label="Secondary"
+                            color={visWidget.style.secondary_color}
+                            allowAlpha={false}
+                            onChange={([r, g, b]) =>
+                              updateWidget('visualizer', (w) => ({
+                                ...w,
+                                style: {
+                                  ...w.style,
+                                  palette_mode: 'custom',
+                                  secondary_color: [r, g, b],
+                                },
+                              }))
+                            }
+                          />
                         </div>
                       </div>
 
@@ -932,7 +904,7 @@ export const App: React.FC = () => {
                           <div className="segmented" aria-label="Playback controls accent source">
                             {(
                               [
-                                { value: 'custom', label: 'Custom RGB' },
+                                { value: 'custom', label: 'Custom HEX' },
                                 { value: 'wallpaper', label: 'Wallpaper' },
                               ] as { value: ControlsAccentMode; label: string }[]
                             ).map((opt) => (
@@ -963,118 +935,42 @@ export const App: React.FC = () => {
                         </div>
 
                         <div className="color-pickers controls-rgb-row">
-                          <label className="color-chip">
-                            <input
-                              type="color"
-                              value={controlsBgHex}
-                              onChange={(e) => {
-                                const [r, g, b] = hexToRgb(e.target.value);
-                                updateWidget('playback_controls', (w) => ({
-                                  ...w,
-                                  style: {
-                                    ...w.style,
-                                    controls_use_custom_bg: true,
-                                    controls_bg_rgba: [r, g, b, controlsBgRgba[3]],
-                                  },
-                                }));
-                              }}
-                            />
-                            <span>Background RGBA</span>
-                            <span className="mono">
-                              rgba({controlsBgInts[0]}, {controlsBgInts[1]}, {controlsBgInts[2]},{' '}
-                              {controlsBgInts[3]})
-                            </span>
-                          </label>
-
-                          <div className="rgb-inputs" aria-label="Background RGBA channels">
-                            {(['R', 'G', 'B', 'A'] as const).map((channel, idx) => (
-                              <label key={channel} className="rgb-channel">
-                                <span>{channel}</span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={255}
-                                  value={controlsBgInts[idx]}
-                                  onChange={(e) => {
-                                    const raw = parseInt(e.target.value, 10);
-                                    const clamped = Number.isNaN(raw)
-                                      ? 0
-                                      : Math.max(0, Math.min(255, raw));
-                                    const next: [number, number, number, number] = [
-                                      ...controlsBgRgba,
-                                    ] as [number, number, number, number];
-                                    next[idx] = clamped / 255;
-                                    updateWidget('playback_controls', (w) => ({
-                                      ...w,
-                                      style: {
-                                        ...w.style,
-                                        controls_use_custom_bg:
-                                          idx < 3
-                                            ? true
-                                            : (w.style.controls_use_custom_bg ?? false),
-                                        controls_bg_rgba: next,
-                                      },
-                                    }));
-                                  }}
-                                />
-                              </label>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="color-pickers controls-rgb-row">
-                          <label className="color-chip">
-                            <input
-                              type="color"
-                              value={controlsAccentHex}
-                              onChange={(e) =>
-                                updateWidget('playback_controls', (w) => ({
-                                  ...w,
-                                  style: {
-                                    ...w.style,
-                                    controls_accent_mode: 'custom',
-                                    controls_accent_color: hexToRgb(e.target.value),
-                                  },
-                                }))
-                              }
-                            />
-                            <span>Main color</span>
-                            <span className="mono">{controlsAccentHex}</span>
-                          </label>
-
-                          <div className="rgb-inputs" aria-label="Main color RGB channels">
-                            {(['R', 'G', 'B'] as const).map((channel, idx) => (
-                              <label key={channel} className="rgb-channel">
-                                <span>{channel}</span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  max={255}
-                                  value={controlsRgb[idx]}
-                                  onChange={(e) => {
-                                    const raw = parseInt(e.target.value, 10);
-                                    const clamped = Number.isNaN(raw)
-                                      ? 0
-                                      : Math.max(0, Math.min(255, raw));
-                                    const next: [number, number, number] = [...controlsAccent] as [
-                                      number,
-                                      number,
-                                      number,
-                                    ];
-                                    next[idx] = clamped / 255;
-                                    updateWidget('playback_controls', (w) => ({
-                                      ...w,
-                                      style: {
-                                        ...w.style,
-                                        controls_accent_mode: 'custom',
-                                        controls_accent_color: next,
-                                      },
-                                    }));
-                                  }}
-                                />
-                              </label>
-                            ))}
-                          </div>
+                          <HexColorPicker
+                            label="Background"
+                            color={controlsBgRgba}
+                            allowAlpha
+                            onChange={(next) => {
+                              const rgbChanged =
+                                Math.abs(next[0] - controlsBgRgba[0]) > 0.002 ||
+                                Math.abs(next[1] - controlsBgRgba[1]) > 0.002 ||
+                                Math.abs(next[2] - controlsBgRgba[2]) > 0.002;
+                              updateWidget('playback_controls', (w) => ({
+                                ...w,
+                                style: {
+                                  ...w.style,
+                                  controls_use_custom_bg: rgbChanged
+                                    ? true
+                                    : (w.style.controls_use_custom_bg ?? false),
+                                  controls_bg_rgba: next,
+                                },
+                              }));
+                            }}
+                          />
+                          <HexColorPicker
+                            label="Main color"
+                            color={controlsAccent}
+                            allowAlpha={false}
+                            onChange={([r, g, b]) =>
+                              updateWidget('playback_controls', (w) => ({
+                                ...w,
+                                style: {
+                                  ...w.style,
+                                  controls_accent_mode: 'custom',
+                                  controls_accent_color: [r, g, b],
+                                },
+                              }))
+                            }
+                          />
                         </div>
                       </div>
 
@@ -1165,6 +1061,32 @@ export const App: React.FC = () => {
                           </label>
                         ))}
                       </div>
+                      {clockWidget && (
+                        <label className="slider-row">
+                          <div className="slider-meta">
+                            <span>Desktop clock size</span>
+                            <span className="mono">
+                              {(clockWidget.style.clock_font_size ?? 36).toFixed(0)} px
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={16}
+                            max={96}
+                            step={1}
+                            value={clockWidget.style.clock_font_size ?? 36}
+                            onChange={(e) =>
+                              updateWidget('clock_info', (w) => ({
+                                ...w,
+                                style: {
+                                  ...w.style,
+                                  clock_font_size: parseFloat(e.target.value),
+                                },
+                              }))
+                            }
+                          />
+                        </label>
+                      )}
                       <div className="shortcut-note">
                         <span>Drag or resize overlay widgets</span>
                         <span className="kbd-combo">
@@ -1794,11 +1716,18 @@ export const App: React.FC = () => {
                 <div key="scripts" className="panel-stack">
                   <StyleScriptEditor
                     lyricsScript={lyricsWidget?.style.lyrics_style_script ?? ''}
+                    clockScript={clockWidget?.style.clock_style_script ?? ''}
                     barScript={visWidget?.style.bar_style_script ?? ''}
                     onChangeLyricsScript={(next) =>
                       updateWidget('kinetic_lyrics', (w) => ({
                         ...w,
                         style: { ...w.style, lyrics_style_script: next },
+                      }))
+                    }
+                    onChangeClockScript={(next) =>
+                      updateWidget('clock_info', (w) => ({
+                        ...w,
+                        style: { ...w.style, clock_style_script: next },
                       }))
                     }
                     onChangeBarScript={(next) =>

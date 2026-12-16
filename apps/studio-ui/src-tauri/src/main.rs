@@ -3,8 +3,8 @@
 use musicrobo_core::{
     StyleDiagnostic, SvgComplexityReport, UserPresetMeta, WidgetProfile, analyze_svg_complexity,
     default_presets_dir, default_profile_path, delete_user_preset, list_user_presets,
-    load_or_create_profile, load_user_preset, rename_user_preset, save_profile, save_user_preset,
-    validate_style_script,
+    load_or_create_profile, load_user_preset, rename_user_preset, restore_default_presets,
+    save_profile, save_user_preset, validate_style_script,
 };
 use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
@@ -173,6 +173,12 @@ fn delete_user_preset_cmd(name: String) -> Result<(), String> {
     delete_user_preset(&dir, &name)
 }
 
+#[tauri::command]
+fn restore_default_presets_cmd() -> Result<Vec<UserPresetMeta>, String> {
+    let dir = default_presets_dir();
+    restore_default_presets(&dir)
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -190,6 +196,7 @@ fn main() {
             save_user_preset_cmd,
             rename_user_preset_cmd,
             delete_user_preset_cmd,
+            restore_default_presets_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Musicrobo Studio");

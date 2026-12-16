@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   BAR_SCRIPT_EXAMPLES,
+  CLOCK_SCRIPT_EXAMPLES,
   LYRICS_SCRIPT_EXAMPLES,
   StyleDiagnostic,
 } from '../types';
@@ -9,26 +10,41 @@ import { BookOpenIcon, RotateCcwIcon } from './Icons';
 
 interface StyleScriptEditorProps {
   lyricsScript: string;
+  clockScript: string;
   barScript: string;
   onChangeLyricsScript: (next: string) => void;
+  onChangeClockScript: (next: string) => void;
   onChangeBarScript: (next: string) => void;
 }
 
-type ScriptTarget = 'lyrics' | 'bars';
+type ScriptTarget = 'lyrics' | 'clock' | 'bars';
 
 export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
   lyricsScript,
+  clockScript,
   barScript,
   onChangeLyricsScript,
+  onChangeClockScript,
   onChangeBarScript,
 }) => {
   const [target, setTarget] = useState<ScriptTarget>('lyrics');
   const [diagnostics, setDiagnostics] = useState<StyleDiagnostic[]>([]);
   const [showDocs, setShowDocs] = useState(false);
 
-  const activeScript = target === 'lyrics' ? lyricsScript : barScript;
-  const setActiveScript = target === 'lyrics' ? onChangeLyricsScript : onChangeBarScript;
-  const examples = target === 'lyrics' ? LYRICS_SCRIPT_EXAMPLES : BAR_SCRIPT_EXAMPLES;
+  const activeScript =
+    target === 'lyrics' ? lyricsScript : target === 'clock' ? clockScript : barScript;
+  const setActiveScript =
+    target === 'lyrics'
+      ? onChangeLyricsScript
+      : target === 'clock'
+        ? onChangeClockScript
+        : onChangeBarScript;
+  const examples =
+    target === 'lyrics'
+      ? LYRICS_SCRIPT_EXAMPLES
+      : target === 'clock'
+        ? CLOCK_SCRIPT_EXAMPLES
+        : BAR_SCRIPT_EXAMPLES;
 
   useEffect(() => {
     let cancelled = false;
@@ -96,6 +112,13 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
             </button>
             <button
               type="button"
+              className={target === 'clock' ? 'active' : ''}
+              onClick={() => setTarget('clock')}
+            >
+              Clock
+            </button>
+            <button
+              type="button"
               className={target === 'bars' ? 'active' : ''}
               onClick={() => setTarget('bars')}
             >
@@ -150,7 +173,9 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
             placeholder={
               target === 'lyrics'
                 ? 'transparency = 1\nborder = 2\nborder-color = #e5a03b'
-                : 'color = album_primary\ntip-color = #ffffff if freq > 0.5; album_secondary else'
+                : target === 'clock'
+                  ? 'color = rainbow(char_t + time * 0.2)\nborder = 1.2\nborder-color = black'
+                  : 'color = album_primary\ntip-color = #ffffff if freq > 0.5; album_secondary else'
             }
             value={activeScript}
             onChange={(e) => setActiveScript(e.target.value)}
@@ -217,7 +242,7 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
               <strong>4. Variables</strong>
               <div className="guide-grid">
                 <div>
-                  <span className="guide-subtitle">Lyrics</span>
+                  <span className="guide-subtitle">Lyrics &amp; Clock</span>
                   <ul>
                     <li><code>connector</code>, <code>emphasis</code>, <code>normal</code>: bool tier</li>
                     <li><code>active</code>, <code>past</code>, <code>upcoming</code>: bool timing</li>
@@ -244,7 +269,7 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
               <strong>5. Properties</strong>
               <div className="guide-grid">
                 <div>
-                  <span className="guide-subtitle">Lyrics properties</span>
+                  <span className="guide-subtitle">Lyrics &amp; Clock properties</span>
                   <ul>
                     <li><code>type</code>: <code>solid</code> | <code>neon</code> | <code>gradient</code> (def <code>solid</code>)</li>
                     <li><code>color</code>: color (def tier white or accent)</li>
