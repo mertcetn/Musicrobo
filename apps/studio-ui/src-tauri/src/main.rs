@@ -10,6 +10,7 @@ use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
 use musicrobo_platform::{enumerate_display_monitors, list_running_process_names};
 use serde::Serialize;
+use tauri::Manager;
 
 #[derive(Serialize)]
 struct DisplayMonitorItem {
@@ -181,6 +182,11 @@ fn restore_default_presets_cmd() -> Result<Vec<UserPresetMeta>, String> {
 
 fn main() {
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.app_handle().exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_profile,
             save_profile_cmd,
@@ -198,6 +204,11 @@ fn main() {
             delete_user_preset_cmd,
             restore_default_presets_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Musicrobo Studio");
+        .build(tauri::generate_context!())
+        .expect("error while building Musicrobo Studio")
+        .run(|_app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                std::process::exit(0);
+            }
+        });
 }

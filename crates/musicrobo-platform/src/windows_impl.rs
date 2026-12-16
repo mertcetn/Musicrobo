@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetColorizationColor, DwmGetWindowAttribute,
@@ -17,6 +17,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_LBUTTON, VK_MEDIA_NEXT_TRACK,
@@ -1035,20 +1038,36 @@ pub fn has_no_redirection_bitmap(ex_style: u32) -> bool {
     (ex_style & WS_EX_NOREDIRECTIONBITMAP.0) != 0
 }
 
-/// Closes top-level windows belonging to any running process matching `process_name` (e.g. `"musicrobo-studio.exe"`).
+fn exact_matching_pids(all_procs: &[(u32, u32, String)], process_name: &str) -> Vec<u32> {
+    let target = normalize_app_id(process_name);
+    if target.is_empty() {
+        return Vec::new();
+    }
+    all_procs
+        .iter()
+        .filter(|(_, _, exe)| normalize_app_id(exe) == target)
+        .map(|(pid, _, _)| *pid)
+        .collect()
+}
+
+/// Closes visible top-level windows belonging to `process_name` (exact stem match, e.g.
+/// `"musicrobo-studio.exe"`) and terminates any remaining processes (including headless zombies)
+/// if they do not exit gracefully within 500 ms.
 pub fn close_windows_for_process_name(process_name: &str) -> u32 {
     use std::collections::HashSet;
+    use std::time::{Duration, Instant};
 
-    let Ok(matches) = find_pids_by_name(process_name) else {
+    let Ok(all_procs) = snapshot_all_processes() else {
         return 0;
     };
-    if matches.is_empty() {
+    let matching_pids = exact_matching_pids(&all_procs, process_name);
+    if matching_pids.is_empty() {
         return 0;
     }
 
     struct CloseSearch {
         pids: HashSet<u32>,
-        closed: u32,
+        posted_pids: HashSet<u32>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1056,16 +1075,25 @@ pub fn close_windows_for_process_name(process_name: &str) -> u32 {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if state.pids.contains(&pid)
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
             && unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
         {
-            state.closed += 1;
+            state.posted_pids.insert(pid);
         }
         BOOL(1)
     }
 
+    let pid_set: HashSet<u32> = matching_pids.iter().copied().collect();
+    let mut handles = Vec::new();
+    for pid in matching_pids {
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) } {
+            handles.push((pid, handle));
+        }
+    }
+
     let mut search = CloseSearch {
-        pids: matches.into_iter().map(|(pid, _)| pid).collect(),
-        closed: 0,
+        pids: pid_set,
+        posted_pids: HashSet::new(),
     };
     unsafe {
         let _ = EnumWindows(
@@ -1073,7 +1101,24 @@ pub fn close_windows_for_process_name(process_name: &str) -> u32 {
             LPARAM(&mut search as *mut CloseSearch as isize),
         );
     }
-    search.closed
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut finished_count = 0u32;
+    for (pid, handle) in handles {
+        let remaining_ms = if search.posted_pids.contains(&pid) {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32
+        } else {
+            0
+        };
+        let wait_res = unsafe { WaitForSingleObject(handle, remaining_ms) };
+        if wait_res == WAIT_OBJECT_0 || unsafe { TerminateProcess(handle, 0) }.is_ok() {
+            finished_count += 1;
+        }
+        let _ = unsafe { CloseHandle(handle) };
+    }
+    finished_count.max(search.posted_pids.len() as u32)
 }
 
 /// Returns current screen-space mouse cursor coordinates.
@@ -1534,7 +1579,7 @@ pub fn send_media_key_fallback(key: MediaKeyFallback) {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_app_id, rank_matching_processes};
+    use super::{exact_matching_pids, normalize_app_id, rank_matching_processes};
 
     #[test]
     fn normalizes_win32_and_aumid_names() {
@@ -1544,6 +1589,16 @@ mod tests {
             "spotify"
         );
         assert_eq!(normalize_app_id(r"C:\Program Files\Google\chrome.exe"), "chrome");
+    }
+
+    #[test]
+    fn exact_matching_pids_ignores_substring_matches() {
+        let procs = vec![
+            (101, 1, "musicrobo-studio.exe".to_string()),
+            (102, 1, "musicrobo-studio-helper.exe".to_string()),
+            (103, 1, "musicrobo-daemon.exe".to_string()),
+        ];
+        assert_eq!(exact_matching_pids(&procs, "musicrobo-studio.exe"), vec![101]);
     }
 
     #[test]

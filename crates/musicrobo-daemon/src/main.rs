@@ -168,7 +168,7 @@ fn main() {
     let proxy = event_loop.create_proxy();
 
     let tray_proxy = proxy.clone();
-    let _tray = TrayHandle::start(move |cmd| {
+    let tray = TrayHandle::start(move |cmd| {
         let _ = tray_proxy.send_event(DaemonEvent::Tray(cmd));
     })
     .expect("Failed to start Win32 system tray");
@@ -222,6 +222,7 @@ fn main() {
         last_profile_check: Instant::now(),
         shared,
         interact,
+        stop_flag: Arc::clone(&stop_flag),
         cmd_tx,
         window: None,
         attachment: None,
@@ -259,8 +260,31 @@ fn main() {
     }
 
     stop_flag.store(true, Ordering::Relaxed);
-    let _ = worker_handle.join();
-    let _ = lyrics_handle.join();
+    drop(app);
+    drop(tray);
+
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut worker_opt = Some(worker_handle);
+    let mut lyrics_opt = Some(lyrics_handle);
+    while Instant::now() < deadline {
+        if worker_opt.as_ref().is_some_and(thread::JoinHandle::is_finished)
+            && let Some(h) = worker_opt.take()
+        {
+            let _ = h.join();
+        }
+        if lyrics_opt.as_ref().is_some_and(thread::JoinHandle::is_finished)
+            && let Some(h) = lyrics_opt.take()
+        {
+            let _ = h.join();
+        }
+        if worker_opt.is_none() && lyrics_opt.is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if worker_opt.is_some() || lyrics_opt.is_some() {
+        std::process::exit(0);
+    }
 }
 
 fn lyrics_worker(
@@ -499,6 +523,7 @@ struct DaemonApp {
     last_profile_check: Instant,
     shared: Arc<Mutex<SharedMediaState>>,
     interact: Arc<Mutex<DesktopInteractTarget>>,
+    stop_flag: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<WorkerRequest>,
     window: Option<Arc<Window>>,
     attachment: Option<DesktopAttachment>,
@@ -1025,7 +1050,10 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     }
                 }
                 TrayCommand::Exit => {
+                    self.stop_flag.store(true, Ordering::Relaxed);
                     self.persist_profile();
+                    self.renderer = None;
+                    self.window = None;
                     let _ = close_windows_for_process_name("musicrobo-studio.exe");
                     event_loop.exit();
                 }
@@ -1065,6 +1093,10 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                self.stop_flag.store(true, Ordering::Relaxed);
+                self.persist_profile();
+                self.renderer = None;
+                self.window = None;
                 let _ = close_windows_for_process_name("musicrobo-studio.exe");
                 event_loop.exit();
             }
