@@ -146,6 +146,7 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `rotation` | Float (degrees) | `0.0` | Rotates each word around its visual center pivot. |
 | `skew` | Float `-1.5` .. `1.5` | `0.0` | Horizontal shear factor. |
 | `mirrored` | `x` \| `horizontal` \| `y` \| `vertical` \| `xy` \| `both` \| `bool` | `none` | Mirrors each word horizontally and/or vertically. |
+| `scale-x` / `scale-y` | Float `0.2` .. `4.0` | `1.0` | Stretches glyphs independently along the X or Y axis (`stretch-x` / `stretch-y` aliases supported). |
 | `offset-x` / `offset-y` | Float (px) | `0.0` | Pixel offset (`position` is accepted as an alias for `offset-y`). |
 | `anim` | `spring` \| `fade` \| `slide-up` \| `typewriter` \| `bounce` | `spring` | Per-word entrance motion preset. |
 

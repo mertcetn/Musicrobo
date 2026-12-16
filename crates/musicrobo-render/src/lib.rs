@@ -2934,6 +2934,8 @@ impl VisualizerSceneRenderer {
 
         let rot_rad = clock_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
         let skew_x = clock_eval.get_f32("skew").unwrap_or(0.0).clamp(-1.5, 1.5);
+        let scale_x = eval_axis_scale(&clock_eval, "scale_x", "stretch_x", 1.0);
+        let scale_y = eval_axis_scale(&clock_eval, "scale_y", "stretch_y", 1.0);
         let (mirror_x, mirror_y) = match clock_eval
             .get_ident("mirrored")
             .map(str::to_ascii_lowercase)
@@ -2973,6 +2975,8 @@ impl VisualizerSceneRenderer {
             let mut g_bg_color = bg_color;
             let mut g_shadow_strength = shadow_strength;
             let mut g_blur_softness = blur_softness;
+            let mut g_scale_x = scale_x;
+            let mut g_scale_y = scale_y;
 
             if let Some(char_eval) = char_evals.get(g_idx) {
                 let c_type = char_eval.get_ident("type").map(str::to_ascii_lowercase);
@@ -3035,6 +3039,8 @@ impl VisualizerSceneRenderer {
                     .clamp(0.0, 2.0);
                 g_shadow_strength = char_eval.get_f32("shadow").unwrap_or(0.0).clamp(0.0, 2.0);
                 g_blur_softness = char_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
+                g_scale_x = eval_axis_scale(char_eval, "scale_x", "stretch_x", scale_x);
+                g_scale_y = eval_axis_scale(char_eval, "scale_y", "stretch_y", scale_y);
             }
 
             if g_color_a <= 0.01 && g_border_w <= 0.05 && g_bg_color[3] <= 0.01 {
@@ -3054,6 +3060,11 @@ impl VisualizerSceneRenderer {
             let quad_h = entry.tile_h * entry.em_per_tile_px * g_font_px;
             let pad_px = entry.pad_em * g_font_px;
             let bg_inset_px = (pad_px - bg_padding_px).max(1.0);
+            let g_pivot = if (g_scale_x - scale_x).abs() > 0.001 {
+                [quad_left + quad_w * 0.5, pivot[1]]
+            } else {
+                pivot
+            };
 
             lyrics_instances.push(LyricsInstance {
                 rect: [quad_left, quad_top, quad_w, quad_h],
@@ -3068,8 +3079,8 @@ impl VisualizerSceneRenderer {
                     g_shadow_strength,
                     g_blur_softness,
                 ],
-                xform: [rot_rad, skew_x, mirror_x, mirror_y],
-                pivot_anim: [pivot[0], pivot[1], 1.0, bg_inset_px],
+                xform: [rot_rad, skew_x, mirror_x * g_scale_x, mirror_y * g_scale_y],
+                pivot_anim: [g_pivot[0], g_pivot[1], 1.0, bg_inset_px],
                 bg_meta: [bg_radius_px, 0.0, 0.0, 0.0],
             });
         }
@@ -3082,7 +3093,7 @@ impl VisualizerSceneRenderer {
         };
         if deco_a > 0.01 {
             let deco_col = [deco_rgb[0], deco_rgb[1], deco_rgb[2], deco_a];
-            let xform = [rot_rad, skew_x, mirror_x, mirror_y];
+            let xform = [rot_rad, skew_x, mirror_x * scale_x, mirror_y * scale_y];
             let pivot_anim = [pivot[0], pivot[1], 1.0, 0.0];
             if deco_str.contains("underline") {
                 lyrics_instances.push(LyricsInstance {
@@ -3467,6 +3478,9 @@ impl VisualizerSceneRenderer {
                 let mut has_custom_char_offsets = false;
                 let mut max_char_font_px = rest_font_px;
                 let mut extra_char_pad_y = 0.0f32;
+                let scale_x = eval_axis_scale(&word_eval, "scale_x", "stretch_x", 1.0);
+                let scale_y = eval_axis_scale(&word_eval, "scale_y", "stretch_y", 1.0);
+                let mut max_char_scale_y = scale_y;
 
                 let rest_word_w_px = if per_char_script && !shaped.glyphs.is_empty() {
                     char_evals.reserve(shaped.glyphs.len());
@@ -3506,6 +3520,8 @@ impl VisualizerSceneRenderer {
                             has_custom_char_offsets = true;
                         }
                         max_char_font_px = max_char_font_px.max(base_font * c_scale);
+                        max_char_scale_y = max_char_scale_y
+                            .max(eval_axis_scale(&ce, "scale_y", "stretch_y", scale_y));
                         if ce.get_color("background_color").is_some()
                             || ce.get_f32("background_transparency").is_some()
                         {
@@ -3586,8 +3602,8 @@ impl VisualizerSceneRenderer {
                     extra_char_pad_y * 2.0
                 };
                 measured_words.push(MeasuredWord {
-                    width_px: rest_word_w_px,
-                    max_font_px: max_char_font_px,
+                    width_px: rest_word_w_px * scale_x,
+                    max_font_px: max_char_font_px * max_char_scale_y,
                     extra_x: border_w * 2.0 + box_pad_x,
                     extra_y: border_w + box_pad_y,
                 });
@@ -3619,6 +3635,8 @@ impl VisualizerSceneRenderer {
                     skew_x,
                     mirror_x,
                     mirror_y,
+                    scale_x,
+                    scale_y,
                     off_x,
                     off_y,
                     deco_str,
@@ -3687,6 +3705,8 @@ impl VisualizerSceneRenderer {
                     let mut g_bg_color = prep.bg_color;
                     let mut g_shadow_strength = prep.shadow_strength;
                     let mut g_blur_softness = prep.blur_softness;
+                    let mut g_scale_x = prep.scale_x;
+                    let mut g_scale_y = prep.scale_y;
 
                     if let Some(char_eval) = prep.char_evals.get(g_idx) {
                         let c_type = char_eval.get_ident("type").map(str::to_ascii_lowercase);
@@ -3749,6 +3769,8 @@ impl VisualizerSceneRenderer {
                             .clamp(0.0, 2.0);
                         g_shadow_strength = char_eval.get_f32("shadow").unwrap_or(0.0).clamp(0.0, 2.0);
                         g_blur_softness = char_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
+                        g_scale_x = eval_axis_scale(char_eval, "scale_x", "stretch_x", prep.scale_x);
+                        g_scale_y = eval_axis_scale(char_eval, "scale_y", "stretch_y", prep.scale_y);
                     }
 
                     if g_color_a <= 0.01 && g_border_w <= 0.05 && g_bg_color[3] <= 0.01 {
@@ -3769,6 +3791,11 @@ impl VisualizerSceneRenderer {
                     let quad_h = entry.tile_h * entry.em_per_tile_px * g_font_px;
                     let pad_px = entry.pad_em * g_font_px;
                     let bg_inset_px = (pad_px - prep.bg_padding_px).max(1.0);
+                    let g_pivot = if (g_scale_x - prep.scale_x).abs() > 0.001 {
+                        [quad_left + quad_w * 0.5, pivot[1]]
+                    } else {
+                        pivot
+                    };
 
                     lyrics_instances.push(LyricsInstance {
                         rect: [quad_left, quad_top, quad_w, quad_h],
@@ -3783,8 +3810,13 @@ impl VisualizerSceneRenderer {
                             g_shadow_strength,
                             g_blur_softness,
                         ],
-                        xform: [prep.rot_rad, prep.skew_x, prep.mirror_x, prep.mirror_y],
-                        pivot_anim: [pivot[0], pivot[1], prep.anim_alpha, bg_inset_px],
+                        xform: [
+                            prep.rot_rad,
+                            prep.skew_x,
+                            prep.mirror_x * g_scale_x,
+                            prep.mirror_y * g_scale_y,
+                        ],
+                        pivot_anim: [g_pivot[0], g_pivot[1], prep.anim_alpha, bg_inset_px],
                         bg_meta: [prep.bg_radius_px, 0.0, 0.0, 0.0],
                     });
                 }
@@ -3801,7 +3833,12 @@ impl VisualizerSceneRenderer {
                 };
                 if deco_a > 0.01 {
                     let deco_col = [deco_rgb[0], deco_rgb[1], deco_rgb[2], deco_a];
-                    let xform = [prep.rot_rad, prep.skew_x, prep.mirror_x, prep.mirror_y];
+                    let xform = [
+                        prep.rot_rad,
+                        prep.skew_x,
+                        prep.mirror_x * prep.scale_x,
+                        prep.mirror_y * prep.scale_y,
+                    ];
                     let pivot_anim = [pivot[0], pivot[1], prep.anim_alpha, 0.0];
                     if prep.deco_str.contains("underline") {
                         lyrics_instances.push(LyricsInstance {
@@ -5024,6 +5061,13 @@ fn reflow_measured_words(
     (positions, y_cursor)
 }
 
+fn eval_axis_scale(eval: &EvaluatedStyle, primary: &str, alias: &str, fallback: f32) -> f32 {
+    eval.get_f32(primary)
+        .or_else(|| eval.get_f32(alias))
+        .unwrap_or(fallback)
+        .clamp(0.2, 4.0)
+}
+
 fn eval_word_scale_value(
     eval: &EvaluatedStyle,
     fallback_scale: f32,
@@ -5064,6 +5108,8 @@ struct PreparedLyricWord {
     skew_x: f32,
     mirror_x: f32,
     mirror_y: f32,
+    scale_x: f32,
+    scale_y: f32,
     off_x: f32,
     off_y: f32,
     deco_str: String,

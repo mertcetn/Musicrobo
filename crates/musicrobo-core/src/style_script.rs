@@ -257,6 +257,10 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "rotation",
     "skew",
     "mirrored",
+    "scale_x",
+    "scale_y",
+    "stretch_x",
+    "stretch_y",
     "offset_x",
     "offset_y",
     "position",
@@ -1296,6 +1300,8 @@ mod tests {
             width = 1.5 if bar_idx % 2 == 0; 0.75 else
             offset-x = word_t
             offset-y = char_t
+            scale-x = 0.85
+            scale-y = 1.6
         "#;
         let parsed = parse_style_script(src);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
@@ -1335,5 +1341,7 @@ mod tests {
         assert_eq!(eval.get_f32("width"), Some(1.5));
         assert!((eval.get_f32("offset_x").unwrap() - 0.5).abs() < 1e-4);
         assert!((eval.get_f32("offset_y").unwrap() - 0.25).abs() < 1e-4);
+        assert!((eval.get_f32("scale_x").unwrap() - 0.85).abs() < 1e-4);
+        assert!((eval.get_f32("scale_y").unwrap() - 1.6).abs() < 1e-4);
     }
 }

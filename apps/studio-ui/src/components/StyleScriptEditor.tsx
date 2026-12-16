@@ -286,7 +286,7 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
                     <li><code>font-family</code>, <code>weight</code> (<code>100..900</code>), <code>italic</code> (bool), <code>letter-spacing</code> (em <code>-0.5..2</code>)</li>
                     <li><code>text-case</code>: <code>upper</code> | <code>lower</code> | <code>capitalize</code> | <code>none</code>; <code>text-decoration</code>: <code>underline</code> | <code>overline</code> | <code>strike</code></li>
                     <li><code>direction</code>: <code>auto</code> | <code>ltr</code> | <code>rtl</code>; <code>anim</code>: <code>spring</code> | <code>fade</code> | <code>slide-up</code> | <code>typewriter</code> | <code>bounce</code></li>
-                    <li><code>rotation</code> (deg), <code>skew</code> (<code>-1.5..1.5</code>), <code>mirrored</code> (<code>x</code> | <code>y</code> | <code>xy</code>), <code>offset-x</code> / <code>offset-y</code> (px)</li>
+                    <li><code>rotation</code> (deg), <code>skew</code> (<code>-1.5..1.5</code>), <code>mirrored</code> (<code>x</code> | <code>y</code> | <code>xy</code>), <code>scale-x</code> / <code>scale-y</code> (<code>0.2..4.0</code>), <code>offset-x</code> / <code>offset-y</code> (px)</li>
                   </ul>
                 </div>
                 <div>
