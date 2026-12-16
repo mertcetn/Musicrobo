@@ -1,8 +1,9 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource, SpectrumSnapshot};
 use musicrobo_core::{
-    AudioSourcePreference, DragHandle, NormalizedRect, PixelRect, SnapGuides, WidgetKind,
-    WidgetProfile, apply_drag_and_snap, default_profile_path, hit_test_widgets,
-    load_or_create_profile, save_profile,
+    AudioSourcePreference, DaemonRuntimeState, DragHandle, NormalizedRect, PixelRect, SnapGuides,
+    WidgetKind, WidgetProfile, apply_drag_and_snap, default_daemon_state_path,
+    default_profile_path, hit_test_widgets, load_or_create_profile, save_daemon_state,
+    save_profile,
 };
 use musicrobo_lyrics::lrclib::SidecarForcedAligner;
 use musicrobo_lyrics::{LyricsTrack, default_lyrics_cache_dir, fetch_lyrics_for_track};
@@ -215,8 +216,19 @@ fn main() {
     let _ = cmd_tx.send(WorkerRequest::SetAudioSource(profile.audio_source.clone()));
     let profile_modified = profile_mtime(&profile_path);
 
+    let self_pid = std::process::id();
+    let daemon_state_path = default_daemon_state_path();
+    let _ = save_daemon_state(
+        &daemon_state_path,
+        &DaemonRuntimeState {
+            edit_mode: false,
+            daemon_pid: self_pid,
+        },
+    );
+
     let mut app = DaemonApp {
         profile_path,
+        daemon_state_path: daemon_state_path.clone(),
         profile,
         profile_modified,
         last_profile_check: Instant::now(),
@@ -239,7 +251,7 @@ fn main() {
         last_zorder_check: Instant::now(),
         next_frame_at: Instant::now(),
         is_occluded: false,
-        self_pid: std::process::id(),
+        self_pid,
         start_time: Instant::now(),
         duration_secs,
         playback_clock: PlaybackClock::default(),
@@ -260,6 +272,13 @@ fn main() {
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    let _ = save_daemon_state(
+        &daemon_state_path,
+        &DaemonRuntimeState {
+            edit_mode: false,
+            daemon_pid: 0,
+        },
+    );
     drop(app);
     drop(tray);
 
@@ -518,6 +537,7 @@ fn media_audio_worker(
 
 struct DaemonApp {
     profile_path: PathBuf,
+    daemon_state_path: PathBuf,
     profile: WidgetProfile,
     profile_modified: Option<SystemTime>,
     last_profile_check: Instant,
@@ -753,6 +773,13 @@ impl DaemonApp {
             self.hovered_control = None;
             self.persist_profile();
         }
+        let _ = save_daemon_state(
+            &self.daemon_state_path,
+            &DaemonRuntimeState {
+                edit_mode: next,
+                daemon_pid: self.self_pid,
+            },
+        );
         if let Some(ref att) = self.attachment {
             let _ = set_edit_mode(att, next);
         }
@@ -919,6 +946,14 @@ impl DaemonApp {
         if let Some(ref drag) = self.active_drag {
             let dx = px - drag.start_cursor.0;
             let dy = py - drag.start_cursor.1;
+            let peers: Vec<PixelRect> = self
+                .profile
+                .widgets
+                .iter()
+                .enumerate()
+                .filter(|&(idx, w)| idx != drag.widget_index && w.visible)
+                .map(|(_, w)| PixelRect::from_normalized(w.bounds, sw, sh))
+                .collect();
             self.snap_guides = apply_drag_and_snap(
                 &mut self.profile.widgets[drag.widget_index],
                 drag.initial_rect,
@@ -927,6 +962,7 @@ impl DaemonApp {
                 dy,
                 sw,
                 sh,
+                &peers,
             );
             if let Some(ref window) = self.window {
                 window.request_redraw();
@@ -1052,6 +1088,13 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 TrayCommand::Exit => {
                     self.stop_flag.store(true, Ordering::Relaxed);
                     self.persist_profile();
+                    let _ = save_daemon_state(
+                        &self.daemon_state_path,
+                        &DaemonRuntimeState {
+                            edit_mode: false,
+                            daemon_pid: 0,
+                        },
+                    );
                     self.renderer = None;
                     self.window = None;
                     let _ = close_windows_for_process_name("musicrobo-studio.exe");
@@ -1095,6 +1138,13 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             WindowEvent::CloseRequested => {
                 self.stop_flag.store(true, Ordering::Relaxed);
                 self.persist_profile();
+                let _ = save_daemon_state(
+                    &self.daemon_state_path,
+                    &DaemonRuntimeState {
+                        edit_mode: false,
+                        daemon_pid: 0,
+                    },
+                );
                 self.renderer = None;
                 self.window = None;
                 let _ = close_windows_for_process_name("musicrobo-studio.exe");

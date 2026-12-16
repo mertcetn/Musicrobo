@@ -112,6 +112,11 @@ export interface UserPresetMeta {
   file_stem: string;
 }
 
+export interface RuntimeSyncState {
+  edit_mode: boolean;
+  profile_mtime_ms: number;
+}
+
 export const BAR_SHAPE_OPTIONS: { value: BarShape; label: string }[] = [
   { value: 'capsule', label: 'Capsule' },
   { value: 'sharp', label: 'Sharp' },

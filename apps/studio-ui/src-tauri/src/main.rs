@@ -2,14 +2,19 @@
 
 use musicrobo_core::{
     StyleDiagnostic, SvgComplexityReport, UserPresetMeta, WidgetProfile, analyze_svg_complexity,
-    default_presets_dir, default_profile_path, delete_user_preset, list_user_presets,
-    load_or_create_profile, load_user_preset, rename_user_preset, restore_default_presets,
-    save_profile, save_user_preset, validate_style_script,
+    default_daemon_state_path, default_presets_dir, default_profile_path, delete_user_preset,
+    list_user_presets, load_daemon_state, load_or_create_profile, load_user_preset,
+    rename_user_preset, restore_default_presets, save_profile, save_user_preset,
+    validate_style_script,
 };
 use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
-use musicrobo_platform::{enumerate_display_monitors, list_running_process_names};
+use musicrobo_platform::{
+    enumerate_display_monitors, is_process_running, list_running_process_names,
+};
 use serde::Serialize;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
 use tauri::Manager;
 
 #[derive(Serialize)]
@@ -37,6 +42,35 @@ struct AudioSourcesPayload {
     running_processes: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct RuntimeSyncState {
+    edit_mode: bool,
+    profile_mtime_ms: u64,
+}
+
+fn profile_mtime_ms(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn is_daemon_edit_mode_active() -> bool {
+    let state = load_daemon_state(&default_daemon_state_path());
+    state.edit_mode && is_process_running(state.daemon_pid)
+}
+
+#[tauri::command]
+fn get_runtime_sync_state() -> RuntimeSyncState {
+    let path = default_profile_path();
+    RuntimeSyncState {
+        edit_mode: is_daemon_edit_mode_active(),
+        profile_mtime_ms: profile_mtime_ms(&path),
+    }
+}
+
 #[tauri::command]
 fn get_profile() -> Result<WidgetProfile, String> {
     let path = default_profile_path();
@@ -44,13 +78,40 @@ fn get_profile() -> Result<WidgetProfile, String> {
 }
 
 #[tauri::command]
-fn save_profile_cmd(profile: WidgetProfile) -> Result<(), String> {
+fn save_profile_cmd(mut profile: WidgetProfile) -> Result<u64, String> {
+    if is_daemon_edit_mode_active() {
+        return Err(
+            "Desktop Edit Mode (Ctrl+Shift+E) is active. Lock the layout before editing styles."
+                .to_string(),
+        );
+    }
     let path = default_profile_path();
-    save_profile(&path, &profile)
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(disk_profile) = serde_json::from_str::<WidgetProfile>(&raw)
+    {
+        for w in &mut profile.widgets {
+            if let Some(disk_w) = disk_profile
+                .widgets
+                .iter()
+                .find(|dw| dw.id == w.id)
+                .or_else(|| disk_profile.widgets.iter().find(|dw| dw.kind == w.kind))
+            {
+                w.bounds = disk_w.bounds;
+            }
+        }
+    }
+    save_profile(&path, &profile)?;
+    Ok(profile_mtime_ms(&path))
 }
 
 #[tauri::command]
 fn apply_preset(name: String) -> Result<WidgetProfile, String> {
+    if is_daemon_edit_mode_active() {
+        return Err(
+            "Desktop Edit Mode (Ctrl+Shift+E) is active. Lock the layout before applying a preset."
+                .to_string(),
+        );
+    }
     let path = default_profile_path();
     let existing = load_or_create_profile(&path).ok();
     let mut preset = WidgetProfile::preset_by_name(&name)
@@ -144,6 +205,12 @@ fn list_user_presets_cmd() -> Result<Vec<UserPresetMeta>, String> {
 
 #[tauri::command]
 fn load_user_preset_cmd(name: String) -> Result<WidgetProfile, String> {
+    if is_daemon_edit_mode_active() {
+        return Err(
+            "Desktop Edit Mode (Ctrl+Shift+E) is active. Lock the layout before applying a preset."
+                .to_string(),
+        );
+    }
     let profile_path = default_profile_path();
     let existing = load_or_create_profile(&profile_path).ok();
     let dir = default_presets_dir();
@@ -188,6 +255,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_runtime_sync_state,
             get_profile,
             save_profile_cmd,
             apply_preset,

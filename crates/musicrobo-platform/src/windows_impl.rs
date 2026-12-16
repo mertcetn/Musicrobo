@@ -1050,6 +1050,19 @@ fn exact_matching_pids(all_procs: &[(u32, u32, String)], process_name: &str) -> 
         .collect()
 }
 
+/// Returns `true` if a process with `pid` is currently alive.
+pub fn is_process_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        return false;
+    };
+    let alive = unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0;
+    let _ = unsafe { CloseHandle(handle) };
+    alive
+}
+
 /// Closes visible top-level windows belonging to `process_name` (exact stem match, e.g.
 /// `"musicrobo-studio.exe"`) and terminates any remaining processes (including headless zombies)
 /// if they do not exit gracefully within 500 ms.

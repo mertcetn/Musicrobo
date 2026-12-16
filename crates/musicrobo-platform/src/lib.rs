@@ -7,3 +7,8 @@ mod windows_impl;
 pub use tray::{TrayCommand, TrayHandle};
 #[cfg(target_os = "windows")]
 pub use windows_impl::*;
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_process_running(_pid: u32) -> bool {
+    false
+}

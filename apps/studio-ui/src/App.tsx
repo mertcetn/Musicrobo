@@ -10,6 +10,7 @@ import {
   ControlsAccentMode,
   ControlsThemeMode,
   DisplayMonitorItem,
+  RuntimeSyncState,
   ShapeAspectMode,
   ShapeMode,
   SvgComplexityReport,
@@ -87,25 +88,38 @@ export const App: React.FC = () => {
   const [renamingPreset, setRenamingPreset] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [svgReport, setSvgReport] = useState<SvgComplexityReport | null>(null);
+  const [editModeActive, setEditModeActive] = useState(false);
   const [statusText, setStatusText] = useState('Loading profile');
   const [syncTone, setSyncTone] = useState<'ok' | 'warn' | 'err'>('warn');
   const [errorText, setErrorText] = useState<string | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const lastProfileMtimeRef = useRef<number>(0);
 
   const loadInitial = useCallback(async () => {
     try {
-      const [loadedProfile, sources, detectedMonitors, isPickerLaunch, savedPresets] =
-        await Promise.all([
-          invoke<WidgetProfile>('get_profile'),
-          invoke<AudioSourcesPayload>('list_audio_sources'),
-          invoke<DisplayMonitorItem[]>('list_monitors'),
-          invoke<boolean>('is_monitor_picker_launch'),
-          invoke<UserPresetMeta[]>('list_user_presets_cmd').catch(() => [] as UserPresetMeta[]),
-        ]);
+      const [
+        loadedProfile,
+        sources,
+        detectedMonitors,
+        isPickerLaunch,
+        savedPresets,
+        syncState,
+      ] = await Promise.all([
+        invoke<WidgetProfile>('get_profile'),
+        invoke<AudioSourcesPayload>('list_audio_sources'),
+        invoke<DisplayMonitorItem[]>('list_monitors'),
+        invoke<boolean>('is_monitor_picker_launch'),
+        invoke<UserPresetMeta[]>('list_user_presets_cmd').catch(() => [] as UserPresetMeta[]),
+        invoke<RuntimeSyncState>('get_runtime_sync_state').catch(
+          (): RuntimeSyncState => ({ edit_mode: false, profile_mtime_ms: 0 }),
+        ),
+      ]);
       setProfile(loadedProfile);
       setAudioSources(sources);
       setMonitors(detectedMonitors);
       setUserPresets(savedPresets);
+      setEditModeActive(syncState.edit_mode);
+      lastProfileMtimeRef.current = syncState.profile_mtime_ms;
       if (isPickerLaunch || (!loadedProfile.target_monitor && detectedMonitors.length > 1)) {
         setShowMonitorModal(true);
       }
@@ -123,11 +137,55 @@ export const App: React.FC = () => {
     void loadInitial();
   }, [loadInitial]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const pollSync = async () => {
+      try {
+        const sync = await invoke<RuntimeSyncState>('get_runtime_sync_state');
+        if (cancelled) return;
+        setEditModeActive(sync.edit_mode);
+        if (sync.edit_mode && saveTimerRef.current !== null) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        if (
+          sync.profile_mtime_ms > 0 &&
+          sync.profile_mtime_ms !== lastProfileMtimeRef.current &&
+          saveTimerRef.current === null
+        ) {
+          const fresh = await invoke<WidgetProfile>('get_profile');
+          if (!cancelled) {
+            lastProfileMtimeRef.current = sync.profile_mtime_ms;
+            setProfile(fresh);
+          }
+        }
+      } catch {
+        // Ignore transient IPC errors during focus/teardown
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void pollSync();
+    }, 350);
+    const onFocus = () => {
+      void pollSync();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, []);
+
   const persistProfile = useCallback(async (next: WidgetProfile) => {
     setStatusText('Syncing');
     setSyncTone('warn');
     try {
-      await invoke('save_profile_cmd', { profile: next });
+      const mtimeMs = await invoke<number>('save_profile_cmd', { profile: next });
+      if (typeof mtimeMs === 'number' && mtimeMs > 0) {
+        lastProfileMtimeRef.current = mtimeMs;
+      }
       setStatusText('Synced with daemon');
       setSyncTone('ok');
       setErrorText(null);
@@ -140,23 +198,28 @@ export const App: React.FC = () => {
 
   const updateProfile = useCallback(
     (updater: (prev: WidgetProfile) => WidgetProfile, immediate = false) => {
+      if (editModeActive) {
+        return;
+      }
       setProfile((prev) => {
         if (!prev) return prev;
         const next = updater(prev);
         if (saveTimerRef.current !== null) {
           window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
         }
         if (immediate) {
           void persistProfile(next);
         } else {
           saveTimerRef.current = window.setTimeout(() => {
+            saveTimerRef.current = null;
             void persistProfile(next);
           }, 160);
         }
         return next;
       });
     },
-    [persistProfile],
+    [editModeActive, persistProfile],
   );
 
   const handleRefreshSources = async () => {
@@ -233,7 +296,7 @@ export const App: React.FC = () => {
   };
 
   const handleSaveUserPreset = async () => {
-    if (!profile) return;
+    if (editModeActive || !profile) return;
     const name = newPresetName.trim();
     if (!name) return;
     try {
@@ -248,8 +311,13 @@ export const App: React.FC = () => {
   };
 
   const handleLoadUserPreset = async (name: string) => {
+    if (editModeActive) return;
     try {
       const loaded = await invoke<WidgetProfile>('load_user_preset_cmd', { name });
+      const sync = await invoke<RuntimeSyncState>('get_runtime_sync_state').catch(() => null);
+      if (sync?.profile_mtime_ms) {
+        lastProfileMtimeRef.current = sync.profile_mtime_ms;
+      }
       setProfile(loaded);
       setStatusText(`Preset "${name}" applied`);
       setErrorText(null);
@@ -259,6 +327,7 @@ export const App: React.FC = () => {
   };
 
   const handleRenameUserPreset = async (oldName: string) => {
+    if (editModeActive) return;
     const nextName = renameValue.trim();
     if (!nextName) return;
     try {
@@ -274,6 +343,7 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteUserPreset = async (name: string) => {
+    if (editModeActive) return;
     try {
       await invoke('delete_user_preset_cmd', { name });
       await refreshUserPresets();
@@ -285,6 +355,7 @@ export const App: React.FC = () => {
   };
 
   const handleRestoreDefaultPresets = async () => {
+    if (editModeActive) return;
     try {
       const list = await invoke<UserPresetMeta[]>('restore_default_presets_cmd');
       setUserPresets(list);
@@ -380,8 +451,8 @@ export const App: React.FC = () => {
 
         <div className="sidebar-footer">
           <div className="sync-pill">
-            <span className={`sync-dot ${syncTone === 'ok' ? '' : syncTone}`} />
-            <span>{statusText}</span>
+            <span className={`sync-dot ${editModeActive ? 'warn' : syncTone === 'ok' ? '' : syncTone}`} />
+            <span>{editModeActive ? 'Edit mode active' : statusText}</span>
           </div>
           <p className="memory-note">
             Closing Studio frees all window memory with zero background overhead.
@@ -440,7 +511,24 @@ export const App: React.FC = () => {
             <div className="loading-state">Reading desktop profile</div>
           ) : (
             <>
-              {tab === 'presets' && (
+              {editModeActive && (
+                <div className="edit-lock-banner" role="status">
+                  <LockIcon />
+                  <div>
+                    <strong>Desktop Edit Mode is active</strong>
+                    <span>
+                      Style and preset controls are locked while dragging or resizing widgets.
+                      Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> or <kbd>Esc</kbd> on your
+                      desktop to lock the layout and unlock Studio.
+                    </span>
+                  </div>
+                </div>
+              )}
+              <fieldset
+                className={editModeActive ? 'edit-lock-fieldset locked' : 'edit-lock-fieldset'}
+                disabled={editModeActive}
+              >
+                {tab === 'presets' && (
                 <div key="presets" className="panel-stack">
                   <div className="grid-display-perf">
                     <section className="card">
@@ -1920,6 +2008,7 @@ export const App: React.FC = () => {
                   </section>
                 </div>
               )}
+              </fieldset>
             </>
           )}
         </main>

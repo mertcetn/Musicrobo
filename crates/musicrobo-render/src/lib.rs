@@ -1833,25 +1833,54 @@ impl VisualizerSceneRenderer {
                 },
             ));
 
-            if state.snap_guides.vertical_center {
+            let mut gx = 64.0f32;
+            while gx < screen_w {
                 ui_draws.push((
                     UiTexSource::Dummy,
                     UiInstance {
-                        rect: [screen_w * 0.5 - 1.0, 0.0, 2.0, screen_h],
-                        color: [accent[0], accent[1], accent[2], 0.45],
+                        rect: [gx, 0.0, 1.0, screen_h],
+                        color: [1.0, 1.0, 1.0, 0.06],
                         border_color: [0.0; 4],
-                        params: [0.0, 0.0, 0.0, 0.0],
+                        params: [0.0; 4],
+                    },
+                ));
+                gx += 64.0;
+            }
+            let mut gy = 64.0f32;
+            while gy < screen_h {
+                ui_draws.push((
+                    UiTexSource::Dummy,
+                    UiInstance {
+                        rect: [0.0, gy, screen_w, 1.0],
+                        color: [1.0, 1.0, 1.0, 0.06],
+                        border_color: [0.0; 4],
+                        params: [0.0; 4],
+                    },
+                ));
+                gy += 64.0;
+            }
+
+            if let Some(vx) = state.snap_guides.vertical_line_x {
+                let col = if state.snap_guides.vertical_center { accent } else { accent_hi };
+                ui_draws.push((
+                    UiTexSource::Dummy,
+                    UiInstance {
+                        rect: [vx - 1.0, 0.0, 2.0, screen_h],
+                        color: [col[0], col[1], col[2], 0.55],
+                        border_color: [0.0; 4],
+                        params: [0.0; 4],
                     },
                 ));
             }
-            if state.snap_guides.horizontal_center {
+            if let Some(hy) = state.snap_guides.horizontal_line_y {
+                let col = if state.snap_guides.horizontal_center { accent } else { accent_hi };
                 ui_draws.push((
                     UiTexSource::Dummy,
                     UiInstance {
-                        rect: [0.0, screen_h * 0.5 - 1.0, screen_w, 2.0],
-                        color: [accent[0], accent[1], accent[2], 0.45],
+                        rect: [0.0, hy - 1.0, screen_w, 2.0],
+                        color: [col[0], col[1], col[2], 0.55],
                         border_color: [0.0; 4],
-                        params: [0.0, 0.0, 0.0, 0.0],
+                        params: [0.0; 4],
                     },
                 ));
             }

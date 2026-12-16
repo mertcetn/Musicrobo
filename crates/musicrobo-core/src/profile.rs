@@ -436,6 +436,47 @@ pub fn default_presets_dir() -> PathBuf {
     }
 }
 
+/// Live runtime state published by `musicrobo-daemon` so Studio can lock style edits during Edit Mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRuntimeState {
+    pub edit_mode: bool,
+    pub daemon_pid: u32,
+}
+
+/// Resolves the daemon runtime state path (`%APPDATA%\Musicrobo\daemon_state.json` on Windows).
+pub fn default_daemon_state_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("Musicrobo").join("daemon_state.json")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join(".config")
+            .join("musicrobo")
+            .join("daemon_state.json")
+    } else {
+        PathBuf::from("musicrobo-daemon-state.json")
+    }
+}
+
+pub fn save_daemon_state(path: &Path, state: &DaemonRuntimeState) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create daemon state dir '{}': {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Failed to serialize daemon state: {e}"))?;
+    fs::write(path, json)
+        .map_err(|e| format!("Failed to write daemon state '{}': {e}", path.display()))
+}
+
+pub fn load_daemon_state(path: &Path) -> DaemonRuntimeState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DaemonRuntimeState>(&raw).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserPresetMeta {
     pub name: String,
@@ -980,5 +1021,23 @@ mod tests {
             .unwrap();
         assert!((dec_clock.style.clock_font_size - 54.0).abs() < 1e-5);
         assert_eq!(dec_clock.style.clock_style_script, expected_script);
+    }
+
+    #[test]
+    fn daemon_runtime_state_roundtrips() {
+        let path = std::env::temp_dir().join(format!(
+            "musicrobo-daemon-state-test-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        assert_eq!(load_daemon_state(&path), DaemonRuntimeState::default());
+
+        let state = DaemonRuntimeState {
+            edit_mode: true,
+            daemon_pid: 4242,
+        };
+        save_daemon_state(&path, &state).unwrap();
+        assert_eq!(load_daemon_state(&path), state);
+        let _ = fs::remove_file(&path);
     }
 }

@@ -26,8 +26,8 @@ impl PixelRect {
         let sw = screen_w.max(1.0);
         let sh = screen_h.max(1.0);
         NormalizedRect {
-            x: (self.center_x() / sw).clamp(0.02, 0.98),
-            y: (self.center_y() / sh).clamp(0.02, 0.98),
+            x: (self.center_x() / sw).clamp(0.0, 1.0),
+            y: (self.center_y() / sh).clamp(0.0, 1.0),
             width: (self.width() / sw).clamp(0.05, 0.95),
             height: (self.height() / sh).clamp(0.03, 0.95),
         }
@@ -66,10 +66,12 @@ pub struct EditHit {
     pub handle: DragHandle,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SnapGuides {
     pub vertical_center: bool,
     pub horizontal_center: bool,
+    pub vertical_line_x: Option<f32>,
+    pub horizontal_line_y: Option<f32>,
 }
 
 /// Hit-tests visible widgets in descending `z_index` order.
@@ -112,7 +114,35 @@ pub fn hit_test_widgets(
     None
 }
 
-/// Updates a widget's bounds from an Edit Mode drag/resize delta with center & 16px grid snapping.
+fn pick_best_axis_snap(
+    candidates: &[(f32, f32, f32, bool)],
+    raw_val: f32,
+    snap_px: f32,
+    grid_px: f32,
+    min_val: f32,
+    max_val: f32,
+) -> (f32, Option<f32>, bool) {
+    let mut best: Option<(f32, f32, f32, bool)> = None;
+    for &(dist, snapped_val, guide_pos, is_center) in candidates {
+        if dist <= snap_px
+            && snapped_val >= min_val - 0.5
+            && snapped_val <= max_val + 0.5
+            && best.as_ref().is_none_or(|b| dist < b.0)
+        {
+            best = Some((dist, snapped_val.clamp(min_val, max_val), guide_pos, is_center));
+        }
+    }
+    if let Some((_, val, guide, is_center)) = best {
+        (val, Some(guide), is_center)
+    } else {
+        let grid_snapped = ((raw_val / grid_px).round() * grid_px).clamp(min_val, max_val);
+        (grid_snapped, None, false)
+    }
+}
+
+/// Updates a widget's bounds from an Edit Mode drag/resize delta using a shared 16 px grid,
+/// monitor center axes, and peer-widget edge/center/dimension alignment.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_drag_and_snap(
     widget: &mut WidgetConfig,
     initial_rect: PixelRect,
@@ -121,50 +151,136 @@ pub fn apply_drag_and_snap(
     delta_y: f32,
     screen_w: f32,
     screen_h: f32,
+    peers: &[PixelRect],
 ) -> SnapGuides {
     let mut guides = SnapGuides::default();
-    const CENTER_SNAP_PX: f32 = 12.0;
+    const SNAP_PX: f32 = 10.0;
     const GRID_PX: f32 = 16.0;
-    const MIN_W: f32 = 110.0;
-    const MIN_H: f32 = 44.0;
+    const MIN_W: f32 = 112.0;
+    const MIN_H: f32 = 48.0;
 
     let mut next = match handle {
         DragHandle::Move => {
-            let mut left = (initial_rect.left + delta_x).clamp(0.0, screen_w - initial_rect.width());
-            let mut top = (initial_rect.top + delta_y).clamp(0.0, screen_h - initial_rect.height());
+            let w = initial_rect.width();
+            let h = initial_rect.height();
+            let max_left = (screen_w - w).max(0.0);
+            let max_top = (screen_h - h).max(0.0);
+            let raw_left = (initial_rect.left + delta_x).clamp(0.0, max_left);
+            let raw_top = (initial_rect.top + delta_y).clamp(0.0, max_top);
 
-            // Snap to 16px grid first, then override if near monitor center axes.
-            left = (left / GRID_PX).round() * GRID_PX;
-            top = (top / GRID_PX).round() * GRID_PX;
+            let mut x_cands = Vec::with_capacity(1 + peers.len() * 5);
+            let screen_cx = screen_w * 0.5;
+            x_cands.push((
+                ((raw_left + w * 0.5) - screen_cx).abs(),
+                screen_cx - w * 0.5,
+                screen_cx,
+                true,
+            ));
+            for p in peers {
+                x_cands.push(((raw_left - p.left).abs(), p.left, p.left, false));
+                x_cands.push((((raw_left + w) - p.right).abs(), p.right - w, p.right, false));
+                x_cands.push((
+                    ((raw_left + w * 0.5) - p.center_x()).abs(),
+                    p.center_x() - w * 0.5,
+                    p.center_x(),
+                    false,
+                ));
+                x_cands.push(((raw_left - p.right).abs(), p.right, p.right, false));
+                x_cands.push((((raw_left + w) - p.left).abs(), p.left - w, p.left, false));
+            }
+            let (left, gx, v_center) =
+                pick_best_axis_snap(&x_cands, raw_left, SNAP_PX, GRID_PX, 0.0, max_left);
+            guides.vertical_line_x = gx;
+            guides.vertical_center = v_center;
 
-            let cx = left + initial_rect.width() * 0.5;
-            let cy = top + initial_rect.height() * 0.5;
-            if (cx - screen_w * 0.5).abs() <= CENTER_SNAP_PX {
-                left = screen_w * 0.5 - initial_rect.width() * 0.5;
-                guides.vertical_center = true;
+            let mut y_cands = Vec::with_capacity(1 + peers.len() * 5);
+            let screen_cy = screen_h * 0.5;
+            y_cands.push((
+                ((raw_top + h * 0.5) - screen_cy).abs(),
+                screen_cy - h * 0.5,
+                screen_cy,
+                true,
+            ));
+            for p in peers {
+                y_cands.push(((raw_top - p.top).abs(), p.top, p.top, false));
+                y_cands.push((((raw_top + h) - p.bottom).abs(), p.bottom - h, p.bottom, false));
+                y_cands.push((
+                    ((raw_top + h * 0.5) - p.center_y()).abs(),
+                    p.center_y() - h * 0.5,
+                    p.center_y(),
+                    false,
+                ));
+                y_cands.push(((raw_top - p.bottom).abs(), p.bottom, p.bottom, false));
+                y_cands.push((((raw_top + h) - p.top).abs(), p.top - h, p.top, false));
             }
-            if (cy - screen_h * 0.5).abs() <= CENTER_SNAP_PX {
-                top = screen_h * 0.5 - initial_rect.height() * 0.5;
-                guides.horizontal_center = true;
-            }
+            let (top, gy, h_center) =
+                pick_best_axis_snap(&y_cands, raw_top, SNAP_PX, GRID_PX, 0.0, max_top);
+            guides.horizontal_line_y = gy;
+            guides.horizontal_center = h_center;
 
             PixelRect {
                 left,
                 top,
-                right: left + initial_rect.width(),
-                bottom: top + initial_rect.height(),
+                right: left + w,
+                bottom: top + h,
             }
         }
         DragHandle::ResizeBottomRight => {
-            let new_w = (initial_rect.width() + delta_x).clamp(MIN_W, screen_w * 0.92);
-            let new_h = (initial_rect.height() + delta_y).clamp(MIN_H, screen_h * 0.92);
-            let snapped_w = ((new_w / GRID_PX).round() * GRID_PX).max(MIN_W);
-            let snapped_h = ((new_h / GRID_PX).round() * GRID_PX).max(MIN_H);
+            let min_right = (initial_rect.left + MIN_W).min(screen_w);
+            let max_right = (initial_rect.left + screen_w * 0.92).min(screen_w);
+            let raw_right = (initial_rect.left + initial_rect.width() + delta_x)
+                .clamp(min_right, max_right);
+
+            let min_bottom = (initial_rect.top + MIN_H).min(screen_h);
+            let max_bottom = (initial_rect.top + screen_h * 0.92).min(screen_h);
+            let raw_bottom = (initial_rect.top + initial_rect.height() + delta_y)
+                .clamp(min_bottom, max_bottom);
+
+            let mut r_cands = Vec::with_capacity(1 + peers.len() * 4);
+            let screen_cx = screen_w * 0.5;
+            r_cands.push(((raw_right - screen_cx).abs(), screen_cx, screen_cx, true));
+            for p in peers {
+                r_cands.push(((raw_right - p.right).abs(), p.right, p.right, false));
+                r_cands.push(((raw_right - p.left).abs(), p.left, p.left, false));
+                r_cands.push(((raw_right - p.center_x()).abs(), p.center_x(), p.center_x(), false));
+                let match_w_right = initial_rect.left + p.width();
+                r_cands.push((
+                    (raw_right - match_w_right).abs(),
+                    match_w_right,
+                    match_w_right,
+                    false,
+                ));
+            }
+            let (right, gx, v_center) =
+                pick_best_axis_snap(&r_cands, raw_right, SNAP_PX, GRID_PX, min_right, max_right);
+            guides.vertical_line_x = gx;
+            guides.vertical_center = v_center;
+
+            let mut b_cands = Vec::with_capacity(1 + peers.len() * 4);
+            let screen_cy = screen_h * 0.5;
+            b_cands.push(((raw_bottom - screen_cy).abs(), screen_cy, screen_cy, true));
+            for p in peers {
+                b_cands.push(((raw_bottom - p.bottom).abs(), p.bottom, p.bottom, false));
+                b_cands.push(((raw_bottom - p.top).abs(), p.top, p.top, false));
+                b_cands.push(((raw_bottom - p.center_y()).abs(), p.center_y(), p.center_y(), false));
+                let match_h_bottom = initial_rect.top + p.height();
+                b_cands.push((
+                    (raw_bottom - match_h_bottom).abs(),
+                    match_h_bottom,
+                    match_h_bottom,
+                    false,
+                ));
+            }
+            let (bottom, gy, h_center) =
+                pick_best_axis_snap(&b_cands, raw_bottom, SNAP_PX, GRID_PX, min_bottom, max_bottom);
+            guides.horizontal_line_y = gy;
+            guides.horizontal_center = h_center;
+
             PixelRect {
                 left: initial_rect.left,
                 top: initial_rect.top,
-                right: initial_rect.left + snapped_w,
-                bottom: initial_rect.top + snapped_h,
+                right,
+                bottom,
             }
         }
     };
@@ -218,7 +334,69 @@ mod tests {
             0.0,
             1920.0,
             1080.0,
+            &[],
         );
         assert!(guides.vertical_center);
+        assert_eq!(guides.vertical_line_x, Some(960.0));
+    }
+
+    #[test]
+    fn peer_snapping_aligns_equal_sized_widgets_with_zero_offset() {
+        let mut profile = WidgetProfile::default_cosmic_clarity();
+        let peer = PixelRect {
+            left: 320.0,
+            top: 240.0,
+            right: 640.0,
+            bottom: 432.0,
+        };
+        let mut moved = profile.widgets[1].clone();
+        moved.bounds = peer.to_normalized(1920.0, 1080.0);
+
+        let shifted_start = PixelRect {
+            left: peer.left - 6.0,
+            top: peer.top + 5.0,
+            right: peer.right - 6.0,
+            bottom: peer.bottom + 5.0,
+        };
+        let guides = apply_drag_and_snap(
+            &mut moved,
+            shifted_start,
+            DragHandle::Move,
+            0.0,
+            0.0,
+            1920.0,
+            1080.0,
+            &[peer],
+        );
+        let final_rect = PixelRect::from_normalized(moved.bounds, 1920.0, 1080.0);
+        assert!((final_rect.left - peer.left).abs() < 0.1);
+        assert!((final_rect.top - peer.top).abs() < 0.1);
+        assert!((final_rect.right - peer.right).abs() < 0.1);
+        assert!((final_rect.bottom - peer.bottom).abs() < 0.1);
+        assert_eq!(guides.vertical_line_x, Some(peer.left));
+        assert_eq!(guides.horizontal_line_y, Some(peer.top));
+
+        // Resize another widget close to `peer` width/height and verify exact match snap.
+        let mut resized = profile.widgets[2].clone();
+        let start_resize = PixelRect {
+            left: 800.0,
+            top: 300.0,
+            right: 800.0 + peer.width() - 5.0,
+            bottom: 300.0 + peer.height() + 4.0,
+        };
+        apply_drag_and_snap(
+            &mut resized,
+            start_resize,
+            DragHandle::ResizeBottomRight,
+            0.0,
+            0.0,
+            1920.0,
+            1080.0,
+            &[peer],
+        );
+        let resized_rect = PixelRect::from_normalized(resized.bounds, 1920.0, 1080.0);
+        assert!((resized_rect.width() - peer.width()).abs() < 0.25);
+        assert!((resized_rect.height() - peer.height()).abs() < 0.25);
+        let _ = &mut profile;
     }
 }
