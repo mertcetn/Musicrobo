@@ -20,6 +20,15 @@ impl StaticWallpaperCache {
         Self::default()
     }
 
+    /// Returns the cached downsampled wallpaper RGBA buffer if loaded.
+    pub fn full_wallpaper_rgba(&self) -> Option<&[u8]> {
+        if self.scaled_rgba.is_empty() {
+            None
+        } else {
+            Some(&self.scaled_rgba)
+        }
+    }
+
     /// Samples a padded monitor-local rectangle `(x, y, w, h)` from the static wallpaper at
     /// `1 / downsample` resolution, clamping out-of-bounds pixels to the monitor edges.
     pub fn sample_padded_rect(

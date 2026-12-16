@@ -749,6 +749,47 @@ input[type='range']:active::-webkit-slider-thumb {
   border-radius: 3px;
 }
 
+.controls-rgb-row {
+  grid-column: 1 / -1;
+}
+
+.rgb-inputs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rgb-channel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-raised);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+
+.rgb-channel input[type='number'] {
+  width: 44px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  line-height: 16px;
+  outline: none;
+}
+
+.rgb-channel input[type='number']::-webkit-inner-spin-button,
+.rgb-channel input[type='number']::-webkit-outer-spin-button {
+  opacity: 0.45;
+}
+
 /* Curated Presets */
 .preset-grid {
   display: grid;

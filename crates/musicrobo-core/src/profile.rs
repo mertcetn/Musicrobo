@@ -67,6 +67,27 @@ pub enum ShapeAspectMode {
     Stretch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlsThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlsAccentMode {
+    #[default]
+    Custom,
+    Wallpaper,
+}
+
+fn default_controls_accent_color() -> [f32; 3] {
+    [22.0 / 255.0, 66.0 / 255.0, 208.0 / 255.0]
+}
+
 fn default_one_f32() -> f32 {
     1.0
 }
@@ -186,6 +207,12 @@ pub struct WidgetStyle {
     pub bar_style_script: String,
     #[serde(default)]
     pub lyrics_style_script: String,
+    #[serde(default)]
+    pub controls_theme: ControlsThemeMode,
+    #[serde(default)]
+    pub controls_accent_mode: ControlsAccentMode,
+    #[serde(default = "default_controls_accent_color")]
+    pub controls_accent_color: [f32; 3],
 }
 
 impl Default for WidgetStyle {
@@ -215,6 +242,9 @@ impl Default for WidgetStyle {
             bar_direction: BarDirection::Outward,
             bar_style_script: String::new(),
             lyrics_style_script: String::new(),
+            controls_theme: ControlsThemeMode::System,
+            controls_accent_mode: ControlsAccentMode::Custom,
+            controls_accent_color: default_controls_accent_color(),
         }
     }
 }
@@ -844,5 +874,36 @@ mod tests {
         assert!(list_user_presets(&temp_dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn controls_theme_and_accent_roundtrip_with_legacy_defaults() {
+        let mut prof = WidgetProfile::default_cosmic_clarity();
+        let ctrl = prof
+            .widgets
+            .iter_mut()
+            .find(|w| w.kind == WidgetKind::PlaybackControls)
+            .unwrap();
+        assert_eq!(ctrl.style.controls_theme, ControlsThemeMode::System);
+        assert_eq!(ctrl.style.controls_accent_mode, ControlsAccentMode::Custom);
+        assert!((ctrl.style.controls_accent_color[2] - (208.0 / 255.0)).abs() < 1e-5);
+
+        ctrl.style.controls_theme = ControlsThemeMode::Dark;
+        ctrl.style.controls_accent_mode = ControlsAccentMode::Wallpaper;
+        ctrl.style.controls_accent_color = [0.95, 0.25, 0.40];
+
+        let json = serde_json::to_string(&prof).unwrap();
+        let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
+        let dec_ctrl = decoded
+            .widgets
+            .iter()
+            .find(|w| w.kind == WidgetKind::PlaybackControls)
+            .unwrap();
+        assert_eq!(dec_ctrl.style.controls_theme, ControlsThemeMode::Dark);
+        assert_eq!(
+            dec_ctrl.style.controls_accent_mode,
+            ControlsAccentMode::Wallpaper
+        );
+        assert!((dec_ctrl.style.controls_accent_color[0] - 0.95).abs() < 1e-5);
     }
 }

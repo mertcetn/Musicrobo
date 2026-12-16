@@ -166,10 +166,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if kind == 7 {
         // Real translucent frosted glass card in sRGB space.
+        // in.color.rgb < 0.5 selects Dark smoked frost; >= 0.5 selects Light airy frost.
         // params.w: 0 = PureTranslucent (live wallpaper pass-through), 1 = StaticBlurred, 2 = LiveBlurred.
         let radius = min(in.params.x, min(half_size.x, half_size.y));
         let border_w = in.params.y;
         let mode = i32(round(in.params.w));
+        let is_dark = in.color.r < 0.5;
         let d = sd_rounded_box(p, half_size - vec2<f32>(0.5, 0.5), radius);
         let fill_mask = 1.0 - smoothstep(-0.75, 0.75, d);
 
@@ -189,23 +191,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
         let n = frost_noise(in.local_px * 0.85);
 
-        if mode == 0 {
-            col_srgb = mix(vec3<f32>(0.97, 0.985, 1.0), vec3<f32>(0.88, 0.93, 1.0), diag);
-            col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.16);
-            col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.70));
-            card_alpha = clamp(mix(0.46, 0.24, diag) * frost_scale, 0.14, 0.82);
-        } else {
-            let bg_srgb = linear_to_srgb(tex_sample.rgb);
-            let frost_haze = clamp(mix(0.44, 0.22, diag) * frost_scale, 0.12, 0.78);
-            col_srgb = mix(bg_srgb, vec3<f32>(1.0, 1.0, 1.0), frost_haze);
-            col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.18);
-            col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.72));
-
-            let alpha_mult = clamp(0.65 + 0.35 * frost_scale, 0.45, 1.0);
-            if mode == 2 {
-                card_alpha = clamp(mix(0.78, 0.62, diag) * alpha_mult, 0.35, 0.90);
+        if is_dark {
+            let dark_grad = mix(vec3<f32>(0.09, 0.11, 0.17), vec3<f32>(0.04, 0.06, 0.11), diag);
+            let dark_haze_col = vec3<f32>(0.05, 0.07, 0.12);
+            if mode == 0 {
+                col_srgb = mix(dark_grad, overlay_blend(dark_grad, vec3<f32>(n)), 0.12);
+                col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength * 0.38, 0.0, 0.22));
+                card_alpha = clamp(mix(0.62, 0.40, diag) * frost_scale, 0.18, 0.88);
             } else {
-                card_alpha = clamp(mix(0.90, 0.76, diag) * alpha_mult, 0.40, 0.94);
+                let bg_srgb = linear_to_srgb(tex_sample.rgb);
+                let frost_haze = clamp(mix(0.56, 0.34, diag) * frost_scale, 0.16, 0.84);
+                col_srgb = mix(bg_srgb, dark_haze_col, frost_haze);
+                col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.14);
+                col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength * 0.35, 0.0, 0.20));
+
+                let alpha_mult = clamp(0.65 + 0.35 * frost_scale, 0.45, 1.0);
+                if mode == 2 {
+                    card_alpha = clamp(mix(0.80, 0.64, diag) * alpha_mult, 0.35, 0.90);
+                } else {
+                    card_alpha = clamp(mix(0.90, 0.78, diag) * alpha_mult, 0.42, 0.94);
+                }
+            }
+        } else {
+            if mode == 0 {
+                col_srgb = mix(vec3<f32>(0.97, 0.985, 1.0), vec3<f32>(0.88, 0.93, 1.0), diag);
+                col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.16);
+                col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.70));
+                card_alpha = clamp(mix(0.46, 0.24, diag) * frost_scale, 0.14, 0.82);
+            } else {
+                let bg_srgb = linear_to_srgb(tex_sample.rgb);
+                let frost_haze = clamp(mix(0.44, 0.22, diag) * frost_scale, 0.12, 0.78);
+                col_srgb = mix(bg_srgb, vec3<f32>(1.0, 1.0, 1.0), frost_haze);
+                col_srgb = mix(col_srgb, overlay_blend(col_srgb, vec3<f32>(n)), 0.18);
+                col_srgb = mix(col_srgb, vec3<f32>(1.0, 1.0, 1.0), clamp(rim_strength, 0.0, 0.72));
+
+                let alpha_mult = clamp(0.65 + 0.35 * frost_scale, 0.45, 1.0);
+                if mode == 2 {
+                    card_alpha = clamp(mix(0.78, 0.62, diag) * alpha_mult, 0.35, 0.90);
+                } else {
+                    card_alpha = clamp(mix(0.90, 0.76, diag) * alpha_mult, 0.40, 0.94);
+                }
             }
         }
 

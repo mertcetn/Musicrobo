@@ -2,7 +2,9 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::core::BOOL;
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetColorizationColor, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW,
@@ -13,6 +15,7 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -1447,6 +1450,40 @@ pub fn desktop_background_color_rgb() -> [u8; 3] {
         ((c >> 8) & 0xFF) as u8,
         ((c >> 16) & 0xFF) as u8,
     ]
+}
+
+/// Returns `true` when Windows is configured to use Dark app/system theme (`AppsUseLightTheme == 0`).
+pub fn system_uses_dark_theme() -> bool {
+    unsafe {
+        for value_name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
+            let mut data: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let status = RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                value_name,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut data as *mut u32).cast()),
+                Some(&mut size),
+            );
+            if status.is_ok() {
+                return data == 0;
+            }
+        }
+    }
+    true
+}
+
+/// Reads the active Windows DWM accent/colorization color as normalized sRGB `[r, g, b]`.
+pub fn windows_dwm_accent_color_rgb() -> Option<[f32; 3]> {
+    let mut color: u32 = 0;
+    let mut opaque = BOOL(0);
+    unsafe { DwmGetColorizationColor(&mut color, &mut opaque) }.ok()?;
+    let r = ((color >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((color >> 8) & 0xFF) as f32 / 255.0;
+    let b = (color & 0xFF) as f32 / 255.0;
+    Some([r, g, b])
 }
 
 /// Hardware media key fallback when SMTC `Try*Async` rejects a browser or desktop player.

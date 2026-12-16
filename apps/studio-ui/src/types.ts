@@ -6,6 +6,10 @@ export type WidgetKind =
 
 export type PaletteMode = 'album_art' | 'custom';
 
+export type ControlsThemeMode = 'system' | 'light' | 'dark';
+
+export type ControlsAccentMode = 'custom' | 'wallpaper';
+
 export type LyricsRevealMode = 'paced_words' | 'instant_line';
 
 export type ShapeMode =
@@ -75,6 +79,9 @@ export interface WidgetStyle {
   bar_direction?: BarDirection;
   bar_style_script?: string;
   lyrics_style_script?: string;
+  controls_theme?: ControlsThemeMode;
+  controls_accent_mode?: ControlsAccentMode;
+  controls_accent_color?: [number, number, number];
 }
 
 export interface StyleDiagnostic {

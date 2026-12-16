@@ -8,9 +8,10 @@ use backdrop::fallback_glass_backdrop;
 use bytemuck::{Pod, Zeroable};
 use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas, TextShapeOptions};
 use musicrobo_core::{
-    BarDirection, BarShape, CustomShapeDef, EvalContext, EvaluatedStyle, LyricsRevealMode,
-    PaletteMode, ParsedStyleScript, PixelRect, ShapeMode, SnapGuides, WidgetConfig, WidgetKind,
-    WidgetProfile, compute_widget_surface_rect, evaluate_script, parse_style_script,
+    BarDirection, BarShape, ControlsAccentMode, ControlsThemeMode, CustomShapeDef, EvalContext,
+    EvaluatedStyle, LyricsRevealMode, PaletteMode, ParsedStyleScript, PixelRect, ShapeMode,
+    SnapGuides, WidgetConfig, WidgetKind, WidgetProfile, compute_widget_surface_rect,
+    evaluate_script, parse_style_script,
 };
 use musicrobo_lyrics::planner::{
     KineticPhraseLayout, PlannedWord, WordTier, active_line_at, evaluate_word_motion,
@@ -415,6 +416,8 @@ pub struct SceneRenderState<'a> {
     pub monitor_size: (f32, f32),
     pub viewport_origin: (f32, f32),
     pub render_scale: f32,
+    pub system_dark_theme: bool,
+    pub wallpaper_accent_rgb: [f32; 3],
 }
 
 struct CachedPhrase {
@@ -443,6 +446,7 @@ struct CachedLabel {
     weight: u16,
     letter_spacing_bits: u32,
     line_height_bits: u32,
+    color_rgba: [u8; 4],
     monospace: bool,
     single_line: bool,
     align: TextAlign,
@@ -693,7 +697,8 @@ enum WidgetDirtySignature {
         show_timer: bool,
         show_progress_bar: bool,
         glass_bits: u32,
-        accent_bits: [u32; 3],
+        is_dark: bool,
+        main_accent_bits: [u32; 3],
         backdrop_mode: u8,
         backdrop_gen: u64,
         rect: (i32, i32, u32, u32),
@@ -1595,6 +1600,7 @@ impl VisualizerSceneRenderer {
                     || existing.weight != spec.weight
                     || existing.letter_spacing_bits != ls_bits
                     || existing.line_height_bits != lh_bits
+                    || existing.color_rgba != spec.color_rgba
                     || existing.monospace != spec.monospace
                     || existing.single_line != spec.single_line
                     || existing.align != spec.align
@@ -1627,6 +1633,7 @@ impl VisualizerSceneRenderer {
                 weight: spec.weight,
                 letter_spacing_bits: ls_bits,
                 line_height_bits: lh_bits,
+                color_rgba: spec.color_rgba,
                 monospace: spec.monospace,
                 single_line: spec.single_line,
                 align: spec.align,
@@ -1935,18 +1942,74 @@ impl VisualizerSceneRenderer {
         _accent: [f32; 3],
         _accent_hi: [f32; 3],
         ui_draws: &mut Vec<(UiTexSource, UiInstance)>,
-    ) -> i32 {
+    ) -> (i32, bool, [u32; 3]) {
         let layout = controls_layout_scaled(rect, ui_scale);
         let frost_strength = (widget.style.glass_opacity / 0.52).clamp(0.30, 1.65);
 
-        let primary_ink = srgb_rgb(11, 18, 38);     // #0b1226
-        let cobalt = srgb_rgb(22, 66, 208);         // #1642d0
-        let cobalt_hover = srgb_rgb(30, 79, 226);   // subtle hover lift
-        let shadow_navy = srgb_rgb(3, 10, 50);      // rgba(3, 10, 50, 0.32)
-        let eq_muted = srgb_rgb(90, 99, 122);
+        let is_dark = match widget.style.controls_theme {
+            ControlsThemeMode::System => state.system_dark_theme,
+            ControlsThemeMode::Light => false,
+            ControlsThemeMode::Dark => true,
+        };
+        let accent_srgb = match widget.style.controls_accent_mode {
+            ControlsAccentMode::Custom => widget.style.controls_accent_color,
+            ControlsAccentMode::Wallpaper => state.wallpaper_accent_rgb,
+        };
+        let main_accent = srgb_f32_to_linear(accent_srgb);
+        let main_accent_hover = srgb_f32_to_linear([
+            (accent_srgb[0] + 0.06).min(1.0),
+            (accent_srgb[1] + 0.06).min(1.0),
+            (accent_srgb[2] + 0.06).min(1.0),
+        ]);
+        let main_accent_bits = accent_srgb.map(f32::to_bits);
+
+        let (
+            primary_ink,
+            title_rgba,
+            secondary_rgba,
+            card_tint,
+            border_rgba_lin,
+            shadow_col,
+            shadow_alpha,
+            track_rgba,
+            hover_circle_rgba,
+            eq_muted,
+        ) = if is_dark {
+            (
+                srgb_rgb(248, 250, 252),
+                [248, 250, 252, 255],
+                [203, 213, 225, 255],
+                [0.06, 0.08, 0.13],
+                [1.0, 1.0, 1.0, 0.18],
+                [0.0, 0.0, 0.0],
+                0.48,
+                [1.0, 1.0, 1.0, 0.18],
+                [1.0, 1.0, 1.0, 0.12],
+                srgb_rgb(148, 163, 184),
+            )
+        } else {
+            let p_ink = srgb_rgb(11, 18, 38);
+            (
+                p_ink,
+                [11, 18, 38, 255],
+                [30, 41, 59, 255],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 0.80],
+                srgb_rgb(3, 10, 50),
+                0.32,
+                [p_ink[0], p_ink[1], p_ink[2], 0.20],
+                [p_ink[0], p_ink[1], p_ink[2], 0.10],
+                srgb_rgb(90, 99, 122),
+            )
+        };
+        let play_icon_col = if srgb_luminance(accent_srgb) > 0.62 {
+            srgb_rgb(11, 18, 38)
+        } else {
+            [1.0, 1.0, 1.0]
+        };
         let radius = 26.0 * ui_scale;
 
-        // 1. Soft Gaussian outer card drop shadow: 0 14px 32px rgba(3, 10, 50, 0.32).
+        // 1. Soft Gaussian outer card drop shadow.
         let card_spread = 32.0 * ui_scale;
         ui_draws.push((
             UiTexSource::Dummy,
@@ -1957,19 +2020,19 @@ impl VisualizerSceneRenderer {
                     rect.width() + card_spread * 2.0,
                     rect.height() + card_spread * 2.0,
                 ],
-                color: [shadow_navy[0], shadow_navy[1], shadow_navy[2], 0.32],
+                color: [shadow_col[0], shadow_col[1], shadow_col[2], shadow_alpha],
                 border_color: [0.0; 4],
                 params: [radius, 0.0, 8.0, card_spread],
             },
         ));
 
-        // 2. Translucent frosted glass card (kind = 7, mode in params[3]).
+        // 2. Translucent frosted glass card (kind = 7, mode in params[3], light/dark in color.r).
         ui_draws.push((
             UiTexSource::ControlsBackdrop,
             UiInstance {
                 rect: [rect.left, rect.top, rect.width(), rect.height()],
-                color: [1.0, 1.0, 1.0, frost_strength],
-                border_color: [1.0, 1.0, 1.0, 0.80],
+                color: [card_tint[0], card_tint[1], card_tint[2], frost_strength],
+                border_color: border_rgba_lin,
                 params: [
                     radius,
                     1.0 * ui_scale,
@@ -1979,8 +2042,8 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        // 3. 3-bar cobalt equalizer glyph in top-left corner (3px bars, 2px gap, heights 0.59/0.92/0.99 of 12px).
-        let eq_col = if state.is_playing { cobalt } else { eq_muted };
+        // 3. 3-bar accent equalizer glyph in top-left corner (3px bars, 2px gap, heights 0.59/0.92/0.99 of 12px).
+        let eq_col = if state.is_playing { main_accent } else { eq_muted };
         let eq_h_full = layout.eq_area.height();
         let eq_heights = [eq_h_full * 0.59, eq_h_full * 0.92, eq_h_full * 0.99];
         let bar_w = 3.0 * ui_scale;
@@ -2019,7 +2082,7 @@ impl VisualizerSceneRenderer {
                 line_height_mult: 1.15,
                 monospace: false,
                 single_line: true,
-                color_rgba: [30, 41, 59, 255],
+                color_rgba: secondary_rgba,
                 align: TextAlign::Left,
             },
         );
@@ -2053,7 +2116,7 @@ impl VisualizerSceneRenderer {
                 line_height_mult: 1.10,
                 monospace: false,
                 single_line: true,
-                color_rgba: [11, 18, 38, 255],
+                color_rgba: title_rgba,
                 align: TextAlign::Left,
             },
         );
@@ -2085,7 +2148,7 @@ impl VisualizerSceneRenderer {
                 line_height_mult: 1.25,
                 monospace: false,
                 single_line: true,
-                color_rgba: [30, 41, 59, 255],
+                color_rgba: secondary_rgba,
                 align: TextAlign::Left,
             },
         );
@@ -2118,7 +2181,7 @@ impl VisualizerSceneRenderer {
                     line_height_mult: 1.15,
                     monospace: false,
                     single_line: true,
-                    color_rgba: [30, 41, 59, 255],
+                    color_rgba: secondary_rgba,
                     align: TextAlign::Right,
                 },
             );
@@ -2146,7 +2209,7 @@ impl VisualizerSceneRenderer {
                 UiTexSource::Dummy,
                 UiInstance {
                     rect: [pb.left, pb.top, pb.width(), pb.height()],
-                    color: [primary_ink[0], primary_ink[1], primary_ink[2], 0.20],
+                    color: track_rgba,
                     border_color: [0.0; 4],
                     params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
                 },
@@ -2162,7 +2225,7 @@ impl VisualizerSceneRenderer {
                 UiTexSource::Dummy,
                 UiInstance {
                     rect: [pb.left, pb.top, fill_w, pb.height()],
-                    color: [cobalt[0], cobalt[1], cobalt[2], 1.0],
+                    color: [main_accent[0], main_accent[1], main_accent[2], 1.0],
                     border_color: [0.0; 4],
                     params: [2.0 * ui_scale, 0.0, 0.0, 0.0],
                 },
@@ -2179,7 +2242,7 @@ impl VisualizerSceneRenderer {
                             dot_d,
                             dot_d,
                         ],
-                        color: [cobalt_hover[0], cobalt_hover[1], cobalt_hover[2], 1.0],
+                        color: [main_accent_hover[0], main_accent_hover[1], main_accent_hover[2], 1.0],
                         border_color: [1.0, 1.0, 1.0, 0.9],
                         params: [dot_d * 0.5, 1.0 * ui_scale, 0.0, 0.0],
                     },
@@ -2202,7 +2265,7 @@ impl VisualizerSceneRenderer {
                         layout.prev_btn.width(),
                         layout.prev_btn.height(),
                     ],
-                    color: [primary_ink[0], primary_ink[1], primary_ink[2], 0.10],
+                    color: hover_circle_rgba,
                     border_color: [0.0; 4],
                     params: [layout.prev_btn.width() * 0.5, 0.0, 0.0, 0.0],
                 },
@@ -2224,7 +2287,7 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        // Play/Pause shadow: 0 6px 14px rgba(22, 66, 208, 0.40).
+        // Play/Pause shadow colored by main accent.
         let play_spread = 14.0 * ui_scale;
         ui_draws.push((
             UiTexSource::Dummy,
@@ -2235,14 +2298,23 @@ impl VisualizerSceneRenderer {
                     layout.play_btn.width() + play_spread * 2.0,
                     layout.play_btn.height() + play_spread * 2.0,
                 ],
-                color: [cobalt[0], cobalt[1], cobalt[2], if play_hover { 0.50 } else { 0.40 }],
+                color: [
+                    main_accent[0],
+                    main_accent[1],
+                    main_accent[2],
+                    if play_hover { 0.50 } else { 0.40 },
+                ],
                 border_color: [0.0; 4],
                 params: [layout.play_btn.width() * 0.5, 0.0, 8.0, play_spread],
             },
         ));
 
-        // 52x52 cobalt circle + 22x22 white resvg Play/Pause SVG glyph.
-        let play_fill = if play_hover { cobalt_hover } else { cobalt };
+        // 52x52 accent circle + 22x22 contrast resvg Play/Pause SVG glyph.
+        let play_fill = if play_hover {
+            main_accent_hover
+        } else {
+            main_accent
+        };
         ui_draws.push((
             UiTexSource::Dummy,
             UiInstance {
@@ -2271,7 +2343,7 @@ impl VisualizerSceneRenderer {
                     play_icon,
                     play_icon,
                 ],
-                color: [1.0, 1.0, 1.0, 1.0],
+                color: [play_icon_col[0], play_icon_col[1], play_icon_col[2], 1.0],
                 border_color: [0.0; 4],
                 params: [0.0, 0.0, 9.0, 0.0],
             },
@@ -2288,7 +2360,7 @@ impl VisualizerSceneRenderer {
                         layout.next_btn.width(),
                         layout.next_btn.height(),
                     ],
-                    color: [primary_ink[0], primary_ink[1], primary_ink[2], 0.10],
+                    color: hover_circle_rgba,
                     border_color: [0.0; 4],
                     params: [layout.next_btn.width() * 0.5, 0.0, 0.0, 0.0],
                 },
@@ -2309,7 +2381,7 @@ impl VisualizerSceneRenderer {
             },
         ));
 
-        progress_px
+        (progress_px, is_dark, main_accent_bits)
     }
 
     fn prepare_clock(
@@ -3521,7 +3593,7 @@ impl VisualizerSceneRenderer {
                     }
                 }
                 WidgetKind::PlaybackControls => {
-                    let progress_px = self.prepare_playback_controls(
+                    let (progress_px, is_dark, main_accent_bits) = self.prepare_playback_controls(
                         widget,
                         local_rect,
                         local_ui_scale,
@@ -3541,7 +3613,8 @@ impl VisualizerSceneRenderer {
                         show_timer: widget.style.show_timer,
                         show_progress_bar: widget.style.show_progress_bar,
                         glass_bits: widget.style.glass_opacity.to_bits(),
-                        accent_bits: accent.map(f32::to_bits),
+                        is_dark,
+                        main_accent_bits,
                         backdrop_mode: self.controls_backdrop_mode as u8,
                         backdrop_gen: self.controls_backdrop_gen,
                         rect: phys_vp,
@@ -4079,6 +4152,20 @@ fn srgb_rgb(r: u8, g: u8, b: u8) -> [f32; 3] {
         (g as f32 / 255.0).powf(2.2),
         (b as f32 / 255.0).powf(2.2),
     ]
+}
+
+fn srgb_f32_to_linear(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        rgb[0].clamp(0.0, 1.0).powf(2.2),
+        rgb[1].clamp(0.0, 1.0).powf(2.2),
+        rgb[2].clamp(0.0, 1.0).powf(2.2),
+    ]
+}
+
+fn srgb_luminance(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0].clamp(0.0, 1.0)
+        + 0.7152 * rgb[1].clamp(0.0, 1.0)
+        + 0.0722 * rgb[2].clamp(0.0, 1.0)
 }
 
 fn strip_video_suffix(title: &str) -> &str {

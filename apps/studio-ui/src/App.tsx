@@ -7,6 +7,8 @@ import {
   BAR_DIRECTION_OPTIONS,
   BAR_SHAPE_OPTIONS,
   BUILTIN_SHAPES,
+  ControlsAccentMode,
+  ControlsThemeMode,
   DisplayMonitorItem,
   PRESET_LIST,
   ShapeAspectMode,
@@ -190,6 +192,11 @@ export const App: React.FC = () => {
     [profile],
   );
 
+  const controlsWidget = useMemo(
+    () => profile?.widgets.find((w) => w.kind === 'playback_controls') ?? null,
+    [profile],
+  );
+
   useEffect(() => {
     if (!visWidget || visWidget.style.shape_mode !== 'custom_svg') {
       setSvgReport(null);
@@ -310,6 +317,17 @@ export const App: React.FC = () => {
 
   const primaryHex = visWidget ? rgbToHex(visWidget.style.primary_color) : '#3dd6f5';
   const secondaryHex = visWidget ? rgbToHex(visWidget.style.secondary_color) : '#c7faeb';
+  const controlsAccent = controlsWidget?.style.controls_accent_color ?? [
+    22 / 255,
+    66 / 255,
+    208 / 255,
+  ];
+  const controlsAccentHex = rgbToHex(controlsAccent);
+  const controlsRgb = controlsAccent.map((c) => Math.round(Math.max(0, Math.min(1, c)) * 255)) as [
+    number,
+    number,
+    number,
+  ];
 
   return (
     <div className="studio-shell">
@@ -832,6 +850,219 @@ export const App: React.FC = () => {
                                   (w) => ({
                                     ...w,
                                     style: { ...w.style, spin_album_art: e.target.checked },
+                                  }),
+                                  true,
+                                )
+                              }
+                            />
+                            <span className="toggle-track">
+                              <span className="toggle-thumb" />
+                            </span>
+                          </span>
+                        </label>
+                      </div>
+                    </section>
+                  )}
+
+                  {controlsWidget && (
+                    <section className="card">
+                      <div className="card-header">
+                        <div>
+                          <h2>Playback controls</h2>
+                          <p>Frosted glass theme, main accent color, and bar visibility</p>
+                        </div>
+                        <div className="segmented" aria-label="Playback controls theme">
+                          {(
+                            [
+                              { value: 'system', label: 'System' },
+                              { value: 'light', label: 'Light' },
+                              { value: 'dark', label: 'Dark' },
+                            ] as { value: ControlsThemeMode; label: string }[]
+                          ).map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              className={
+                                (controlsWidget.style.controls_theme ?? 'system') === opt.value
+                                  ? 'active'
+                                  : ''
+                              }
+                              onClick={() =>
+                                updateWidget(
+                                  'playback_controls',
+                                  (w) => ({
+                                    ...w,
+                                    style: { ...w.style, controls_theme: opt.value },
+                                  }),
+                                  true,
+                                )
+                              }
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="controls-grid">
+                        <div className="perf-field">
+                          <span>Main color source</span>
+                          <div className="segmented" aria-label="Playback controls accent source">
+                            {(
+                              [
+                                { value: 'custom', label: 'Custom RGB' },
+                                { value: 'wallpaper', label: 'Wallpaper' },
+                              ] as { value: ControlsAccentMode; label: string }[]
+                            ).map((opt) => (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                className={
+                                  (controlsWidget.style.controls_accent_mode ?? 'custom') ===
+                                  opt.value
+                                    ? 'active'
+                                    : ''
+                                }
+                                onClick={() =>
+                                  updateWidget(
+                                    'playback_controls',
+                                    (w) => ({
+                                      ...w,
+                                      style: { ...w.style, controls_accent_mode: opt.value },
+                                    }),
+                                    true,
+                                  )
+                                }
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <label className="slider-row">
+                          <div className="slider-meta">
+                            <span>Glass opacity</span>
+                            <span className="mono">
+                              {Math.round(controlsWidget.style.glass_opacity * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.15}
+                            max={0.95}
+                            step={0.02}
+                            value={controlsWidget.style.glass_opacity}
+                            onChange={(e) =>
+                              updateWidget('playback_controls', (w) => ({
+                                ...w,
+                                style: {
+                                  ...w.style,
+                                  glass_opacity: parseFloat(e.target.value),
+                                },
+                              }))
+                            }
+                          />
+                        </label>
+
+                        <div className="color-pickers controls-rgb-row">
+                          <label className="color-chip">
+                            <input
+                              type="color"
+                              value={controlsAccentHex}
+                              onChange={(e) =>
+                                updateWidget('playback_controls', (w) => ({
+                                  ...w,
+                                  style: {
+                                    ...w.style,
+                                    controls_accent_mode: 'custom',
+                                    controls_accent_color: hexToRgb(e.target.value),
+                                  },
+                                }))
+                              }
+                            />
+                            <span>Main color</span>
+                            <span className="mono">{controlsAccentHex}</span>
+                          </label>
+
+                          <div className="rgb-inputs" aria-label="Main color RGB channels">
+                            {(['R', 'G', 'B'] as const).map((channel, idx) => (
+                              <label key={channel} className="rgb-channel">
+                                <span>{channel}</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={255}
+                                  value={controlsRgb[idx]}
+                                  onChange={(e) => {
+                                    const raw = parseInt(e.target.value, 10);
+                                    const clamped = Number.isNaN(raw)
+                                      ? 0
+                                      : Math.max(0, Math.min(255, raw));
+                                    const next: [number, number, number] = [...controlsAccent] as [
+                                      number,
+                                      number,
+                                      number,
+                                    ];
+                                    next[idx] = clamped / 255;
+                                    updateWidget('playback_controls', (w) => ({
+                                      ...w,
+                                      style: {
+                                        ...w.style,
+                                        controls_accent_mode: 'custom',
+                                        controls_accent_color: next,
+                                      },
+                                    }));
+                                  }}
+                                />
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {(controlsWidget.style.controls_accent_mode ?? 'custom') === 'wallpaper' && (
+                        <p className="muted-note">
+                          Using dominant color extracted from your active desktop wallpaper.
+                        </p>
+                      )}
+
+                      <div className="toggle-row">
+                        <label className="toggle-switch">
+                          <span>Show progress bar</span>
+                          <span className="toggle-switch-control">
+                            <input
+                              type="checkbox"
+                              checked={controlsWidget.style.show_progress_bar}
+                              onChange={(e) =>
+                                updateWidget(
+                                  'playback_controls',
+                                  (w) => ({
+                                    ...w,
+                                    style: { ...w.style, show_progress_bar: e.target.checked },
+                                  }),
+                                  true,
+                                )
+                              }
+                            />
+                            <span className="toggle-track">
+                              <span className="toggle-thumb" />
+                            </span>
+                          </span>
+                        </label>
+
+                        <label className="toggle-switch">
+                          <span>Show timer</span>
+                          <span className="toggle-switch-control">
+                            <input
+                              type="checkbox"
+                              checked={controlsWidget.style.show_timer}
+                              onChange={(e) =>
+                                updateWidget(
+                                  'playback_controls',
+                                  (w) => ({
+                                    ...w,
+                                    style: { ...w.style, show_timer: e.target.checked },
                                   }),
                                   true,
                                 )

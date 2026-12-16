@@ -17,8 +17,10 @@ use musicrobo_platform::{
     ensure_z_order_above_wallpaper, enumerate_display_monitors, find_pids_by_name,
     is_desktop_clickable_at, is_desktop_monitor_occluded, is_left_mouse_down, local_clock_hhmm,
     reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
+    system_uses_dark_theme, windows_dwm_accent_color_rgb,
 };
 use musicrobo_render::backdrop::{StaticWallpaperCache, blur_and_saturate_backdrop};
+use musicrobo_render::palette::extract_palette;
 use musicrobo_render::{
     ControlButton, ControlsBackdropMode, SceneRenderState, VisualizerSceneRenderer,
     hit_test_controls,
@@ -246,6 +248,10 @@ fn main() {
         last_backdrop_rect: None,
         last_backdrop_hash: 0,
         backdrop_gen: 0,
+        system_dark_theme: system_uses_dark_theme(),
+        last_theme_check: Instant::now(),
+        wallpaper_accent_rgb: windows_dwm_accent_color_rgb()
+            .unwrap_or([22.0 / 255.0, 66.0 / 255.0, 208.0 / 255.0]),
     };
 
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -519,6 +525,9 @@ struct DaemonApp {
     last_backdrop_rect: Option<(i32, i32, u32, u32)>,
     last_backdrop_hash: u64,
     backdrop_gen: u64,
+    system_dark_theme: bool,
+    last_theme_check: Instant,
+    wallpaper_accent_rgb: [f32; 3],
 }
 
 impl DaemonApp {
@@ -597,6 +606,7 @@ impl DaemonApp {
             DOWNSAMPLE,
         ) {
             BackdropCaptureResult::Captured(cap) => {
+                self.wallpaper_accent_rgb = extract_palette(&cap.rgba).0;
                 let (w, h, rgba) = blur_and_saturate_backdrop(
                     &cap.rgba,
                     cap.width,
@@ -613,7 +623,25 @@ impl DaemonApp {
                     mode: ControlsBackdropMode::LiveBlurred,
                 }
             }
-            BackdropCaptureResult::LiveWallpaperUnreadable => ResolvedBackdrop::Translucent,
+            BackdropCaptureResult::LiveWallpaperUnreadable => {
+                if let Some(dwm_col) = windows_dwm_accent_color_rgb() {
+                    self.wallpaper_accent_rgb = dwm_col;
+                } else {
+                    let path = current_desktop_wallpaper_path();
+                    if self.wallpaper_cache.full_wallpaper_rgba().is_none() {
+                        let _ = self.wallpaper_cache.sample_padded_rect(
+                            path.as_deref(),
+                            (mon_w, mon_h),
+                            padded_local,
+                            DOWNSAMPLE,
+                        );
+                    }
+                    if let Some(buf) = self.wallpaper_cache.full_wallpaper_rgba() {
+                        self.wallpaper_accent_rgb = extract_palette(buf).0;
+                    }
+                }
+                ResolvedBackdrop::Translucent
+            }
             BackdropCaptureResult::NoLiveWallpaper => {
                 let path = current_desktop_wallpaper_path();
                 if let Some((bw, bh, raw)) = self.wallpaper_cache.sample_padded_rect(
@@ -622,6 +650,11 @@ impl DaemonApp {
                     padded_local,
                     DOWNSAMPLE,
                 ) {
+                    if let Some(buf) = self.wallpaper_cache.full_wallpaper_rgba() {
+                        self.wallpaper_accent_rgb = extract_palette(buf).0;
+                    } else if let Some(dwm_col) = windows_dwm_accent_color_rgb() {
+                        self.wallpaper_accent_rgb = dwm_col;
+                    }
                     let (w, h, rgba) =
                         blur_and_saturate_backdrop(&raw, bw, bh, PAD_DS, PAD_DS, 5.5, 1.5);
                     ResolvedBackdrop::Blurred {
@@ -631,6 +664,9 @@ impl DaemonApp {
                         mode: ControlsBackdropMode::StaticBlurred,
                     }
                 } else {
+                    if let Some(dwm_col) = windows_dwm_accent_color_rgb() {
+                        self.wallpaper_accent_rgb = dwm_col;
+                    }
                     ResolvedBackdrop::Translucent
                 }
             }
@@ -1198,6 +1234,8 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             monitor_size: (mon_w, mon_h),
                             viewport_origin: (0.0, 0.0),
                             render_scale: rscale,
+                            system_dark_theme: self.system_dark_theme,
+                            wallpaper_accent_rgb: self.wallpaper_accent_rgb,
                         };
                         if let Err(e) = renderer.render(&scene) {
                             eprintln!("Render error: {e}");
@@ -1218,6 +1256,17 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         }
 
         self.maybe_reload_profile();
+
+        if self.last_theme_check.elapsed() >= Duration::from_secs(2) {
+            self.last_theme_check = Instant::now();
+            let dark = system_uses_dark_theme();
+            if dark != self.system_dark_theme {
+                self.system_dark_theme = dark;
+                if let Some(ref window) = self.window {
+                    window.request_redraw();
+                }
+            }
+        }
 
         if !self.edit_mode {
             if self.last_zorder_check.elapsed() >= Duration::from_millis(500) {
