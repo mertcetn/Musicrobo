@@ -196,41 +196,51 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bar_shape = i32(round(in.params.z));
     let energy = in.params.w;
 
+    // Pixel-aware anti-aliasing width capped cleanly below half the bar radius so bars stay solid.
+    let aa = clamp(
+        0.75 / max(min(u.widget_scale.x, u.widget_scale.y), 1.0),
+        0.0008,
+        max(bar_radius * 0.45, 0.0008)
+    );
+
     var bar_alpha = 0.0;
     var glow_dist = max(d_seg - bar_radius, 0.0);
 
     if bar_shape == 1 {
-        // Sharp rectangular bar.
+        // True signed distance to an oriented sharp rectangular bar.
         let seg_len = sqrt(ba_dot);
         let dir = ba / seg_len;
         let perp = vec2<f32>(-dir.y, dir.x);
         let proj = dot(pa, dir);
-        let along_out = max(0.0, max(-proj, proj - seg_len));
-        let perp_d = abs(dot(pa, perp));
-        let rect_d = max(along_out, perp_d - bar_radius);
-        bar_alpha = 1.0 - smoothstep(-0.002, 0.0025, rect_d);
+        let along_d = max(-proj, proj - seg_len);
+        let perp_d = abs(dot(pa, perp)) - bar_radius;
+        let outside_v = max(vec2<f32>(along_d, perp_d), vec2<f32>(0.0, 0.0));
+        let rect_d = length(outside_v) + min(max(along_d, perp_d), 0.0);
+        bar_alpha = 1.0 - smoothstep(-aa, aa, rect_d);
         glow_dist = max(rect_d, 0.0);
     } else if bar_shape == 2 {
         // Floating orb / dot at tip + subtle stem.
         let tip_d = length(p - in.seg_b);
         let dot_r = bar_radius * 1.45;
-        let orb_alpha = 1.0 - smoothstep(dot_r - 0.004, dot_r + 0.004, tip_d);
-        let stem_alpha = (1.0 - smoothstep(bar_radius * 0.35 - 0.003, bar_radius * 0.35 + 0.003, d_seg)) * 0.25;
+        let orb_alpha = 1.0 - smoothstep(dot_r - aa, dot_r + aa, tip_d);
+        let stem_aa = min(aa, max(bar_radius * 0.25, 0.0008));
+        let stem_alpha = (1.0 - smoothstep(bar_radius * 0.35 - stem_aa, bar_radius * 0.35 + stem_aa, d_seg)) * 0.25;
         bar_alpha = max(orb_alpha, stem_alpha);
         glow_dist = max(tip_d - dot_r, 0.0);
     } else if bar_shape == 3 {
         // Tapered needle spike.
         let r_taper = mix(bar_radius * 1.35, bar_radius * 0.14, h);
-        bar_alpha = 1.0 - smoothstep(r_taper - 0.003, r_taper + 0.0035, d_seg);
+        let n_aa = min(aa, max(r_taper * 0.5, 0.0008));
+        bar_alpha = 1.0 - smoothstep(r_taper - n_aa, r_taper + n_aa, d_seg);
         glow_dist = max(d_seg - r_taper, 0.0);
     } else if bar_shape == 4 {
         // Soft ribbon band.
         let r_rib = bar_radius * 1.9;
-        bar_alpha = (1.0 - smoothstep(0.0, r_rib + 0.008, d_seg)) * (0.65 + 0.35 * (1.0 - h));
+        bar_alpha = (1.0 - smoothstep(0.0, r_rib + aa * 2.0, d_seg)) * (0.65 + 0.35 * (1.0 - h));
         glow_dist = max(d_seg - r_rib * 0.6, 0.0);
     } else {
         // Classic rounded capsule.
-        bar_alpha = 1.0 - smoothstep(bar_radius - 0.004, bar_radius + 0.005, d_seg);
+        bar_alpha = 1.0 - smoothstep(bar_radius - aa, bar_radius + aa, d_seg);
     }
 
     bar_alpha *= in.color.a;
@@ -245,7 +255,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * in.tip_color.a
         * in.color.a;
 
-    let out_rgb = bar_color * (bar_alpha + bar_glow);
-    let out_alpha = clamp(bar_alpha + bar_glow, 0.0, 1.0);
-    return vec4<f32>(out_rgb * out_alpha, out_alpha);
+    let glow_a = clamp(bar_glow, 0.0, 1.0) * (1.0 - bar_alpha);
+    let out_alpha = clamp(bar_alpha + glow_a, 0.0, 1.0);
+    let premul_rgb = bar_color * bar_alpha + in.tip_color.rgb * glow_a;
+    return vec4<f32>(premul_rgb, out_alpha);
 }

@@ -88,9 +88,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let outer_radius = base_radius + bar_len;
 
     // Radial bars SDF.
-    let radial_in = smoothstep(base_radius - 0.008, base_radius + 0.004, r);
-    let radial_out = 1.0 - smoothstep(outer_radius - 0.010, outer_radius + 0.010, r);
-    let angular_mask = 1.0 - smoothstep(bar_half_width - 0.003, bar_half_width + 0.003, angular_dist);
+    let radial_in = smoothstep(base_radius - 0.004, base_radius + 0.003, r);
+    let radial_out = 1.0 - smoothstep(outer_radius - 0.004, outer_radius + 0.004, r);
+    let angular_mask = 1.0 - smoothstep(bar_half_width - 0.002, bar_half_width + 0.002, angular_dist);
     let bar_alpha = radial_in * radial_out * angular_mask;
 
     let bar_color = mix(u.primary_color.rgb, u.secondary_color.rgb, clamp(energy * 0.9, 0.0, 1.0));
@@ -102,8 +102,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * (0.08 + energy * 0.26)
         * u.glow_intensity;
 
-    var out_rgb = bar_color * bar_alpha + u.primary_color.rgb * (ring_line + aura_glow);
-    var out_alpha = clamp(bar_alpha + ring_line * 0.85 + aura_glow, 0.0, 1.0);
+    let halo_a = clamp(ring_line * 0.85 + aura_glow, 0.0, 1.0) * (1.0 - bar_alpha);
+    var out_alpha = clamp(bar_alpha + halo_a, 0.0, 1.0);
+    var out_rgb = bar_color * bar_alpha + u.primary_color.rgb * halo_a;
 
     // Center circular album art or dark vinyl core (hidden completely when disabled).
     let art_radius = base_radius - 0.022;
@@ -130,9 +131,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let final_core = mix(core_rgb, vec3<f32>(0.04, 0.05, 0.08), hole * 0.85)
             + u.secondary_color.rgb * rim;
 
-        out_rgb = mix(out_rgb, final_core, art_mask);
-        out_alpha = max(out_alpha, art_mask * 0.96);
+        let core_a = art_mask * 0.96;
+        out_rgb = final_core * core_a + out_rgb * (1.0 - core_a);
+        out_alpha = clamp(core_a + out_alpha * (1.0 - core_a), 0.0, 1.0);
     }
 
-    return vec4<f32>(out_rgb * out_alpha, out_alpha);
+    return vec4<f32>(min(out_rgb, vec3<f32>(out_alpha)), out_alpha);
 }

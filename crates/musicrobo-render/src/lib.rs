@@ -748,6 +748,7 @@ struct VisualizerStaticKey {
     palette_mode: PaletteMode,
     primary_bits: [u32; 3],
     secondary_bits: [u32; 3],
+    wallpaper_bits: [u32; 3],
     has_album_art: bool,
     show_album_art: bool,
     inner_radius_bits: u32,
@@ -776,6 +777,7 @@ enum WidgetDirtySignature {
         font_bits: u32,
         accent_bits: [u32; 3],
         accent_hi_bits: [u32; 3],
+        wallpaper_bits: [u32; 3],
         dynamic_tick: u32,
         rect: (i32, i32, u32, u32),
         scale_bits: u32,
@@ -804,6 +806,7 @@ enum WidgetDirtySignature {
         words: Vec<(u8, u8, u16, u8)>,
         accent_bits: [u32; 3],
         accent_hi_bits: [u32; 3],
+        wallpaper_bits: [u32; 3],
         font_bits: u32,
         emphasis_bits: u32,
         glow_bits: u32,
@@ -1999,6 +2002,7 @@ impl VisualizerSceneRenderer {
                 state.rms,
                 state.spin_angle,
                 state.position_ms,
+                state.wallpaper_accent_rgb,
             );
             has_radial = rad;
             shape_count = shape_instances.len() as u32;
@@ -2714,6 +2718,12 @@ impl VisualizerSceneRenderer {
         let time_sec = self.start_instant.elapsed().as_secs_f32();
         let album_p4 = [accent[0], accent[1], accent[2], 1.0];
         let album_s4 = [accent_hi[0], accent_hi[1], accent_hi[2], 1.0];
+        let wall_p4 = [
+            state.wallpaper_accent_rgb[0],
+            state.wallpaper_accent_rgb[1],
+            state.wallpaper_accent_rgb[2],
+            1.0,
+        ];
         let total_chars = state.clock_text.chars().count().max(1);
 
         let base_ctx = EvalContext {
@@ -2740,6 +2750,7 @@ impl VisualizerSceneRenderer {
             time: time_sec,
             album_primary: album_p4,
             album_secondary: album_s4,
+            wallpaper_primary: wall_p4,
             ..Default::default()
         };
         let clock_eval = if has_script {
@@ -2875,6 +2886,7 @@ impl VisualizerSceneRenderer {
                     time: time_sec,
                     album_primary: album_p4,
                     album_secondary: album_s4,
+                    wallpaper_primary: wall_p4,
                     ..Default::default()
                 };
                 let ce = evaluate_script(&self.cached_clock_script.1, &char_ctx);
@@ -3210,6 +3222,12 @@ impl VisualizerSceneRenderer {
         let time_sec = (state.position_ms.max(0) as f32) / 1000.0;
         let album_p4 = [accent[0], accent[1], accent[2], 1.0];
         let album_s4 = [accent_hi[0], accent_hi[1], accent_hi[2], 1.0];
+        let wall_p4 = [
+            state.wallpaper_accent_rgb[0],
+            state.wallpaper_accent_rgb[1],
+            state.wallpaper_accent_rgb[2],
+            1.0,
+        ];
 
         let line_ctx = EvalContext {
             seed_a: line_idx as u64,
@@ -3223,6 +3241,7 @@ impl VisualizerSceneRenderer {
             time: time_sec,
             album_primary: album_p4,
             album_secondary: album_s4,
+            wallpaper_primary: wall_p4,
             ..Default::default()
         };
         let has_script = !self.cached_lyrics_script.1.is_empty();
@@ -3340,6 +3359,7 @@ impl VisualizerSceneRenderer {
                         time: time_sec,
                         album_primary: album_p4,
                         album_secondary: album_s4,
+                        wallpaper_primary: wall_p4,
                         ..Default::default()
                     };
                     evaluate_script(&self.cached_lyrics_script.1, &ctx)
@@ -3513,6 +3533,7 @@ impl VisualizerSceneRenderer {
                             time: time_sec,
                             album_primary: album_p4,
                             album_secondary: album_s4,
+                            wallpaper_primary: wall_p4,
                             ..Default::default()
                         };
                         let ce = evaluate_script(&self.cached_lyrics_script.1, &char_ctx);
@@ -3926,6 +3947,7 @@ impl VisualizerSceneRenderer {
         rms: f32,
         spin_angle: f32,
         position_ms: i64,
+        wallpaper_accent_rgb: [f32; 3],
     ) -> (bool, Vec<ShapeInstance>, [f32; 3], [f32; 3], u64) {
         let (p_col, s_col) = match vis.style.palette_mode {
             PaletteMode::AlbumArt => (self.current_primary, self.current_secondary),
@@ -4070,6 +4092,12 @@ impl VisualizerSceneRenderer {
         let time_sec = (position_ms.max(0) as f32) / 1000.0;
         let album_p4 = [p_col[0], p_col[1], p_col[2], 1.0];
         let album_s4 = [s_col[0], s_col[1], s_col[2], 1.0];
+        let wall_p4 = [
+            wallpaper_accent_rgb[0],
+            wallpaper_accent_rgb[1],
+            wallpaper_accent_rgb[2],
+            1.0,
+        ];
         let has_bar_script = !self.cached_bar_script.1.is_empty();
 
         let show_svg_art = vis.style.custom_shape.show_svg_artwork && sample_set.svg_artwork.is_some();
@@ -4152,6 +4180,7 @@ impl VisualizerSceneRenderer {
                     time: time_sec,
                     album_primary: album_p4,
                     album_secondary: album_s4,
+                    wallpaper_primary: wall_p4,
                     ..Default::default()
                 };
                 evaluate_script(&self.cached_bar_script.1, &ctx)
@@ -4434,6 +4463,7 @@ impl VisualizerSceneRenderer {
                         state.rms,
                         state.spin_angle,
                         state.position_ms,
+                        state.wallpaper_accent_rgb,
                     );
                     has_radial = rad;
                     shape_instances = shapes;
@@ -4450,6 +4480,7 @@ impl VisualizerSceneRenderer {
                             palette_mode: widget.style.palette_mode,
                             primary_bits: p_col.map(f32::to_bits),
                             secondary_bits: s_col.map(f32::to_bits),
+                            wallpaper_bits: state.wallpaper_accent_rgb.map(f32::to_bits),
                             has_album_art: self.has_album_art,
                             show_album_art: widget.style.show_album_art,
                             inner_radius_bits: widget.style.inner_radius_ratio.to_bits(),
@@ -4486,6 +4517,7 @@ impl VisualizerSceneRenderer {
                         font_bits: widget.style.clock_font_size.to_bits(),
                         accent_bits: accent.map(f32::to_bits),
                         accent_hi_bits: accent_hi.map(f32::to_bits),
+                        wallpaper_bits: state.wallpaper_accent_rgb.map(f32::to_bits),
                         dynamic_tick,
                         rect: phys_vp,
                         scale_bits: widget_scale_bits,
@@ -4540,6 +4572,7 @@ impl VisualizerSceneRenderer {
                         words: info.words,
                         accent_bits: accent.map(f32::to_bits),
                         accent_hi_bits: accent_hi.map(f32::to_bits),
+                        wallpaper_bits: state.wallpaper_accent_rgb.map(f32::to_bits),
                         font_bits: widget.style.lyrics_font_size.to_bits(),
                         emphasis_bits: widget.style.lyrics_emphasis_scale.to_bits(),
                         glow_bits: widget.style.glow_intensity.to_bits(),

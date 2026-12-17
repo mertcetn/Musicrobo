@@ -49,7 +49,8 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | **`rainbow(t[, s, l])`** | `rainbow(bar_t + time * 0.2)` | Wraps `t` seamlessly modulo `1.0` across the full `0..360` hue wheel. Optional `s` (default `95`) and `l` (default `58`). |
 | **`palette(t, c1, c2, ...)`** | `palette(bar_t, #ff0080, #7928ca, #00dfd8)` | Loops `t` modulo `1.0` smoothly across any number of color stops (hex, `rgb`, `hsl`, or named colors). |
 | **Named CSS Colors** | `white`, `black`, `red`, `cyan` | Case-insensitive built-in palette (see full table below). |
-| **Album Palette Variables** | `album_primary`, `album_secondary` | Live colors quantized from the current track's album art. |
+| **Palette Variables** | `album_primary`, `album_secondary`, `wallpaper-primary` | Live colors from the current track's album art and active desktop wallpaper (`-` and `_` are interchangeable). |
+| **`reverse(color)`** | `reverse(album-primary)`, `reverse(rainbow(bar_t))` | Inverts RGB channels (`1 - r, 1 - g, 1 - b`) while preserving alpha (`invert` alias supported). |
 
 ### Supported Named Colors
 
@@ -68,6 +69,7 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `min(a, b)` / `max(a, b)` | Numbers | Number | Minimum / maximum. |
 | `sin(rad)` / `cos(rad)` | Radians (number) | Number (`-1.0..1.0`) | Useful for waves along `bar_idx` or `word_idx` over `time`. |
 | `abs(x)` | Number | Non-negative number | Absolute value. |
+| `reverse(color)` / `invert(color)` | Any Color | Color | Inverts RGB channels (`1 - r, 1 - g, 1 - b`) while keeping alpha intact. |
 | `hsl` / `hsla` / `rainbow` / `palette` / `rgb` / `rgba` | See Section 2 | Color | Color constructors & gradients. |
 
 ---
@@ -110,8 +112,9 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `bass` / `mid` / `high` | `number` | `0.0 .. ~1.0` | Band-averaged energy (`0..7`, `8..27`, `28..63`). |
 | `beat` | `number` | `0.0 .. 1.5` | Transient bass punch (`clamp(bass * 1.4 - rms * 0.6, 0, 1.5)`). |
 | `time` | `number` | `>= 0.0` (seconds) | Current playback position in seconds on Lyrics & Bars, or continuous elapsed time on Desktop Clock (triggers smooth animation frames automatically when referenced). |
-| `album_primary` | `color` | RGBA | Dominant album art accent color. |
-| `album_secondary` | `color` | RGBA | Secondary album art highlight color. |
+| `album_primary` | `color` | RGBA | Dominant album art accent color (`album-primary` also works). |
+| `album_secondary` | `color` | RGBA | Secondary album art highlight color (`album-secondary` also works). |
+| `wallpaper_primary` | `color` | RGBA | Dominant color sampled from the active desktop wallpaper (`wallpaper-primary` also works). |
 
 ---
 
@@ -168,6 +171,9 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `glow` | Float `0.0` .. `3.0` | `1.0` | Per-bar tip glow multiplier. |
 | `shape` | `capsule` \| `sharp` \| `dots` \| `needle` \| `ribbon` | Studio `Bar Shape` | Overrides bar geometry per bar (e.g., switch to `needle` on high energy). |
 | `direction` | `outward` \| `inward` \| `mirror` | Studio `Growth Direction` | Overrides bar growth direction per bar. |
+
+> [!NOTE]
+> **Studio vs. Bar Script Precedence:** Discrete/choice properties set in the Bar Style Script (`shape`, `direction`, `color`, `tip-color`) **override** Studio's settings for any matching bar. Numeric multipliers (`width`, `glow`, `height`/`scale`) **multiply** with Studio's `Bar Width`, `Glow Intensity`, and audio `Sensitivity` / geometry length. Settings not exposed as bar properties (`Bar Count`, `Bar Spacing`, and SVG/Shape options) remain controlled solely by Studio.
 
 ---
 

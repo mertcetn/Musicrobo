@@ -586,6 +586,38 @@ impl DaemonApp {
             .iter()
             .find(|w| w.visible && w.kind == WidgetKind::PlaybackControls)
         else {
+            if self.last_backdrop_refresh.elapsed() < Duration::from_secs(2) {
+                return;
+            }
+            self.last_backdrop_refresh = Instant::now();
+            if let Some(ref renderer) = self.renderer {
+                let (mon_w, mon_h) = self
+                    .attachment
+                    .as_ref()
+                    .map(|a| (a.monitor_rect.2, a.monitor_rect.3))
+                    .unwrap_or_else(|| {
+                        let (w, h) = renderer.surface_size();
+                        (w.round().max(1.0) as u32, h.round().max(1.0) as u32)
+                    });
+                let path = current_desktop_wallpaper_path();
+                if self
+                    .wallpaper_cache
+                    .sample_padded_rect(
+                        path.as_deref(),
+                        (mon_w, mon_h),
+                        (0, 0, mon_w.min(64), mon_h.min(64)),
+                        4,
+                    )
+                    .is_some()
+                    && let Some(buf) = self.wallpaper_cache.full_wallpaper_rgba()
+                {
+                    self.wallpaper_accent_rgb = extract_palette(buf).0;
+                    return;
+                }
+            }
+            if let Some(dwm_col) = windows_dwm_accent_color_rgb() {
+                self.wallpaper_accent_rgb = dwm_col;
+            }
             return;
         };
         let Some(ref mut renderer) = self.renderer else {

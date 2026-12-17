@@ -85,6 +85,7 @@ pub struct EvalContext {
     pub time: f32,
     pub album_primary: [f32; 4],
     pub album_secondary: [f32; 4],
+    pub wallpaper_primary: [f32; 4],
 }
 
 impl Default for EvalContext {
@@ -116,6 +117,7 @@ impl Default for EvalContext {
             time: 0.0,
             album_primary: [0.24, 0.84, 0.96, 1.0],
             album_secondary: [0.78, 0.98, 0.92, 1.0],
+            wallpaper_primary: [22.0 / 255.0, 66.0 / 255.0, 208.0 / 255.0, 1.0],
         }
     }
 }
@@ -156,6 +158,7 @@ impl EvalContext {
             "time" => Some(StyleValue::Number(self.time)),
             "album_primary" => Some(StyleValue::Color(self.album_primary)),
             "album_secondary" => Some(StyleValue::Color(self.album_secondary)),
+            "wallpaper_primary" => Some(StyleValue::Color(self.wallpaper_primary)),
             "true" => Some(StyleValue::Bool(true)),
             "false" => Some(StyleValue::Bool(false)),
             _ => None,
@@ -1153,6 +1156,18 @@ fn eval_builtin_call(
                 ])
             }
         }
+        "reverse" | "invert" => {
+            if let Some(c) = args.first().and_then(StyleValue::as_color) {
+                StyleValue::Color([
+                    (1.0 - c[0]).clamp(0.0, 1.0),
+                    (1.0 - c[1]).clamp(0.0, 1.0),
+                    (1.0 - c[2]).clamp(0.0, 1.0),
+                    c[3],
+                ])
+            } else {
+                StyleValue::Color([1.0, 1.0, 1.0, 1.0])
+            }
+        }
         "clamp" => {
             let v = arg_f(0, 0.0);
             let lo = arg_f(1, 0.0);
@@ -1372,5 +1387,60 @@ mod tests {
         assert!((c[1] - 40.0 / 255.0).abs() < 1e-3);
         assert!((c[2] - 80.0 / 255.0).abs() < 1e-3);
         assert!((c[3] - 204.0 / 255.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn evaluates_reverse_and_wallpaper_primary() {
+        let ctx = EvalContext {
+            album_primary: [0.2, 0.4, 0.8, 1.0],
+            wallpaper_primary: [0.1, 0.75, 0.3, 1.0],
+            ..Default::default()
+        };
+        let src = r#"
+            color = reverse(rgb(10, 50, 200))
+            border-color = reverse(rgba(10, 50, 200, 128))
+            glow-color = reverse(rainbow(0.0))
+            shadow-color = reverse(album-primary)
+            background-color = wallpaper-primary
+            tip-color = reverse(wallpaper-primary)
+        "#;
+        let parsed = parse_style_script(src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+
+        let eval = evaluate_script(&parsed, &ctx);
+
+        let c = eval.get_color("color").unwrap();
+        assert!((c[0] - 245.0 / 255.0).abs() < 1e-3);
+        assert!((c[1] - 205.0 / 255.0).abs() < 1e-3);
+        assert!((c[2] - 55.0 / 255.0).abs() < 1e-3);
+        assert!((c[3] - 1.0).abs() < 1e-4);
+
+        let bc = eval.get_color("border_color").unwrap();
+        assert!((bc[0] - 245.0 / 255.0).abs() < 1e-3);
+        assert!((bc[3] - 128.0 / 255.0).abs() < 1e-3);
+
+        let rb = evaluate_script(&parse_style_script("color = rainbow(0.0)"), &ctx)
+            .get_color("color")
+            .unwrap();
+        let gc = eval.get_color("glow_color").unwrap();
+        assert!((gc[0] - (1.0 - rb[0])).abs() < 1e-4);
+        assert!((gc[1] - (1.0 - rb[1])).abs() < 1e-4);
+        assert!((gc[2] - (1.0 - rb[2])).abs() < 1e-4);
+        assert!((gc[3] - 1.0).abs() < 1e-4);
+
+        let sc = eval.get_color("shadow_color").unwrap();
+        assert!((sc[0] - 0.8).abs() < 1e-4);
+        assert!((sc[1] - 0.6).abs() < 1e-4);
+        assert!((sc[2] - 0.2).abs() < 1e-4);
+
+        let wp = eval.get_color("background_color").unwrap();
+        assert!((wp[0] - 0.1).abs() < 1e-4);
+        assert!((wp[1] - 0.75).abs() < 1e-4);
+        assert!((wp[2] - 0.3).abs() < 1e-4);
+
+        let twp = eval.get_color("tip_color").unwrap();
+        assert!((twp[0] - 0.9).abs() < 1e-4);
+        assert!((twp[1] - 0.25).abs() < 1e-4);
+        assert!((twp[2] - 0.7).abs() < 1e-4);
     }
 }

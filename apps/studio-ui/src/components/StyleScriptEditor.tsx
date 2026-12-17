@@ -224,7 +224,8 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
                 <code>white</code>, <code>black</code>, <code>red</code>, <code>blue</code>,{' '}
                 <code>cyan</code>, <code>magenta</code>, <code>yellow</code>, <code>orange</code>,{' '}
                 <code>purple</code>, <code>pink</code>, <code>gold</code>, <code>transparent</code>{' '}
-                &bull; <code>album_primary</code>, <code>album_secondary</code>
+                &bull; <code>album_primary</code>, <code>album_secondary</code>,{' '}
+                <code>wallpaper-primary</code> &bull; <code>reverse(color)</code>
               </p>
             </div>
 
@@ -233,8 +234,8 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
               <p>
                 <code>randint(min, max)</code>, <code>randfloat(min, max)</code>,{' '}
                 <code>clamp(x, min, max)</code>, <code>lerp(a, b, t)</code>,{' '}
-                <code>min(a, b)</code>, <code>max(a, b)</code>, <code>sin(rad)</code>,{' '}
-                <code>cos(rad)</code>, <code>abs(x)</code>
+                <code>reverse(color)</code>, <code>min(a, b)</code>, <code>max(a, b)</code>,{' '}
+                <code>sin(rad)</code>, <code>cos(rad)</code>, <code>abs(x)</code>
               </p>
             </div>
 
@@ -259,7 +260,7 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
                     <li><code>bar_t</code> (<code>0.0..1.0</code> around shape/wave)</li>
                     <li><code>freq</code> (bar energy <code>0..~1</code>), <code>rms</code> (loudness)</li>
                     <li><code>bass</code>, <code>mid</code>, <code>high</code>, <code>beat</code> (<code>0..1.5</code>)</li>
-                    <li><code>time</code> (seconds), <code>album_primary</code>, <code>album_secondary</code></li>
+                    <li><code>time</code> (seconds), <code>album_primary</code>, <code>album_secondary</code>, <code>wallpaper-primary</code></li>
                   </ul>
                 </div>
               </div>
