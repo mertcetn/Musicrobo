@@ -1,4 +1,5 @@
 use crate::cache::{load_cached_lyrics, save_cached_lyrics};
+use crate::lrcmux::LrcMuxClient;
 use crate::normalize::{NormalizedTrackQuery, normalize_track_query, strip_artist_decorations};
 use crate::parser::parse_elrc_or_lrc;
 use crate::types::{LyricsSource, LyricsTrack, SyncedLine};
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const USER_AGENT: &str = "Musicrobo/0.1.0 (https://github.com/mertcetn/Musicrobo)";
+pub(crate) const USER_AGENT: &str = "Musicrobo/0.1.0 (https://github.com/mertcetn/Musicrobo)";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,46 +259,7 @@ impl LrcLibClient {
         &self,
         q: &NormalizedTrackQuery,
     ) -> Result<Option<LyricsLookupResult>, String> {
-        let mut hint_parts = vec![q.artist.clone()];
-        hint_parts.extend(q.artist_aliases.iter().cloned());
-        if let Some((ref alt_a, _)) = q.alt_split {
-            hint_parts.push(alt_a.clone());
-        }
-        let all_artist_hint = hint_parts.join(" ");
-
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        let mut push_pair = |a: &str, t: &str| {
-            let a_t = a.trim().to_string();
-            let t_t = t.trim().to_string();
-            if t_t.is_empty() {
-                return;
-            }
-            if !pairs.iter().any(|(pa, pt)| pa == &a_t && pt == &t_t) {
-                pairs.push((a_t, t_t));
-            }
-        };
-
-        push_pair(&q.artist, &q.title);
-        if let Some(ref qt) = q.quoted_title {
-            for alias in &q.artist_aliases {
-                push_pair(alias, qt);
-            }
-            push_pair(&q.artist, qt);
-        }
-        for alias in &q.artist_aliases {
-            push_pair(alias, &q.title);
-        }
-        if let Some((ref alt_a, ref alt_t)) = q.alt_split {
-            push_pair(alt_a, alt_t);
-            let alt_s = strip_artist_decorations(alt_a);
-            if !alt_s.is_empty() {
-                push_pair(&alt_s, alt_t);
-            }
-        }
-        if let Some(ref qt) = q.quoted_title {
-            push_pair("", qt);
-        }
-        push_pair("", &q.title);
+        let (pairs, all_artist_hint) = build_query_candidate_pairs(q);
 
         let mut fallback_plain: Option<LrcLibRecord> = None;
         for (idx, (cand_a, cand_t)) in pairs.into_iter().enumerate() {
@@ -322,6 +284,53 @@ impl LrcLibClient {
 
         Ok(fallback_plain.and_then(record_to_lookup_result))
     }
+}
+
+pub(crate) fn build_query_candidate_pairs(
+    q: &NormalizedTrackQuery,
+) -> (Vec<(String, String)>, String) {
+    let mut hint_parts = vec![q.artist.clone()];
+    hint_parts.extend(q.artist_aliases.iter().cloned());
+    if let Some((ref alt_a, _)) = q.alt_split {
+        hint_parts.push(alt_a.clone());
+    }
+    let all_artist_hint = hint_parts.join(" ");
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut push_pair = |a: &str, t: &str| {
+        let a_t = a.trim().to_string();
+        let t_t = t.trim().to_string();
+        if t_t.is_empty() {
+            return;
+        }
+        if !pairs.iter().any(|(pa, pt)| pa == &a_t && pt == &t_t) {
+            pairs.push((a_t, t_t));
+        }
+    };
+
+    push_pair(&q.artist, &q.title);
+    if let Some(ref qt) = q.quoted_title {
+        for alias in &q.artist_aliases {
+            push_pair(alias, qt);
+        }
+        push_pair(&q.artist, qt);
+    }
+    for alias in &q.artist_aliases {
+        push_pair(alias, &q.title);
+    }
+    if let Some((ref alt_a, ref alt_t)) = q.alt_split {
+        push_pair(alt_a, alt_t);
+        let alt_s = strip_artist_decorations(alt_a);
+        if !alt_s.is_empty() {
+            push_pair(&alt_s, alt_t);
+        }
+    }
+    if let Some(ref qt) = q.quoted_title {
+        push_pair("", qt);
+    }
+    push_pair("", &q.title);
+
+    (pairs, all_artist_hint)
 }
 
 fn has_synced(r: &LrcLibRecord) -> bool {
@@ -359,7 +368,7 @@ fn record_to_lookup_result(rec: LrcLibRecord) -> Option<LyricsLookupResult> {
     })
 }
 
-fn normalize_tokens(s: &str) -> Vec<String> {
+pub(crate) fn normalize_tokens(s: &str) -> Vec<String> {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|tok| tok.chars().count() >= 2)
@@ -454,7 +463,37 @@ impl LyricsProvider for LrcLibClient {
     }
 }
 
-/// Fetches lyrics from local cache first, then LRCLIB, with optional forced-aligner fallback.
+pub(crate) fn resolve_with_fallback<P1, P2>(
+    primary: P1,
+    fallback: P2,
+) -> Result<Option<LyricsLookupResult>, String>
+where
+    P1: FnOnce() -> Result<Option<LyricsLookupResult>, String>,
+    P2: FnOnce() -> Result<Option<LyricsLookupResult>, String>,
+{
+    let mut primary_plain: Option<LyricsLookupResult> = None;
+    match primary() {
+        Ok(Some(res)) if !res.lines.is_empty() => return Ok(Some(res)),
+        Ok(Some(res)) => primary_plain = Some(res),
+        Ok(None) | Err(_) => {}
+    }
+
+    match fallback() {
+        Ok(Some(res)) if !res.lines.is_empty() => Ok(Some(res)),
+        Ok(Some(res)) => Ok(Some(res)),
+        Ok(None) => Ok(primary_plain),
+        Err(e) => {
+            if let Some(plain) = primary_plain {
+                Ok(Some(plain))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Fetches lyrics from local cache first, then `lrcmux` (word-synced) with fallback to `LRCLIB`,
+/// and optional forced-aligner fallback.
 pub fn fetch_lyrics_for_track(
     raw_artist: &str,
     raw_title: &str,
@@ -480,12 +519,13 @@ pub fn fetch_lyrics_for_track(
         return Ok(Some(cached));
     }
 
-    let client = LrcLibClient::new();
+    let lrcmux = LrcMuxClient::new();
+    let lrclib = LrcLibClient::new();
     let Some(LyricsLookupResult {
         mut lines,
         plain_text,
         mut source,
-    }) = client.lookup_query(&q)?
+    }) = resolve_with_fallback(|| lrcmux.lookup_query(&q), || lrclib.lookup_query(&q))?
     else {
         return Ok(None);
     };
@@ -546,5 +586,67 @@ mod tests {
         )
         .expect("should pick a candidate");
         assert_eq!(chosen.artist_name.as_deref(), Some("SawanoHiroyuki[nZk]:mizuki"));
+    }
+
+    #[test]
+    fn resolve_with_fallback_prefers_synced_primary_and_recovers_from_errors() {
+        let synced_line = SyncedLine {
+            start_ms: 1000,
+            end_ms: 3000,
+            text: "word".into(),
+            words: Vec::new(),
+            has_word_timings: true,
+        };
+
+        // 1. Synced primary short-circuits before fallback is even called.
+        let mut fallback_called = false;
+        let out = resolve_with_fallback(
+            || {
+                Ok(Some(LyricsLookupResult {
+                    lines: vec![synced_line.clone()],
+                    plain_text: Some("word".into()),
+                    source: LyricsSource::LrcMux,
+                }))
+            },
+            || {
+                fallback_called = true;
+                Ok(None)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!fallback_called);
+        assert_eq!(out.source, LyricsSource::LrcMux);
+
+        // 2. Primary rate-limit/network error transparently falls back to LRCLIB.
+        let out2 = resolve_with_fallback(
+            || Err("429".into()),
+            || {
+                Ok(Some(LyricsLookupResult {
+                    lines: vec![synced_line.clone()],
+                    plain_text: Some("word".into()),
+                    source: LyricsSource::LrcLib,
+                }))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out2.source, LyricsSource::LrcLib);
+
+        // 3. Plain-only primary upgrades to synced fallback, or stays plain if fallback finds none.
+        let out3 = resolve_with_fallback(
+            || {
+                Ok(Some(LyricsLookupResult {
+                    lines: Vec::new(),
+                    plain_text: Some("plain".into()),
+                    source: LyricsSource::LrcMux,
+                }))
+            },
+            || Ok(None),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out3.source, LyricsSource::LrcMux);
+        assert_eq!(out3.plain_text.as_deref(), Some("plain"));
     }
 }

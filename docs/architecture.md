@@ -14,7 +14,7 @@ musicrobo-daemon (desktop widget daemon: tray, Edit Mode, profile hot-reload, me
 ├── musicrobo-platform  (Win32 Progman/SHELLDLL_DefView layering, Edit Mode raise/lower, tray + Open Studio + Ctrl+Shift+E, process enumeration, fullscreen check)
 ├── musicrobo-audio     (WASAPI Process Loopback + Hann-windowed 64-band realfft DSP)
 ├── musicrobo-media     (Windows SMTC session reader, thumbnail bytes, transport commands, monotonic clock & timeline extrapolator)
-├── musicrobo-lyrics    (LRCLIB HTTP client, LRC/ELRC/TTML parsers, disk cache, editorial phrase planner, optional sidecar hook)
+├── musicrobo-lyrics    (lrcmux + LRCLIB fallback HTTP clients, LRC/ELRC/TTML parsers, v4 disk cache, editorial phrase planner, optional sidecar hook)
 └── musicrobo-render    (Single-device wgpu DX12 renderer: radial.wgsl + shape.wgsl via kurbo/usvg/resvg, album palette, cosmic-text UI, background-baked fdsm MSDF lyrics)
 
 musicrobo-studio (apps/studio-ui: on-demand Tauri v2 + React/TypeScript Control Center & Bezier/SVG Shape Studio)
@@ -36,7 +36,7 @@ musicrobo-poc (diagnostic CLI & Phase 0 validation runner: inspect, probe-smtc, 
    - When the active track changes, encoded album art is read from SMTC `Thumbnail`, decoded (`image`), and quantized into primary/secondary accent colors (`palette.rs`).
    - When the active playing `SourceAppUserModelId` changes (under `AutoActiveSmtc`), WASAPI Process Loopback (`ActivateAudioInterfaceAsync` + `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) rebinds to the exact root player process tree (`msedge.exe`, `Spotify.exe`, etc.) with `SystemDefaultRender` fallback. Users can also force `SystemDefault` or lock to a specific running `ProcessName` via `profile.audio_source`.
 3. **Kinetic Lyrics Pipeline (`musicrobo-lyrics`, `musicrobo-render`):**
-   - A dedicated non-blocking lyrics worker normalizes SMTC/YouTube titles (`normalize.rs`), checks `%APPDATA%\Musicrobo\lyrics_cache`, queries LRCLIB (`/api/get` then `/api/search` over `ureq` + `NativeTls`), parses `.lrc`, `.elrc`, and `.ttml` (`roxmltree`), and optionally invokes a user-provided `%APPDATA%\Musicrobo\aligner\musicrobo-aligner.exe` forced-alignment sidecar if only plain lyrics exist.
+   - A dedicated non-blocking lyrics worker normalizes SMTC/YouTube titles (`normalize.rs`), checks `%APPDATA%\Musicrobo\lyrics_cache` (`v4` cache), queries `lrcmux` (`https://api.lrcmux.dev/get`, word-level sync primary with `429` `Retry-After` cooldown) with automatic fallback to `LRCLIB` (`/api/get` then `/api/search`) over `ureq` + `NativeTls`, parses `.lrc`, `.elrc`, and `.ttml` (`roxmltree`), and optionally invokes a user-provided `%APPDATA%\Musicrobo\aligner\musicrobo-aligner.exe` forced-alignment sidecar if only plain lyrics exist.
    - `planner.rs` groups each active line into a multi-line editorial hierarchy (`Connector` / `Normal` / `Emphasis` scales and spring-overshoot reveal timings).
    - `msdf.rs` (`cosmic-text` + `fdsm` + `ttf-parser`) caches linear `Rgba8Unorm` MSDF glyph tiles on demand into a `2048x2048` GPU atlas (`MSDF_RANGE_PX = 12.0`, pre-baked in the background when a track loads to prevent first-reveal frame drops), rendered via `lyrics.wgsl` with `fwidth` screen-space anti-aliasing, independent MSDF contour `border`, optional per-character backdrop (`background-color` / `background-transparency`), drop shadow, and glow.
    - In Edit Mode, `[` / `]` (or `Left` / `Right` arrows) adjust `lyrics_offset_ms` in 100 ms steps.

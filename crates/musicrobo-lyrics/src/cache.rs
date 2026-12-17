@@ -16,7 +16,7 @@ pub fn default_lyrics_cache_dir() -> PathBuf {
     }
 }
 
-const LYRICS_CACHE_VERSION: u32 = 3;
+const LYRICS_CACHE_VERSION: u32 = 4;
 
 fn cache_filename(cache_key: &str) -> String {
     // FNV-1a 64-bit hash + ASCII slug keeps filenames short and Windows-safe.
@@ -62,6 +62,7 @@ mod tests {
         let a = cache_filename("Blacklite District|Back into Darkness|212");
         let b = cache_filename("Blacklite District|Back into Darkness|212");
         assert_eq!(a, b);
+        assert!(a.starts_with("v4-"));
         assert!(a.ends_with(".json"));
         assert!(!a.contains('|'));
     }

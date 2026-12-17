@@ -249,7 +249,7 @@ fn parse_inline_elrc_words(rest: &str) -> (String, Vec<SyncedWord>, bool) {
     (plain, words, has_words)
 }
 
-fn synthesize_proportional_words(
+pub(crate) fn synthesize_proportional_words(
     text: &str,
     start_ms: i64,
     end_ms: i64,
