@@ -28,6 +28,7 @@ pub struct ContourSegment {
 #[derive(Debug, Clone)]
 pub struct ShapeSampleSet {
     pub samples: Vec<[f32; 4]>,
+    pub sample_subpaths: Vec<(usize, usize, bool)>,
     pub contours: Vec<ContourSegment>,
     pub closed: bool,
     pub show_contour: bool,
@@ -129,6 +130,7 @@ impl ShapeSampleSet {
         }
         Self {
             samples,
+            sample_subpaths: vec![(0, bars, false)],
             contours,
             closed: false,
             show_contour: true,
@@ -645,8 +647,10 @@ fn sample_colored_bezpaths(
     // 1. Sample `bar_count` FFT bar anchors with per-subpath outward normal orientation.
     let bar_counts = allocate_counts(&subpaths, bar_count, 4);
     let mut samples = Vec::with_capacity(bar_count);
+    let mut sample_subpaths = Vec::with_capacity(subpaths.len());
 
     for (sub, &count) in subpaths.iter().zip(&bar_counts) {
+        let start = samples.len();
         let pts = sample_subpath_points(sub, count);
         let raw_pts: Vec<Point> = pts.iter().map(|(p, _)| *p).collect();
         let area = if sub.closed {
@@ -679,6 +683,10 @@ fn sample_colored_bezpaths(
                 (ty * sign) as f32,
                 (-tx * sign) as f32,
             ]);
+        }
+        let added = samples.len() - start;
+        if added > 0 {
+            sample_subpaths.push((start, added, sub.closed));
         }
     }
 
@@ -714,6 +722,7 @@ fn sample_colored_bezpaths(
 
     Ok(ShapeSampleSet {
         samples,
+        sample_subpaths,
         contours,
         closed: any_closed,
         show_contour,
@@ -949,5 +958,44 @@ mod tests {
             .filter(|px| px[0] > 200 && px[1] < 30 && px[2] < 30 && px[3] > 200)
             .count();
         assert!(red_pixels > 500, "expected vivid red SVG pixels, found {red_pixels}");
+    }
+
+    #[test]
+    fn sample_subpaths_track_open_closed_and_multi_subpath_ranges() {
+        let wave = ShapeSampleSet::from_style(
+            ShapeMode::LinearWave,
+            &CustomShapeDef::default(),
+            48,
+            0.42,
+        )
+        .unwrap();
+        assert_eq!(wave.sample_subpaths, vec![(0, 48, false)]);
+
+        let circle = ShapeSampleSet::from_style(
+            ShapeMode::RadialCircle,
+            &CustomShapeDef::default(),
+            64,
+            0.42,
+        )
+        .unwrap();
+        assert_eq!(circle.sample_subpaths, vec![(0, 64, true)]);
+
+        let react_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-11.5 -10.23174 23 20.46348">
+            <circle cx="0" cy="0" r="2.05" fill="#61dafb"/>
+            <g stroke="#61dafb" stroke-width="1" fill="none">
+                <ellipse rx="11" ry="4.2"/>
+                <ellipse rx="11" ry="4.2" transform="rotate(60)"/>
+                <ellipse rx="11" ry="4.2" transform="rotate(120)"/>
+            </g>
+        </svg>"##;
+        let custom = CustomShapeDef {
+            svg_path_or_doc: react_svg.to_string(),
+            ..Default::default()
+        };
+        let multi = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &custom, 96, 0.42).unwrap();
+        assert!(multi.sample_subpaths.len() > 1);
+        let total: usize = multi.sample_subpaths.iter().map(|(_, c, _)| *c).sum();
+        assert_eq!(total, multi.samples.len());
+        assert!(multi.sample_subpaths.iter().all(|(_, _, closed)| *closed));
     }
 }

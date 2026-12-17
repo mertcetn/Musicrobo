@@ -247,19 +247,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         bar_alpha = (1.0 - smoothstep(0.0, r_rib + aa * 2.0, d_seg)) * (0.65 + 0.35 * (1.0 - h));
         glow_dist = max(d_seg - r_rib * 0.6, 0.0);
     } else {
-        // Classic rounded capsule.
+        // Classic rounded capsule (and continuous Curve segment bar_shape == 5).
         bar_alpha = 1.0 - smoothstep(bar_radius - aa, bar_radius + aa, d_seg);
     }
 
     bar_alpha *= in.color.a;
-    let bar_color = mix(
-        in.color.rgb,
-        in.tip_color.rgb,
-        clamp(energy * 0.72 + h * 0.35, 0.0, 1.0)
+    let bar_color = select(
+        mix(
+            in.color.rgb,
+            in.tip_color.rgb,
+            clamp(energy * 0.72 + h * 0.35, 0.0, 1.0)
+        ),
+        mix(in.color.rgb, in.tip_color.rgb, h),
+        bar_shape == 5
     );
+    let seg_len = sqrt(ba_dot);
+    let proj = dot(pa, ba) / max(seg_len, 1e-6);
+    let glow_along = max(-proj, proj - seg_len);
+    let curve_glow_mask = (1.0 - smoothstep(0.0, bar_radius * 1.2 + 0.008, glow_along)) * 0.65;
     let bar_glow = select(
         0.0,
-        exp(-glow_dist * 28.0) * (0.14 + energy * 0.28) * in.glow_color.a * in.color.a,
+        exp(-glow_dist * 28.0)
+            * (0.14 + energy * 0.28)
+            * in.glow_color.a
+            * in.color.a
+            * select(1.0, curve_glow_mask, bar_shape == 5),
         in.glow_color.a > 0.001
     );
 

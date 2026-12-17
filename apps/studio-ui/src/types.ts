@@ -20,7 +20,7 @@ export type ShapeMode =
   | 'hexagon'
   | 'custom_svg';
 
-export type BarShape = 'capsule' | 'sharp' | 'dots' | 'needle' | 'ribbon';
+export type BarShape = 'capsule' | 'sharp' | 'dots' | 'needle' | 'ribbon' | 'curve';
 
 export type BarDirection = 'outward' | 'inward' | 'mirror';
 
@@ -124,6 +124,7 @@ export const BAR_SHAPE_OPTIONS: { value: BarShape; label: string }[] = [
   { value: 'dots', label: 'Dots' },
   { value: 'needle', label: 'Needle' },
   { value: 'ribbon', label: 'Ribbon' },
+  { value: 'curve', label: 'Curve' },
 ];
 
 export const BAR_DIRECTION_OPTIONS: { value: BarDirection; label: string }[] = [

@@ -48,6 +48,7 @@ pub enum BarShape {
     Dots,
     Needle,
     Ribbon,
+    Curve,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1194,5 +1195,13 @@ mod tests {
         save_daemon_state(&path, &state).unwrap();
         assert_eq!(load_daemon_state(&path), state);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bar_shape_curve_serializes_as_curve() {
+        let json = serde_json::to_string(&BarShape::Curve).unwrap();
+        assert_eq!(json, "\"curve\"");
+        let parsed: BarShape = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, BarShape::Curve);
     }
 }

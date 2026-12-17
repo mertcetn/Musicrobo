@@ -172,7 +172,7 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `opacity` | Float `0.0` .. `1.0` | `1.0` | Alternative to `transparency`. |
 | `glow` | Float `0.0` .. `3.0` (or Color) | `0.0` in script (`1.0` if `glow-color` set) | Outer glow intensity (`0..3`), or a color shorthand to set glow RGB at intensity `1.0`. Overrides Studio `Glow Intensity`. |
 | `glow-color` | Any Color (Section 2) | Matches `tip-color` | Dedicated bar glow RGB color & alpha multiplier; auto-enables `glow = 1.0` when `glow` is omitted. |
-| `shape` | `capsule` \| `sharp` \| `dots` \| `needle` \| `ribbon` | Studio `Bar Shape` | Overrides bar geometry per bar (e.g., switch to `needle` on high energy). |
+| `shape` | `capsule` \| `sharp` \| `dots` \| `needle` \| `ribbon` \| `curve` | Studio `Bar Shape` | Overrides bar geometry per bar (`curve` connects consecutive tips into a continuous smooth spline). |
 | `direction` | `outward` \| `inward` \| `mirror` | Studio `Growth Direction` | Overrides bar growth direction per bar. |
 
 > [!NOTE]

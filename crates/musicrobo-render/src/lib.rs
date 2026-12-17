@@ -4240,7 +4240,7 @@ impl VisualizerSceneRenderer {
             }
         }
 
-        // 2. Spectrum bar instances with custom shapes, directions, and Style Script overrides.
+        // 2. Spectrum bar instances (or continuous Curve splines) with custom shapes, directions, and Style Script overrides.
         let sample_len = sample_set.samples.len().max(1);
         let base_radius = if sample_set.is_linear_wave {
             0.0085
@@ -4249,119 +4249,229 @@ impl VisualizerSceneRenderer {
         };
         let spacing_scale = vis.style.bar_spacing.clamp(0.4, 2.5);
         let default_shape_idx = bar_shape_to_f32(vis.style.bar_shape);
+        let fallback_subpaths = [(0usize, sample_set.samples.len(), sample_set.closed)];
+        let subpath_slice = if sample_set.sample_subpaths.is_empty() {
+            &fallback_subpaths[..]
+        } else {
+            &sample_set.sample_subpaths[..]
+        };
 
-        for (bar_idx, samp) in sample_set.samples.iter().enumerate() {
-            let band_pos = if sample_len > 1 {
-                (bar_idx as f32 / (sample_len - 1) as f32) * 63.0
-            } else {
-                0.0
-            };
-            let b0 = (band_pos.floor() as usize).min(63);
-            let b1 = (b0 + 1).min(63);
-            let frac = band_pos - b0 as f32;
-            let freq = bands[b0] + (bands[b1] - bands[b0]) * frac;
+        for &(sub_start, sub_count, sub_closed) in subpath_slice {
+            if sub_count == 0 || sub_start >= sample_set.samples.len() {
+                continue;
+            }
+            let clamped_count = sub_count.min(sample_set.samples.len() - sub_start);
+            let mut primary_run: Vec<CurveVertex> = Vec::new();
+            let mut mirror_run: Vec<CurveVertex> = Vec::new();
+            let mut all_primary_curve = true;
+            let mut all_mirror_curve = true;
 
-            let bar_eval = if has_bar_script {
-                let ctx = EvalContext {
-                    seed_a: 1,
-                    seed_b: bar_idx as u64,
-                    bar_idx,
-                    bar_count: sample_len,
-                    freq,
-                    rms,
-                    bass,
-                    mid,
-                    high,
-                    beat,
-                    time: time_sec,
-                    album_primary: album_p4,
-                    album_secondary: album_s4,
-                    wallpaper_primary: wall_p4,
-                    ..Default::default()
+            for local_idx in 0..clamped_count {
+                let bar_idx = sub_start + local_idx;
+                let samp = sample_set.samples[bar_idx];
+                let band_pos = if sample_len > 1 {
+                    (bar_idx as f32 / (sample_len - 1) as f32) * 63.0
+                } else {
+                    0.0
                 };
-                evaluate_script(&self.cached_bar_script.1, &ctx)
-            } else {
-                Default::default()
-            };
+                let b0 = (band_pos.floor() as usize).min(63);
+                let b1 = (b0 + 1).min(63);
+                let frac = band_pos - b0 as f32;
+                let freq = bands[b0] + (bands[b1] - bands[b0]) * frac;
 
-            let height_mult = bar_eval
-                .get_f32("height")
-                .or_else(|| bar_eval.get_f32("scale"))
-                .unwrap_or(1.0)
-                .clamp(0.05, 4.0);
-            let energy = (freq * vis.style.sensitivity).clamp(0.0, 1.25);
-            let base_len = if sample_set.is_linear_wave {
-                0.03 + energy * 0.58
-            } else {
-                0.025 + energy * 0.36
-            } * height_mult;
+                let bar_eval = if has_bar_script {
+                    let ctx = EvalContext {
+                        seed_a: 1,
+                        seed_b: bar_idx as u64,
+                        bar_idx,
+                        bar_count: sample_len,
+                        freq,
+                        rms,
+                        bass,
+                        mid,
+                        high,
+                        beat,
+                        time: time_sec,
+                        album_primary: album_p4,
+                        album_secondary: album_s4,
+                        wallpaper_primary: wall_p4,
+                        ..Default::default()
+                    };
+                    evaluate_script(&self.cached_bar_script.1, &ctx)
+                } else {
+                    Default::default()
+                };
 
-            let dir = match bar_eval.get_ident("direction").map(str::to_ascii_lowercase).as_deref() {
-                Some("inward") => BarDirection::Inward,
-                Some("mirror") => BarDirection::Mirror,
-                Some("outward") => BarDirection::Outward,
-                _ => {
-                    if sample_set.is_linear_wave && vis.style.bar_direction == BarDirection::Outward {
-                        BarDirection::Mirror
-                    } else {
-                        vis.style.bar_direction
+                let height_mult = bar_eval
+                    .get_f32("height")
+                    .or_else(|| bar_eval.get_f32("scale"))
+                    .unwrap_or(1.0)
+                    .clamp(0.05, 4.0);
+                let energy = (freq * vis.style.sensitivity).clamp(0.0, 1.25);
+                let base_len = if sample_set.is_linear_wave {
+                    0.03 + energy * 0.58
+                } else {
+                    0.025 + energy * 0.36
+                } * height_mult;
+
+                let shape_id = match bar_eval.get_ident("shape").map(str::to_ascii_lowercase).as_deref() {
+                    Some("capsule") => 0.0,
+                    Some("sharp") => 1.0,
+                    Some("dots") => 2.0,
+                    Some("needle") => 3.0,
+                    Some("ribbon") => 4.0,
+                    Some("curve") => 5.0,
+                    _ => default_shape_idx,
+                };
+                let is_curve = (shape_id - 5.0).abs() < 0.5;
+
+                let dir = match bar_eval.get_ident("direction").map(str::to_ascii_lowercase).as_deref() {
+                    Some("inward") => BarDirection::Inward,
+                    Some("mirror") => BarDirection::Mirror,
+                    Some("outward") => BarDirection::Outward,
+                    _ => {
+                        if sample_set.is_linear_wave
+                            && vis.style.bar_direction == BarDirection::Outward
+                            && !is_curve
+                        {
+                            BarDirection::Mirror
+                        } else {
+                            vis.style.bar_direction
+                        }
                     }
+                };
+
+                let resolved = resolve_bar_style(
+                    &bar_eval,
+                    has_bar_script,
+                    p_col,
+                    s_col,
+                    vis.style.glow_intensity,
+                    vis.style.bar_width,
+                );
+                let anchor = [samp[0], samp[1]];
+                let normal = [samp[2], samp[3]];
+
+                if is_curve {
+                    let t_e = (energy * 0.72).clamp(0.0, 1.0);
+                    let pt_col = [
+                        resolved.base_col[0] + (resolved.tip_col[0] - resolved.base_col[0]) * t_e,
+                        resolved.base_col[1] + (resolved.tip_col[1] - resolved.base_col[1]) * t_e,
+                        resolved.base_col[2] + (resolved.tip_col[2] - resolved.base_col[2]) * t_e,
+                        resolved.base_col[3],
+                    ];
+                    let curve_r = (base_radius * 0.72 * resolved.eff_bar_width).clamp(0.0025, 0.055);
+                    match dir {
+                        BarDirection::Outward => {
+                            primary_run.push(CurveVertex {
+                                pos: [anchor[0] + normal[0] * base_len, anchor[1] + normal[1] * base_len],
+                                color: pt_col,
+                                glow_color: resolved.glow_color,
+                                radius: curve_r,
+                                energy,
+                            });
+                            if !mirror_run.is_empty() {
+                                emit_curve_instances(&mirror_run, false, &mut instances);
+                                mirror_run.clear();
+                            }
+                            all_mirror_curve = false;
+                        }
+                        BarDirection::Inward => {
+                            primary_run.push(CurveVertex {
+                                pos: [anchor[0] - normal[0] * base_len, anchor[1] - normal[1] * base_len],
+                                color: pt_col,
+                                glow_color: resolved.glow_color,
+                                radius: curve_r,
+                                energy,
+                            });
+                            if !mirror_run.is_empty() {
+                                emit_curve_instances(&mirror_run, false, &mut instances);
+                                mirror_run.clear();
+                            }
+                            all_mirror_curve = false;
+                        }
+                        BarDirection::Mirror => {
+                            let front = base_len * 0.75;
+                            let back = base_len * 0.45;
+                            primary_run.push(CurveVertex {
+                                pos: [anchor[0] + normal[0] * front, anchor[1] + normal[1] * front],
+                                color: pt_col,
+                                glow_color: resolved.glow_color,
+                                radius: curve_r,
+                                energy,
+                            });
+                            mirror_run.push(CurveVertex {
+                                pos: [anchor[0] - normal[0] * back, anchor[1] - normal[1] * back],
+                                color: pt_col,
+                                glow_color: resolved.glow_color,
+                                radius: curve_r,
+                                energy,
+                            });
+                        }
+                    }
+                    continue;
                 }
-            };
 
-            let anchor = [samp[0], samp[1]];
-            let normal = [samp[2], samp[3]];
-            let (seg_a, seg_b) = match dir {
-                BarDirection::Outward => (
-                    anchor,
-                    [
-                        anchor[0] + normal[0] * base_len,
-                        anchor[1] + normal[1] * base_len,
-                    ],
-                ),
-                BarDirection::Inward => (
-                    anchor,
-                    [
-                        anchor[0] - normal[0] * base_len,
-                        anchor[1] - normal[1] * base_len,
-                    ],
-                ),
-                BarDirection::Mirror => {
-                    let back = base_len * 0.45;
-                    let front = base_len * 0.75;
-                    (
-                        [anchor[0] - normal[0] * back, anchor[1] - normal[1] * back],
-                        [anchor[0] + normal[0] * front, anchor[1] + normal[1] * front],
-                    )
+                all_primary_curve = false;
+                all_mirror_curve = false;
+                if !primary_run.is_empty() {
+                    emit_curve_instances(&primary_run, false, &mut instances);
+                    primary_run.clear();
                 }
-            };
+                if !mirror_run.is_empty() {
+                    emit_curve_instances(&mirror_run, false, &mut instances);
+                    mirror_run.clear();
+                }
 
-            let resolved = resolve_bar_style(
-                &bar_eval,
-                has_bar_script,
-                p_col,
-                s_col,
-                vis.style.glow_intensity,
-                vis.style.bar_width,
-            );
-            let bar_r = base_radius * (resolved.eff_bar_width / spacing_scale);
-            let shape_id = match bar_eval.get_ident("shape").map(str::to_ascii_lowercase).as_deref() {
-                Some("capsule") => 0.0,
-                Some("sharp") => 1.0,
-                Some("dots") => 2.0,
-                Some("needle") => 3.0,
-                Some("ribbon") => 4.0,
-                _ => default_shape_idx,
-            };
+                let (seg_a, seg_b) = match dir {
+                    BarDirection::Outward => (
+                        anchor,
+                        [
+                            anchor[0] + normal[0] * base_len,
+                            anchor[1] + normal[1] * base_len,
+                        ],
+                    ),
+                    BarDirection::Inward => (
+                        anchor,
+                        [
+                            anchor[0] - normal[0] * base_len,
+                            anchor[1] - normal[1] * base_len,
+                        ],
+                    ),
+                    BarDirection::Mirror => {
+                        let back = base_len * 0.45;
+                        let front = base_len * 0.75;
+                        (
+                            [anchor[0] - normal[0] * back, anchor[1] - normal[1] * back],
+                            [anchor[0] + normal[0] * front, anchor[1] + normal[1] * front],
+                        )
+                    }
+                };
+                let bar_r = base_radius * (resolved.eff_bar_width / spacing_scale);
+                instances.push(ShapeInstance {
+                    seg_a,
+                    seg_b,
+                    color: resolved.base_col,
+                    tip_color: resolved.tip_col,
+                    params: [0.0, bar_r, shape_id, energy],
+                    glow_color: resolved.glow_color,
+                });
+            }
 
-            instances.push(ShapeInstance {
-                seg_a,
-                seg_b,
-                color: resolved.base_col,
-                tip_color: resolved.tip_col,
-                params: [0.0, bar_r, shape_id, energy],
-                glow_color: resolved.glow_color,
-            });
+            if !primary_run.is_empty() {
+                emit_curve_instances(
+                    &primary_run,
+                    sub_closed && all_primary_curve,
+                    &mut instances,
+                );
+            }
+            if !mirror_run.is_empty() {
+                emit_curve_instances(
+                    &mirror_run,
+                    sub_closed && all_mirror_curve,
+                    &mut instances,
+                );
+            }
         }
 
         // 3. Optional center album art medallion.
@@ -5635,6 +5745,111 @@ fn bar_shape_to_f32(shape: BarShape) -> f32 {
         BarShape::Dots => 2.0,
         BarShape::Needle => 3.0,
         BarShape::Ribbon => 4.0,
+        BarShape::Curve => 5.0,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CurveVertex {
+    pos: [f32; 2],
+    color: [f32; 4],
+    glow_color: [f32; 4],
+    radius: f32,
+    energy: f32,
+}
+
+fn catmull_rom_2d(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    p2: [f32; 2],
+    p3: [f32; 2],
+    t: f32,
+) -> [f32; 2] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let eval = |v0: f32, v1: f32, v2: f32, v3: f32| -> f32 {
+        0.5 * ((2.0 * v1)
+            + (-v0 + v2) * t
+            + (2.0 * v0 - 5.0 * v1 + 4.0 * v2 - v3) * t2
+            + (-v0 + 3.0 * v1 - 3.0 * v2 + v3) * t3)
+    };
+    [
+        eval(p0[0], p1[0], p2[0], p3[0]),
+        eval(p0[1], p1[1], p2[1], p3[1]),
+    ]
+}
+
+fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+fn emit_curve_instances(pts: &[CurveVertex], closed: bool, out: &mut Vec<ShapeInstance>) {
+    let n = pts.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        let p = pts[0];
+        out.push(ShapeInstance {
+            seg_a: p.pos,
+            seg_b: p.pos,
+            color: p.color,
+            tip_color: p.color,
+            params: [0.0, p.radius, 5.0, p.energy],
+            glow_color: p.glow_color,
+        });
+        return;
+    }
+
+    const SUBDIVS: usize = 4;
+    let is_closed = closed && n >= 3;
+    let span_count = if is_closed { n } else { n - 1 };
+
+    for i in 0..span_count {
+        let i0 = if is_closed {
+            (i + n - 1) % n
+        } else {
+            i.saturating_sub(1)
+        };
+        let i1 = i;
+        let i2 = if is_closed { (i + 1) % n } else { i + 1 };
+        let i3 = if is_closed {
+            (i + 2) % n
+        } else {
+            (i + 2).min(n - 1)
+        };
+
+        let v0 = pts[i0];
+        let v1 = pts[i1];
+        let v2 = pts[i2];
+        let v3 = pts[i3];
+
+        for s in 0..SUBDIVS {
+            let t0 = s as f32 / SUBDIVS as f32;
+            let t1 = (s + 1) as f32 / SUBDIVS as f32;
+            let t_mid = (t0 + t1) * 0.5;
+            let seg_a = catmull_rom_2d(v0.pos, v1.pos, v2.pos, v3.pos, t0);
+            let seg_b = catmull_rom_2d(v0.pos, v1.pos, v2.pos, v3.pos, t1);
+
+            out.push(ShapeInstance {
+                seg_a,
+                seg_b,
+                color: lerp4(v1.color, v2.color, t0),
+                tip_color: lerp4(v1.color, v2.color, t1),
+                params: [
+                    0.0,
+                    v1.radius + (v2.radius - v1.radius) * t_mid,
+                    5.0,
+                    v1.energy + (v2.energy - v1.energy) * t_mid,
+                ],
+                glow_color: lerp4(v1.glow_color, v2.glow_color, t_mid),
+            });
+        }
     }
 }
 
@@ -6103,5 +6318,54 @@ mod tests {
         assert!((pos_l[0].center_x - 50.0).abs() < 1e-4);
         assert!((pos_c[0].center_x - 150.0).abs() < 1e-4);
         assert!((pos_r[0].center_x - 250.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bar_shape_curve_maps_to_shader_id_5_and_emits_smooth_connected_segments() {
+        use super::{bar_shape_to_f32, emit_curve_instances, BarShape, CurveVertex};
+
+        assert!((bar_shape_to_f32(BarShape::Curve) - 5.0).abs() < 1e-6);
+
+        let pts = vec![
+            CurveVertex {
+                pos: [-0.6, 0.0],
+                color: [1.0, 0.0, 0.0, 1.0],
+                glow_color: [0.0; 4],
+                radius: 0.008,
+                energy: 0.2,
+            },
+            CurveVertex {
+                pos: [0.0, -0.4],
+                color: [0.0, 1.0, 0.0, 1.0],
+                glow_color: [0.0; 4],
+                radius: 0.008,
+                energy: 0.8,
+            },
+            CurveVertex {
+                pos: [0.6, 0.0],
+                color: [0.0, 0.0, 1.0, 1.0],
+                glow_color: [0.0; 4],
+                radius: 0.008,
+                energy: 0.4,
+            },
+        ];
+
+        let mut open_out = Vec::new();
+        emit_curve_instances(&pts, false, &mut open_out);
+        assert_eq!(open_out.len(), 8);
+        assert!(open_out.iter().all(|inst| (inst.params[2] - 5.0).abs() < 1e-6));
+        for pair in open_out.windows(2) {
+            assert!((pair[0].seg_b[0] - pair[1].seg_a[0]).abs() < 1e-5);
+            assert!((pair[0].seg_b[1] - pair[1].seg_a[1]).abs() < 1e-5);
+            assert!((pair[0].tip_color[0] - pair[1].color[0]).abs() < 1e-5);
+        }
+
+        let mut closed_out = Vec::new();
+        emit_curve_instances(&pts, true, &mut closed_out);
+        assert_eq!(closed_out.len(), 12);
+        let first = closed_out.first().unwrap();
+        let last = closed_out.last().unwrap();
+        assert!((last.seg_b[0] - first.seg_a[0]).abs() < 1e-5);
+        assert!((last.seg_b[1] - first.seg_a[1]).abs() < 1e-5);
     }
 }
