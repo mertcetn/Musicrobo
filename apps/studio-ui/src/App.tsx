@@ -1691,9 +1691,9 @@ export const App: React.FC = () => {
                       </label>
 
                       <div className="flex-control-stack">
-                        <div className="offset-bar">
+                        <div className="offset-bar stacked">
                           <span>Bar shape</span>
-                          <div className="segmented">
+                          <div className="segmented segmented-grid">
                             {BAR_SHAPE_OPTIONS.map((opt) => (
                               <button
                                 key={opt.value}

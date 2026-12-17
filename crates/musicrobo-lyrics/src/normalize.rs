@@ -35,8 +35,20 @@ pub fn normalize_track_query(
 
     let split = split_artist_title(&title);
     let mut alt_split = None;
+    let mut artist_aliases = Vec::new();
 
-    if artist.is_empty() || is_channel_name(&artist) {
+    if let Some((by_artist, by_title)) = extract_title_by_artist(&title) {
+        if artist.is_empty() || is_channel_name(&artist) || title.contains('|') {
+            if !artist.is_empty() && !is_channel_name(&artist) {
+                alt_split = Some((artist, title));
+            }
+            artist = by_artist;
+            title = by_title;
+        } else {
+            collect_artist_aliases(&by_artist, &mut artist_aliases);
+            alt_split = Some((by_artist, by_title));
+        }
+    } else if artist.is_empty() || is_channel_name(&artist) {
         if let Some((left, right)) = split {
             if !artist.is_empty() {
                 alt_split = Some((artist, title));
@@ -48,7 +60,6 @@ pub fn normalize_track_query(
         alt_split = Some((left, right));
     }
 
-    let mut artist_aliases = Vec::new();
     collect_artist_aliases(&artist, &mut artist_aliases);
     collect_artist_aliases(raw_artist, &mut artist_aliases);
     if let Some((Some(ref quote_prefix), _)) = quoted_parts {
@@ -179,9 +190,77 @@ fn is_channel_name(artist: &str) -> bool {
         "aniplex",
         "crunchyroll",
         "sony",
+        "netflix",
+        "disney",
+        "kadokawa",
+        "toho",
+        "riot games",
+        "warner",
+        "universal",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+fn rfind_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    for i in (0..=hb.len() - nb.len()).rev() {
+        if haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + nb.len())
+            && hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn strip_theme_prefix(left: &str) -> &str {
+    for sep in [" — ", " – ", " - ", ": "] {
+        if let Some(idx) = left.rfind(sep) {
+            let prefix = &left[..idx];
+            let suffix = left[idx + sep.len()..].trim();
+            if suffix.is_empty() {
+                continue;
+            }
+            let has_theme_kw = prefix
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|tok| {
+                    matches!(
+                        tok,
+                        "theme" | "opening" | "ending" | "ost" | "soundtrack" | "op" | "ed"
+                    )
+                });
+            if has_theme_kw {
+                return suffix;
+            }
+        }
+    }
+    left.trim()
+}
+
+fn extract_title_by_artist(cleaned_title: &str) -> Option<(String, String)> {
+    for raw_seg in cleaned_title.split('|') {
+        let seg = raw_seg.trim();
+        let Some(by_idx) = rfind_ascii_ci(seg, " by ") else {
+            continue;
+        };
+        let left_raw = seg[..by_idx].trim();
+        let right = seg[by_idx + 4..].trim();
+        if left_raw.is_empty() || right.is_empty() || is_channel_name(right) {
+            continue;
+        }
+        let left = strip_theme_prefix(left_raw);
+        if !left.is_empty() {
+            return Some((right.to_string(), left.to_string()));
+        }
+    }
+    None
 }
 
 fn extract_cjk_quoted_parts(raw: &str) -> Option<(Option<String>, String)> {
@@ -390,5 +469,20 @@ mod tests {
         assert_eq!(q.artist, "Barış Manço");
         assert_eq!(q.title, "Gülpembe");
         assert!(q.alt_split.is_some());
+    }
+
+    #[test]
+    fn extracts_pipe_and_title_by_artist_from_ost_youtube_titles() {
+        let title = "Cyberpunk: Edgerunners — Ending Theme | Let You Down by Dawid Podsiadło | Netflix";
+        for raw_artist in ["Netflix", "Netflix Anime", "RandomChannel"] {
+            let q = normalize_track_query(raw_artist, title, "", 221_000);
+            assert_eq!(q.artist, "Dawid Podsiadło", "raw_artist={raw_artist}");
+            assert_eq!(q.title, "Let You Down", "raw_artist={raw_artist}");
+        }
+
+        // Ensure Turkish capital dotted İ before " by " does not break UTF-8 slicing.
+        let q_tr = normalize_track_query("Netflix", "İyi Bir Şarkı by Sanatçı", "", 180_000);
+        assert_eq!(q_tr.artist, "Sanatçı");
+        assert_eq!(q_tr.title, "İyi Bir Şarkı");
     }
 }

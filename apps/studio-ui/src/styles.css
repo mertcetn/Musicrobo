@@ -511,11 +511,18 @@ textarea {
 /* Segmented Controls */
 .segmented {
   display: inline-flex;
+  max-width: 100%;
   background: var(--bg-well);
   border: 1px solid var(--hairline);
   border-radius: 8px;
   padding: 2px;
   gap: 2px;
+}
+
+.segmented.segmented-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
 }
 
 .segmented button {
@@ -533,6 +540,14 @@ textarea {
   transition:
     background-color 140ms var(--ease),
     color 140ms var(--ease);
+}
+
+.segmented.segmented-grid button {
+  padding: 0 8px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .segmented button:hover {
@@ -1095,11 +1110,23 @@ input[type='range']:active::-webkit-slider-thumb {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   min-height: 36px;
   font-size: 13px;
   line-height: 20px;
   color: var(--text-primary);
+}
+
+.offset-bar > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.offset-bar.stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
 }
 
 .offset-buttons {
@@ -1271,6 +1298,7 @@ input[type='range']:active::-webkit-slider-thumb {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  min-width: 0;
 }
 
 .flex-control-stack {

@@ -4261,8 +4261,8 @@ impl VisualizerSceneRenderer {
                 continue;
             }
             let clamped_count = sub_count.min(sample_set.samples.len() - sub_start);
-            let mut primary_run: Vec<CurveVertex> = Vec::new();
-            let mut mirror_run: Vec<CurveVertex> = Vec::new();
+            let mut primary_run: Vec<CurveSample> = Vec::new();
+            let mut mirror_run: Vec<CurveSample> = Vec::new();
             let mut all_primary_curve = true;
             let mut all_mirror_curve = true;
 
@@ -4363,8 +4363,10 @@ impl VisualizerSceneRenderer {
                     let curve_r = (base_radius * 0.72 * resolved.eff_bar_width).clamp(0.0025, 0.055);
                     match dir {
                         BarDirection::Outward => {
-                            primary_run.push(CurveVertex {
-                                pos: [anchor[0] + normal[0] * base_len, anchor[1] + normal[1] * base_len],
+                            primary_run.push(CurveSample {
+                                anchor,
+                                normal,
+                                disp: base_len,
                                 color: pt_col,
                                 glow_color: resolved.glow_color,
                                 radius: curve_r,
@@ -4377,8 +4379,10 @@ impl VisualizerSceneRenderer {
                             all_mirror_curve = false;
                         }
                         BarDirection::Inward => {
-                            primary_run.push(CurveVertex {
-                                pos: [anchor[0] - normal[0] * base_len, anchor[1] - normal[1] * base_len],
+                            primary_run.push(CurveSample {
+                                anchor,
+                                normal,
+                                disp: -base_len,
                                 color: pt_col,
                                 glow_color: resolved.glow_color,
                                 radius: curve_r,
@@ -4393,15 +4397,19 @@ impl VisualizerSceneRenderer {
                         BarDirection::Mirror => {
                             let front = base_len * 0.75;
                             let back = base_len * 0.45;
-                            primary_run.push(CurveVertex {
-                                pos: [anchor[0] + normal[0] * front, anchor[1] + normal[1] * front],
+                            primary_run.push(CurveSample {
+                                anchor,
+                                normal,
+                                disp: front,
                                 color: pt_col,
                                 glow_color: resolved.glow_color,
                                 radius: curve_r,
                                 energy,
                             });
-                            mirror_run.push(CurveVertex {
-                                pos: [anchor[0] - normal[0] * back, anchor[1] - normal[1] * back],
+                            mirror_run.push(CurveSample {
+                                anchor,
+                                normal,
+                                disp: -back,
                                 color: pt_col,
                                 glow_color: resolved.glow_color,
                                 radius: curve_r,
@@ -5750,33 +5758,14 @@ fn bar_shape_to_f32(shape: BarShape) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CurveVertex {
-    pos: [f32; 2],
+struct CurveSample {
+    anchor: [f32; 2],
+    normal: [f32; 2],
+    disp: f32,
     color: [f32; 4],
     glow_color: [f32; 4],
     radius: f32,
     energy: f32,
-}
-
-fn catmull_rom_2d(
-    p0: [f32; 2],
-    p1: [f32; 2],
-    p2: [f32; 2],
-    p3: [f32; 2],
-    t: f32,
-) -> [f32; 2] {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let eval = |v0: f32, v1: f32, v2: f32, v3: f32| -> f32 {
-        0.5 * ((2.0 * v1)
-            + (-v0 + v2) * t
-            + (2.0 * v0 - 5.0 * v1 + 4.0 * v2 - v3) * t2
-            + (-v0 + 3.0 * v1 - 3.0 * v2 + v3) * t3)
-    };
-    [
-        eval(p0[0], p1[0], p2[0], p3[0]),
-        eval(p0[1], p1[1], p2[1], p3[1]),
-    ]
 }
 
 fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
@@ -5788,16 +5777,113 @@ fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
-fn emit_curve_instances(pts: &[CurveVertex], closed: bool, out: &mut Vec<ShapeInstance>) {
+/// Applies 2 passes of a 3-tap Gaussian/binomial kernel (`[0.20, 0.60, 0.20]`)
+/// so isolated frequency spikes relax into smooth symmetric bell curves.
+fn smooth_curve_displacements(raw: &[f32], closed: bool) -> Vec<f32> {
+    let n = raw.len();
+    if n < 3 {
+        return raw.to_vec();
+    }
+    let mut cur = raw.to_vec();
+    let mut next_buf = vec![0.0; n];
+    for _ in 0..2 {
+        for i in 0..n {
+            let prev = if closed {
+                cur[(i + n - 1) % n]
+            } else {
+                cur[i.saturating_sub(1)]
+            };
+            let mid = cur[i];
+            let next = if closed {
+                cur[(i + 1) % n]
+            } else {
+                cur[(i + 1).min(n - 1)]
+            };
+            next_buf[i] = 0.20 * prev + 0.60 * mid + 0.20 * next;
+        }
+        std::mem::swap(&mut cur, &mut next_buf);
+    }
+    cur
+}
+
+/// Computes Fritsch-Carlson monotone cubic Hermite tangents along scalar displacements.
+/// Guarantees zero overshoot past peaks and zero undershoot past local valleys.
+fn compute_monotone_tangents(y: &[f32], closed: bool) -> Vec<f32> {
+    let n = y.len();
+    if n < 2 {
+        return vec![0.0; n];
+    }
+    if closed && n >= 3 {
+        let diffs: Vec<f32> = (0..n).map(|i| y[(i + 1) % n] - y[i]).collect();
+        return (0..n)
+            .map(|i| {
+                let d0 = diffs[(i + n - 1) % n];
+                let d1 = diffs[i];
+                if d0 * d1 <= 0.0 || d0.abs() < 1e-7 || d1.abs() < 1e-7 {
+                    0.0
+                } else {
+                    (2.0 * d0 * d1) / (d0 + d1)
+                }
+            })
+            .collect();
+    }
+
+    let diffs: Vec<f32> = (0..(n - 1)).map(|i| y[i + 1] - y[i]).collect();
+    let mut tangents = vec![0.0; n];
+    tangents[0] = diffs[0];
+    tangents[n - 1] = diffs[n - 2];
+    for i in 1..(n - 1) {
+        let d0 = diffs[i - 1];
+        let d1 = diffs[i];
+        tangents[i] = if d0 * d1 <= 0.0 || d0.abs() < 1e-7 || d1.abs() < 1e-7 {
+            0.0
+        } else {
+            (2.0 * d0 * d1) / (d0 + d1)
+        };
+    }
+    tangents
+}
+
+fn hermite_eval(y0: f32, m0: f32, y1: f32, m1: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1
+}
+
+fn eval_curve_point(a: &CurveSample, b: &CurveSample, d_t: f32, t: f32) -> [f32; 2] {
+    let ax = a.anchor[0] + (b.anchor[0] - a.anchor[0]) * t;
+    let ay = a.anchor[1] + (b.anchor[1] - a.anchor[1]) * t;
+    let mut nx = a.normal[0] + (b.normal[0] - a.normal[0]) * t;
+    let mut ny = a.normal[1] + (b.normal[1] - a.normal[1]) * t;
+    let len = nx.hypot(ny);
+    if len > 1e-4 {
+        nx /= len;
+        ny /= len;
+    } else {
+        nx = a.normal[0];
+        ny = a.normal[1];
+    }
+    [ax + nx * d_t, ay + ny * d_t]
+}
+
+fn emit_curve_instances(pts: &[CurveSample], closed: bool, out: &mut Vec<ShapeInstance>) {
     let n = pts.len();
     if n == 0 {
         return;
     }
     if n == 1 {
         let p = pts[0];
+        let pos = [
+            p.anchor[0] + p.normal[0] * p.disp,
+            p.anchor[1] + p.normal[1] * p.disp,
+        ];
         out.push(ShapeInstance {
-            seg_a: p.pos,
-            seg_b: p.pos,
+            seg_a: pos,
+            seg_b: pos,
             color: p.color,
             tip_color: p.color,
             params: [0.0, p.radius, 5.0, p.energy],
@@ -5806,35 +5892,27 @@ fn emit_curve_instances(pts: &[CurveVertex], closed: bool, out: &mut Vec<ShapeIn
         return;
     }
 
-    const SUBDIVS: usize = 4;
+    const SUBDIVS: usize = 5;
     let is_closed = closed && n >= 3;
     let span_count = if is_closed { n } else { n - 1 };
+    let raw_disp: Vec<f32> = pts.iter().map(|p| p.disp).collect();
+    let smoothed = smooth_curve_displacements(&raw_disp, is_closed);
+    let tangents = compute_monotone_tangents(&smoothed, is_closed);
 
     for i in 0..span_count {
-        let i0 = if is_closed {
-            (i + n - 1) % n
-        } else {
-            i.saturating_sub(1)
-        };
         let i1 = i;
         let i2 = if is_closed { (i + 1) % n } else { i + 1 };
-        let i3 = if is_closed {
-            (i + 2) % n
-        } else {
-            (i + 2).min(n - 1)
-        };
-
-        let v0 = pts[i0];
         let v1 = pts[i1];
         let v2 = pts[i2];
-        let v3 = pts[i3];
 
         for s in 0..SUBDIVS {
             let t0 = s as f32 / SUBDIVS as f32;
             let t1 = (s + 1) as f32 / SUBDIVS as f32;
             let t_mid = (t0 + t1) * 0.5;
-            let seg_a = catmull_rom_2d(v0.pos, v1.pos, v2.pos, v3.pos, t0);
-            let seg_b = catmull_rom_2d(v0.pos, v1.pos, v2.pos, v3.pos, t1);
+            let d0 = hermite_eval(smoothed[i1], tangents[i1], smoothed[i2], tangents[i2], t0);
+            let d1 = hermite_eval(smoothed[i1], tangents[i1], smoothed[i2], tangents[i2], t1);
+            let seg_a = eval_curve_point(&v1, &v2, d0, t0);
+            let seg_b = eval_curve_point(&v1, &v2, d1, t1);
 
             out.push(ShapeInstance {
                 seg_a,
@@ -6321,39 +6399,76 @@ mod tests {
     }
 
     #[test]
-    fn bar_shape_curve_maps_to_shader_id_5_and_emits_smooth_connected_segments() {
-        use super::{bar_shape_to_f32, emit_curve_instances, BarShape, CurveVertex};
+    fn bar_shape_curve_maps_to_shader_id_5_and_emits_smooth_monotone_bell_curve() {
+        use super::{
+            bar_shape_to_f32, emit_curve_instances, smooth_curve_displacements, BarShape,
+            CurveSample,
+        };
 
         assert!((bar_shape_to_f32(BarShape::Curve) - 5.0).abs() < 1e-6);
 
         let pts = vec![
-            CurveVertex {
-                pos: [-0.6, 0.0],
+            CurveSample {
+                anchor: [-0.8, 0.0],
+                normal: [0.0, -1.0],
+                disp: 0.0,
                 color: [1.0, 0.0, 0.0, 1.0],
                 glow_color: [0.0; 4],
                 radius: 0.008,
-                energy: 0.2,
+                energy: 0.0,
             },
-            CurveVertex {
-                pos: [0.0, -0.4],
+            CurveSample {
+                anchor: [-0.4, 0.0],
+                normal: [0.0, -1.0],
+                disp: 0.0,
+                color: [1.0, 0.5, 0.0, 1.0],
+                glow_color: [0.0; 4],
+                radius: 0.008,
+                energy: 0.1,
+            },
+            CurveSample {
+                anchor: [0.0, 0.0],
+                normal: [0.0, -1.0],
+                disp: 0.5,
                 color: [0.0, 1.0, 0.0, 1.0],
                 glow_color: [0.0; 4],
                 radius: 0.008,
-                energy: 0.8,
+                energy: 0.9,
             },
-            CurveVertex {
-                pos: [0.6, 0.0],
+            CurveSample {
+                anchor: [0.4, 0.0],
+                normal: [0.0, -1.0],
+                disp: 0.0,
+                color: [0.0, 0.5, 1.0, 1.0],
+                glow_color: [0.0; 4],
+                radius: 0.008,
+                energy: 0.1,
+            },
+            CurveSample {
+                anchor: [0.8, 0.0],
+                normal: [0.0, -1.0],
+                disp: 0.0,
                 color: [0.0, 0.0, 1.0, 1.0],
                 glow_color: [0.0; 4],
                 radius: 0.008,
-                energy: 0.4,
+                energy: 0.0,
             },
         ];
 
         let mut open_out = Vec::new();
         emit_curve_instances(&pts, false, &mut open_out);
-        assert_eq!(open_out.len(), 8);
+        assert_eq!(open_out.len(), 4 * 5);
         assert!(open_out.iter().all(|inst| (inst.params[2] - 5.0).abs() < 1e-6));
+
+        let smoothed = smooth_curve_displacements(&[0.0, 0.0, 0.5, 0.0, 0.0], false);
+        let max_disp = smoothed.iter().copied().fold(0.0f32, f32::max);
+        for seg in &open_out {
+            // Monotonic x progression (no sideways S-loops).
+            assert!(seg.seg_b[0] > seg.seg_a[0]);
+            // Zero undershoot below baseline y=0 (normal is [0, -1]) and zero overshoot past smoothed peak.
+            assert!(seg.seg_a[1] <= 1e-5 && seg.seg_b[1] <= 1e-5);
+            assert!(seg.seg_a[1] >= -max_disp - 1e-5 && seg.seg_b[1] >= -max_disp - 1e-5);
+        }
         for pair in open_out.windows(2) {
             assert!((pair[0].seg_b[0] - pair[1].seg_a[0]).abs() < 1e-5);
             assert!((pair[0].seg_b[1] - pair[1].seg_a[1]).abs() < 1e-5);
@@ -6361,8 +6476,8 @@ mod tests {
         }
 
         let mut closed_out = Vec::new();
-        emit_curve_instances(&pts, true, &mut closed_out);
-        assert_eq!(closed_out.len(), 12);
+        emit_curve_instances(&pts[..3], true, &mut closed_out);
+        assert_eq!(closed_out.len(), 3 * 5);
         let first = closed_out.first().unwrap();
         let last = closed_out.last().unwrap();
         assert!((last.seg_b[0] - first.seg_a[0]).abs() < 1e-5);
