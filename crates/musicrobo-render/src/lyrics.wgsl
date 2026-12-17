@@ -166,24 +166,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let half_border = select(0.0, min(border_w * 0.5, max_half), border_w > 0.05);
 
         var sh_cov = 0.0;
-        if blur_px <= 0.5 {
-            sh_cov = sample_shadow_cov(in.uv, in.uv_bounds, px_range, half_border, tap_soft, is_hollow);
+        let single_limit = max(half_px_range * 0.65, 1.5);
+        if blur_px <= single_limit {
+            let single_soft = clamp(0.65 + blur_px * 0.85, 0.65, max(half_px_range - 0.35, 0.65));
+            sh_cov = sample_shadow_cov(in.uv, in.uv_bounds, px_range, half_border, single_soft, is_hollow);
         } else {
-            let golden_angle = 2.39996323;
+            // Precomputed 8-tap Vogel disk (dx, dy, Gaussian weight) without per-pixel trig.
+            var taps = array<vec3<f32>, 8>(
+                vec3<f32>(0.2500, 0.0000, 0.8290),
+                vec3<f32>(-0.3193, 0.2925, 0.5698),
+                vec3<f32>(0.0489, -0.5569, 0.3916),
+                vec3<f32>(0.4024, 0.5249, 0.2691),
+                vec3<f32>(-0.7385, -0.1306, 0.1850),
+                vec3<f32>(0.6996, -0.4450, 0.1271),
+                vec3<f32>(-0.2340, 0.8705, 0.0874),
+                vec3<f32>(-0.4463, -0.8593, 0.0601),
+            );
             let spread = blur_px * 1.15;
             var sum_cov = 0.0;
             var sum_w = 0.0;
-            for (var i = 0; i < 16; i = i + 1) {
-                let fi = f32(i);
-                let t = (fi + 0.5) / 16.0;
-                let r = sqrt(t) * spread;
-                let theta = fi * golden_angle;
-                let d_px = vec2<f32>(cos(theta), sin(theta)) * r;
+            for (var i = 0; i < 8; i = i + 1) {
+                let tap = taps[i];
+                let d_px = tap.xy * spread;
                 let tap_uv = in.uv + duv_dx * d_px.x + duv_dy * d_px.y;
                 let cov = sample_shadow_cov(tap_uv, in.uv_bounds, px_range, half_border, tap_soft, is_hollow);
-                let w = exp(-3.0 * t);
-                sum_cov += cov * w;
-                sum_w += w;
+                sum_cov += cov * tap.z;
+                sum_w += tap.z;
             }
             sh_cov = sum_cov / max(sum_w, 1e-4);
         }

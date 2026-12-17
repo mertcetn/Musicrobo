@@ -114,13 +114,32 @@ fn vs_main(
     let axis = select(vec2<f32>(1.0, 0.0), delta / seg_len, seg_len > 1e-5);
     let perp = vec2<f32>(-axis.y, axis.x);
 
-    let glow_pad = select(
-        0.0,
-        0.04 + min(inst.glow_color.a, 3.0) * 0.02,
-        kind < 0.5 && inst.glow_color.a > 0.01
-    );
-    let pad = max(inst.params.y * 4.2, 0.06 + glow_pad);
-    let local_p = a + axis * (q.x * (seg_len + 2.0 * pad) - pad) + perp * (q.y * pad);
+    var axis_pad = 0.015;
+    var perp_pad = 0.015;
+    if kind > 0.5 {
+        let thick = clamp(inst.params.y, 0.25, 4.0);
+        let core_p = 0.055 * thick + 0.008;
+        let has_aura = u.glow_intensity > 0.01 && inst.tip_color.a > 0.01;
+        let aura_p = select(0.0, 0.16 * sqrt(thick) + 0.008, has_aura);
+        perp_pad = min(max(core_p, aura_p), 0.35);
+        axis_pad = min(perp_pad, 0.08 * thick + 0.015);
+    } else {
+        let bar_r = clamp(inst.params.y, 0.002, 0.06);
+        let bar_shape = i32(round(inst.params.z));
+        var core_p = bar_r + 0.008;
+        if bar_shape == 4 {
+            core_p = bar_r * 2.1 + 0.010;
+        } else if bar_shape == 2 {
+            core_p = bar_r * 1.65 + 0.008;
+        } else if bar_shape == 3 {
+            core_p = bar_r * 1.45 + 0.008;
+        }
+        let has_glow = inst.glow_color.a > 0.01;
+        let glow_p = select(0.0, 0.075 + min(inst.glow_color.a, 3.0) * 0.025, has_glow);
+        perp_pad = core_p + glow_p;
+        axis_pad = select(perp_pad, bar_r * 1.35 + 0.012 + select(0.0, 0.018, has_glow), bar_shape == 5);
+    }
+    let local_p = a + axis * (q.x * (seg_len + 2.0 * axis_pad) - axis_pad) + perp * (q.y * perp_pad);
     let pixel = u.widget_center + local_p * scale;
     let ndc = vec2<f32>(
         (pixel.x / max(u.screen_size.x, 1.0)) * 2.0 - 1.0,
@@ -190,11 +209,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Neon contour polyline segment with configurable thickness.
         let thick = clamp(in.params.y, 0.25, 4.0);
         let line_alpha = exp(-d_seg * (115.0 / thick)) * (0.45 + u.rms * 0.45) * in.color.a;
-        let aura_alpha = exp(-d_seg * (24.0 / sqrt(thick)))
-            * (0.045 + u.rms * 0.12)
-            * u.glow_intensity
-            * in.tip_color.a
-            * in.color.a;
+        var aura_alpha = 0.0;
+        if u.glow_intensity > 0.01 && in.tip_color.a > 0.01 {
+            aura_alpha = exp(-d_seg * (24.0 / sqrt(thick)))
+                * (0.045 + u.rms * 0.12)
+                * u.glow_intensity
+                * in.tip_color.a
+                * in.color.a;
+        }
         let a = clamp(line_alpha + aura_alpha * (1.0 - line_alpha), 0.0, 1.0);
         let premul_rgb = in.color.rgb * line_alpha + in.tip_color.rgb * aura_alpha * (1.0 - line_alpha);
         return vec4<f32>(min(premul_rgb, vec3<f32>(a)), a);
@@ -261,19 +283,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         mix(in.color.rgb, in.tip_color.rgb, h),
         bar_shape == 5
     );
-    let seg_len = sqrt(ba_dot);
-    let proj = dot(pa, ba) / max(seg_len, 1e-6);
-    let glow_along = max(-proj, proj - seg_len);
-    let curve_glow_mask = (1.0 - smoothstep(0.0, bar_radius * 1.2 + 0.008, glow_along)) * 0.65;
-    let bar_glow = select(
-        0.0,
-        exp(-glow_dist * 28.0)
+    var bar_glow = 0.0;
+    if in.glow_color.a > 0.001 {
+        var curve_glow_mask = 1.0;
+        if bar_shape == 5 {
+            let seg_len = sqrt(ba_dot);
+            let proj = dot(pa, ba) / max(seg_len, 1e-6);
+            let glow_along = max(-proj, proj - seg_len);
+            curve_glow_mask = (1.0 - smoothstep(0.0, bar_radius * 1.2 + 0.008, glow_along)) * 0.65;
+        }
+        bar_glow = exp(-glow_dist * 28.0)
             * (0.14 + energy * 0.28)
             * in.glow_color.a
             * in.color.a
-            * select(1.0, curve_glow_mask, bar_shape == 5),
-        in.glow_color.a > 0.001
-    );
+            * curve_glow_mask;
+    }
 
     let glow_a = clamp(bar_glow, 0.0, 1.0) * (1.0 - bar_alpha);
     let out_alpha = clamp(bar_alpha + glow_a, 0.0, 1.0);

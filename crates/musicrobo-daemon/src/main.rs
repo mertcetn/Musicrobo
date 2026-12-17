@@ -661,7 +661,7 @@ impl DaemonApp {
         );
 
         let rect_changed = self.last_backdrop_rect != Some(card_rect);
-        if !rect_changed && self.last_backdrop_refresh.elapsed() < Duration::from_millis(500) {
+        if !rect_changed && self.last_backdrop_refresh.elapsed() < Duration::from_millis(1500) {
             return;
         }
         self.last_backdrop_rect = Some(card_rect);

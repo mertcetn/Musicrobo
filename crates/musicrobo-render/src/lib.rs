@@ -5870,6 +5870,16 @@ fn eval_curve_point(a: &CurveSample, b: &CurveSample, d_t: f32, t: f32) -> [f32;
     [ax + nx * d_t, ay + ny * d_t]
 }
 
+fn curve_subdivs_for_count(n: usize) -> usize {
+    if n > 80 {
+        2
+    } else if n > 40 {
+        3
+    } else {
+        4
+    }
+}
+
 fn emit_curve_instances(pts: &[CurveSample], closed: bool, out: &mut Vec<ShapeInstance>) {
     let n = pts.len();
     if n == 0 {
@@ -5892,7 +5902,7 @@ fn emit_curve_instances(pts: &[CurveSample], closed: bool, out: &mut Vec<ShapeIn
         return;
     }
 
-    const SUBDIVS: usize = 5;
+    let subdivs = curve_subdivs_for_count(n);
     let is_closed = closed && n >= 3;
     let span_count = if is_closed { n } else { n - 1 };
     let raw_disp: Vec<f32> = pts.iter().map(|p| p.disp).collect();
@@ -5905,9 +5915,9 @@ fn emit_curve_instances(pts: &[CurveSample], closed: bool, out: &mut Vec<ShapeIn
         let v1 = pts[i1];
         let v2 = pts[i2];
 
-        for s in 0..SUBDIVS {
-            let t0 = s as f32 / SUBDIVS as f32;
-            let t1 = (s + 1) as f32 / SUBDIVS as f32;
+        for s in 0..subdivs {
+            let t0 = s as f32 / subdivs as f32;
+            let t1 = (s + 1) as f32 / subdivs as f32;
             let t_mid = (t0 + t1) * 0.5;
             let d0 = hermite_eval(smoothed[i1], tangents[i1], smoothed[i2], tangents[i2], t0);
             let d1 = hermite_eval(smoothed[i1], tangents[i1], smoothed[i2], tangents[i2], t1);
@@ -6401,11 +6411,14 @@ mod tests {
     #[test]
     fn bar_shape_curve_maps_to_shader_id_5_and_emits_smooth_monotone_bell_curve() {
         use super::{
-            bar_shape_to_f32, emit_curve_instances, smooth_curve_displacements, BarShape,
-            CurveSample,
+            bar_shape_to_f32, curve_subdivs_for_count, emit_curve_instances,
+            smooth_curve_displacements, BarShape, CurveSample,
         };
 
         assert!((bar_shape_to_f32(BarShape::Curve) - 5.0).abs() < 1e-6);
+        assert_eq!(curve_subdivs_for_count(100), 2);
+        assert_eq!(curve_subdivs_for_count(64), 3);
+        assert_eq!(curve_subdivs_for_count(24), 4);
 
         let pts = vec![
             CurveSample {
@@ -6457,7 +6470,7 @@ mod tests {
 
         let mut open_out = Vec::new();
         emit_curve_instances(&pts, false, &mut open_out);
-        assert_eq!(open_out.len(), 4 * 5);
+        assert_eq!(open_out.len(), 4 * 4);
         assert!(open_out.iter().all(|inst| (inst.params[2] - 5.0).abs() < 1e-6));
 
         let smoothed = smooth_curve_displacements(&[0.0, 0.0, 0.5, 0.0, 0.0], false);
@@ -6477,7 +6490,7 @@ mod tests {
 
         let mut closed_out = Vec::new();
         emit_curve_instances(&pts[..3], true, &mut closed_out);
-        assert_eq!(closed_out.len(), 3 * 5);
+        assert_eq!(closed_out.len(), 3 * 4);
         let first = closed_out.first().unwrap();
         let last = closed_out.last().unwrap();
         assert!((last.seg_b[0] - first.seg_a[0]).abs() < 1e-5);
