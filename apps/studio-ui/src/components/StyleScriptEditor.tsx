@@ -294,11 +294,11 @@ export const StyleScriptEditor: React.FC<StyleScriptEditorProps> = ({
                   <span className="guide-subtitle">Visualizer bar properties</span>
                   <ul>
                     <li><code>color</code>: base bar color (def <code>album_primary</code>)</li>
-                    <li><code>tip-color</code>: bar tip color (def <code>album_secondary</code>)</li>
+                    <li><code>tip-color</code>: bar tip gradient color (def matches <code>color</code> when set, else <code>album_secondary</code>)</li>
                     <li><code>height</code> / <code>scale</code>: height multiplier <code>0.05..4.0</code> (def <code>1.0</code>)</li>
-                    <li><code>width</code>: thickness multiplier <code>0.2..4.0</code> (def <code>1.0</code>)</li>
+                    <li><code>width</code>: overrides Studio <code>Bar Width</code> (<code>0.2..4.0</code>)</li>
                     <li><code>transparency</code> / <code>opacity</code>: <code>0.0..1.0</code> (def <code>0</code> / <code>1</code>)</li>
-                    <li><code>glow</code>: intensity multiplier <code>0.0..3.0</code> (def <code>1.0</code>)</li>
+                    <li><code>glow</code> / <code>glow-color</code>: outer glow intensity <code>0.0..3.0</code> (def <code>0</code> in script, <code>1</code> when <code>glow-color</code> set) / RGB color</li>
                     <li><code>shape</code>: <code>capsule</code> | <code>sharp</code> | <code>dots</code> | <code>needle</code> | <code>ribbon</code></li>
                     <li><code>direction</code>: <code>outward</code> | <code>inward</code> | <code>mirror</code></li>
                   </ul>

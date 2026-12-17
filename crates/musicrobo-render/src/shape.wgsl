@@ -31,6 +31,7 @@ struct VsIn {
     @location(3) tip_color: vec4<f32>,
     // params: x=kind(0=bar,1=contour,2=center_art,3=svg_artwork), y=half_width/thickness, z=bar_shape, w=energy
     @location(4) params: vec4<f32>,
+    @location(5) glow_color: vec4<f32>,
 };
 
 struct VsOut {
@@ -41,6 +42,7 @@ struct VsOut {
     @location(3) color: vec4<f32>,
     @location(4) tip_color: vec4<f32>,
     @location(5) params: vec4<f32>,
+    @location(6) glow_color: vec4<f32>,
 };
 
 @vertex
@@ -64,6 +66,7 @@ fn vs_main(
     out.color = inst.color;
     out.tip_color = inst.tip_color;
     out.params = inst.params;
+    out.glow_color = inst.glow_color;
 
     if kind > 2.5 {
         let extent = max(inst.seg_a.x, 0.5);
@@ -111,7 +114,12 @@ fn vs_main(
     let axis = select(vec2<f32>(1.0, 0.0), delta / seg_len, seg_len > 1e-5);
     let perp = vec2<f32>(-axis.y, axis.x);
 
-    let pad = max(inst.params.y * 4.2, 0.06);
+    let glow_pad = select(
+        0.0,
+        0.04 + min(inst.glow_color.a, 3.0) * 0.02,
+        kind < 0.5 && inst.glow_color.a > 0.01
+    );
+    let pad = max(inst.params.y * 4.2, 0.06 + glow_pad);
     let local_p = a + axis * (q.x * (seg_len + 2.0 * pad) - pad) + perp * (q.y * pad);
     let pixel = u.widget_center + local_p * scale;
     let ndc = vec2<f32>(
@@ -249,14 +257,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         in.tip_color.rgb,
         clamp(energy * 0.72 + h * 0.35, 0.0, 1.0)
     );
-    let bar_glow = exp(-glow_dist * 32.0)
-        * (0.05 + energy * 0.22)
-        * u.glow_intensity
-        * in.tip_color.a
-        * in.color.a;
+    let bar_glow = select(
+        0.0,
+        exp(-glow_dist * 28.0) * (0.14 + energy * 0.28) * in.glow_color.a * in.color.a,
+        in.glow_color.a > 0.001
+    );
 
     let glow_a = clamp(bar_glow, 0.0, 1.0) * (1.0 - bar_alpha);
     let out_alpha = clamp(bar_alpha + glow_a, 0.0, 1.0);
-    let premul_rgb = bar_color * bar_alpha + in.tip_color.rgb * glow_a;
+    let premul_rgb = bar_color * bar_alpha + in.glow_color.rgb * glow_a;
     return vec4<f32>(premul_rgb, out_alpha);
 }

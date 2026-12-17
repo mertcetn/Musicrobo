@@ -70,6 +70,7 @@ struct ShapeInstance {
     color: [f32; 4],
     tip_color: [f32; 4],
     params: [f32; 4],
+    glow_color: [f32; 4],
 }
 
 impl ShapeInstance {
@@ -101,6 +102,11 @@ impl ShapeInstance {
                 wgpu::VertexAttribute {
                     offset: 48,
                     shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 5,
                     format: wgpu::VertexFormat::Float32x4,
                 },
             ],
@@ -4125,6 +4131,7 @@ impl VisualizerSceneRenderer {
                 color: [p_col[0], p_col[1], p_col[2], 1.0],
                 tip_color: [1.0; 4],
                 params: [3.0, 0.0, 0.0, 0.0],
+                glow_color: [0.0; 4],
             });
         }
 
@@ -4139,6 +4146,7 @@ impl VisualizerSceneRenderer {
                     color: [c[0], c[1], c[2], 1.0],
                     tip_color: [s_col[0], s_col[1], s_col[2], 1.0],
                     params: [1.0, contour_thick, 0.0, 0.0],
+                    glow_color: [0.0; 4],
                 });
             }
         }
@@ -4150,8 +4158,7 @@ impl VisualizerSceneRenderer {
         } else {
             0.011
         };
-        let width_scale = vis.style.bar_width.clamp(0.3, 3.0)
-            / vis.style.bar_spacing.clamp(0.4, 2.5);
+        let spacing_scale = vis.style.bar_spacing.clamp(0.4, 2.5);
         let default_shape_idx = bar_shape_to_f32(vis.style.bar_shape);
 
         for (bar_idx, samp) in sample_set.samples.iter().enumerate() {
@@ -4240,24 +4247,15 @@ impl VisualizerSceneRenderer {
                 }
             };
 
-            let mut alpha = 1.0f32;
-            if let Some(tr) = bar_eval.get_f32("transparency") {
-                alpha *= (1.0 - tr).clamp(0.0, 1.0);
-            } else if let Some(op) = bar_eval.get_f32("opacity") {
-                alpha *= op.clamp(0.0, 1.0);
-            }
-
-            let base_col = bar_eval
-                .get_color("color")
-                .map(|c| [c[0], c[1], c[2], alpha * c[3]])
-                .unwrap_or([p_col[0], p_col[1], p_col[2], alpha]);
-            let glow_mult = bar_eval.get_f32("glow").unwrap_or(1.0).clamp(0.0, 3.0);
-            let tip_col = bar_eval
-                .get_color("tip_color")
-                .map(|c| [c[0], c[1], c[2], glow_mult * c[3]])
-                .unwrap_or([s_col[0], s_col[1], s_col[2], glow_mult]);
-
-            let bar_r = base_radius * width_scale * bar_eval.get_f32("width").unwrap_or(1.0).clamp(0.2, 4.0);
+            let resolved = resolve_bar_style(
+                &bar_eval,
+                has_bar_script,
+                p_col,
+                s_col,
+                vis.style.glow_intensity,
+                vis.style.bar_width,
+            );
+            let bar_r = base_radius * (resolved.eff_bar_width / spacing_scale);
             let shape_id = match bar_eval.get_ident("shape").map(str::to_ascii_lowercase).as_deref() {
                 Some("capsule") => 0.0,
                 Some("sharp") => 1.0,
@@ -4270,9 +4268,10 @@ impl VisualizerSceneRenderer {
             instances.push(ShapeInstance {
                 seg_a,
                 seg_b,
-                color: base_col,
-                tip_color: tip_col,
+                color: resolved.base_col,
+                tip_color: resolved.tip_col,
                 params: [0.0, bar_r, shape_id, energy],
+                glow_color: resolved.glow_color,
             });
         }
 
@@ -4289,6 +4288,7 @@ impl VisualizerSceneRenderer {
                 color: [1.0; 4],
                 tip_color: [1.0; 4],
                 params: [2.0, 0.0, 0.0, 0.0],
+                glow_color: [0.0; 4],
             });
         }
 
@@ -5205,6 +5205,83 @@ fn build_shadow_instance(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ResolvedBarStyle {
+    base_col: [f32; 4],
+    tip_col: [f32; 4],
+    glow_color: [f32; 4],
+    eff_bar_width: f32,
+}
+
+fn resolve_bar_style(
+    bar_eval: &EvaluatedStyle,
+    has_bar_script: bool,
+    studio_primary: [f32; 3],
+    studio_secondary: [f32; 3],
+    studio_glow: f32,
+    studio_bar_width: f32,
+) -> ResolvedBarStyle {
+    let mut alpha = 1.0f32;
+    if let Some(tr) = bar_eval.get_f32("transparency") {
+        alpha *= (1.0 - tr).clamp(0.0, 1.0);
+    } else if let Some(op) = bar_eval.get_f32("opacity") {
+        alpha *= op.clamp(0.0, 1.0);
+    }
+
+    let script_base = bar_eval.get_color("color");
+    let script_tip = bar_eval.get_color("tip_color");
+    let base_col = script_base
+        .map(|c| [c[0], c[1], c[2], alpha * c[3]])
+        .unwrap_or([studio_primary[0], studio_primary[1], studio_primary[2], alpha]);
+
+    // Keep bars solid/flat when `color` is set in script without an explicit `tip-color`.
+    let tip_rgb = match (script_tip, script_base) {
+        (Some(t), _) => [t[0], t[1], t[2]],
+        (None, Some(b)) => [b[0], b[1], b[2]],
+        (None, None) => studio_secondary,
+    };
+    let tip_col = [tip_rgb[0], tip_rgb[1], tip_rgb[2], 1.0];
+
+    let script_glow_num = bar_eval.get_f32("glow");
+    let script_glow_as_color = if script_glow_num.is_none() {
+        bar_eval.get_color("glow")
+    } else {
+        None
+    };
+    let script_glow_col = bar_eval.get_color("glow_color").or(script_glow_as_color);
+    let glow_intensity = if let Some(g) = script_glow_num {
+        g.clamp(0.0, 3.0)
+    } else if script_glow_col.is_some() {
+        1.0
+    } else if has_bar_script {
+        0.0
+    } else {
+        studio_glow.clamp(0.0, 3.0)
+    };
+    let (glow_rgb, glow_alpha_mult) = match script_glow_col {
+        Some(c) => ([c[0], c[1], c[2]], c[3]),
+        None => (tip_rgb, 1.0),
+    };
+    let glow_color = [
+        glow_rgb[0],
+        glow_rgb[1],
+        glow_rgb[2],
+        (glow_intensity * glow_alpha_mult).clamp(0.0, 3.0),
+    ];
+
+    let eff_bar_width = bar_eval
+        .get_f32("width")
+        .map(|w| w.clamp(0.2, 4.0))
+        .unwrap_or_else(|| studio_bar_width.clamp(0.3, 3.0));
+
+    ResolvedBarStyle {
+        base_col,
+        tip_col,
+        glow_color,
+        eff_bar_width,
+    }
+}
+
 struct PreparedLyricWord {
     shaped: crate::msdf::ShapedWordEm,
     word_scale: f32,
@@ -5435,7 +5512,7 @@ fn format_playback_labels(
 mod tests {
     use super::{
         ControlButton, MeasuredWord, PixelRect, controls_layout, eval_shadow_style,
-        eval_word_scale_value, hit_test_controls, reflow_measured_words,
+        eval_word_scale_value, hit_test_controls, reflow_measured_words, resolve_bar_style,
     };
     use musicrobo_core::style_script::{
         EvalContext, evaluate_script, parse_style_script,
@@ -5636,5 +5713,62 @@ mod tests {
         assert!((st_clamped.blur_px - 32.0).abs() < 1e-6);
         assert!((st_clamped.offset_x_px + 64.0).abs() < 1e-6);
         assert!((st_clamped.offset_y_px - 64.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_bar_style_avoids_unwanted_gradient_and_glow_and_script_wins() {
+        let ctx = EvalContext {
+            wallpaper_primary: [0.1, 0.6, 0.9, 1.0],
+            ..Default::default()
+        };
+        let studio_p = [0.9, 0.2, 0.1];
+        let studio_s = [0.2, 0.9, 0.3];
+
+        // 1. Only `color = wallpaper-primary` set: tip matches base (no gradient),
+        //    glow defaults to 0 even if Studio glow = 1.5, and Studio bar_width still applies.
+        let flat = evaluate_script(&parse_style_script("color = wallpaper-primary"), &ctx);
+        let r_flat = resolve_bar_style(&flat, true, studio_p, studio_s, 1.5, 1.75);
+        assert_eq!(r_flat.base_col, [0.1, 0.6, 0.9, 1.0]);
+        assert_eq!(r_flat.tip_col, [0.1, 0.6, 0.9, 1.0]);
+        assert!((r_flat.glow_color[3] - 0.0).abs() < 1e-6);
+        assert!((r_flat.eff_bar_width - 1.75).abs() < 1e-6);
+
+        // 2. `glow-color = rgb(255, 0, 128)` without `glow` auto-enables glow = 1.0 with that RGB.
+        let glow_col_only =
+            evaluate_script(&parse_style_script("glow-color = rgb(255, 0, 128)"), &ctx);
+        let r_gc = resolve_bar_style(&glow_col_only, true, studio_p, studio_s, 0.0, 1.0);
+        assert!((r_gc.glow_color[0] - 1.0).abs() < 1e-3);
+        assert!((r_gc.glow_color[1] - 0.0).abs() < 1e-3);
+        assert!((r_gc.glow_color[2] - 128.0 / 255.0).abs() < 1e-3);
+        assert!((r_gc.glow_color[3] - 1.0).abs() < 1e-6);
+
+        // 3. `glow = 2.0` + `glow-color = rgb(0, 255, 255)` overrides Studio glow = 0.0.
+        let glow_both = evaluate_script(
+            &parse_style_script("glow = 2.0\nglow-color = rgb(0, 255, 255)"),
+            &ctx,
+        );
+        let r_gb = resolve_bar_style(&glow_both, true, studio_p, studio_s, 0.0, 1.0);
+        assert_eq!(r_gb.glow_color, [0.0, 1.0, 1.0, 2.0]);
+
+        // 4. `glow = rgb(0, 128, 255)` shorthand also works as RGB glow with intensity 1.0.
+        let glow_shorthand = evaluate_script(&parse_style_script("glow = rgb(0, 128, 255)"), &ctx);
+        let r_gs = resolve_bar_style(&glow_shorthand, true, studio_p, studio_s, 0.0, 1.0);
+        assert!((r_gs.glow_color[0] - 0.0).abs() < 1e-3);
+        assert!((r_gs.glow_color[1] - 128.0 / 255.0).abs() < 1e-3);
+        assert!((r_gs.glow_color[2] - 1.0).abs() < 1e-3);
+        assert!((r_gs.glow_color[3] - 1.0).abs() < 1e-6);
+
+        // 5. `width = 2.0` overrides `studio_bar_width = 1.5` instead of multiplying to 3.0.
+        let width_override = evaluate_script(&parse_style_script("width = 2.0"), &ctx);
+        let r_w = resolve_bar_style(&width_override, true, studio_p, studio_s, 1.0, 1.5);
+        assert!((r_w.eff_bar_width - 2.0).abs() < 1e-6);
+
+        // 6. Empty script uses Studio palette, glow, and width.
+        let empty = Default::default();
+        let r_empty = resolve_bar_style(&empty, false, studio_p, studio_s, 1.4, 1.25);
+        assert_eq!(r_empty.base_col, [0.9, 0.2, 0.1, 1.0]);
+        assert_eq!(r_empty.tip_col, [0.2, 0.9, 0.3, 1.0]);
+        assert_eq!(r_empty.glow_color, [0.2, 0.9, 0.3, 1.4]);
+        assert!((r_empty.eff_bar_width - 1.25).abs() < 1e-6);
     }
 }

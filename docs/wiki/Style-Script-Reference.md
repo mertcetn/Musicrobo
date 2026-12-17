@@ -163,17 +163,18 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | Property | Accepted Value & Range | Default | Behavior Notes |
 | --- | --- | --- | --- |
 | `color` | Any Color (Section 2) | `album_primary` | Base color of the bar anchor. |
-| `tip-color` | Any Color (Section 2) | `album_secondary` | Tip gradient & glow tint (`rgba` alpha modulates tip glow). |
+| `tip-color` | Any Color (Section 2) | Matches `color` when `color` is set, else `album_secondary` | Bar tip gradient stop (leaving `tip-color` unset when `color` is set keeps the bar a flat solid color). |
 | `height` / `scale` | Float `0.05` .. `4.0` | `1.0` | Multiplier applied to FFT bar length. |
-| `width` | Float `0.2` .. `4.0` | `1.0` | Multiplier applied to Studio's `Bar Width` setting. |
+| `width` | Float `0.2` .. `4.0` | Studio `Bar Width` | Overrides Studio's `Bar Width` setting for matching bars. |
 | `transparency` | Float `0.0` .. `1.0` | `0.0` | `0.0` = opaque, `1.0` = invisible. |
 | `opacity` | Float `0.0` .. `1.0` | `1.0` | Alternative to `transparency`. |
-| `glow` | Float `0.0` .. `3.0` | `1.0` | Per-bar tip glow multiplier. |
+| `glow` | Float `0.0` .. `3.0` (or Color) | `0.0` in script (`1.0` if `glow-color` set) | Outer glow intensity (`0..3`), or a color shorthand to set glow RGB at intensity `1.0`. Overrides Studio `Glow Intensity`. |
+| `glow-color` | Any Color (Section 2) | Matches `tip-color` | Dedicated bar glow RGB color & alpha multiplier; auto-enables `glow = 1.0` when `glow` is omitted. |
 | `shape` | `capsule` \| `sharp` \| `dots` \| `needle` \| `ribbon` | Studio `Bar Shape` | Overrides bar geometry per bar (e.g., switch to `needle` on high energy). |
 | `direction` | `outward` \| `inward` \| `mirror` | Studio `Growth Direction` | Overrides bar growth direction per bar. |
 
 > [!NOTE]
-> **Studio vs. Bar Script Precedence:** Discrete/choice properties set in the Bar Style Script (`shape`, `direction`, `color`, `tip-color`) **override** Studio's settings for any matching bar. Numeric multipliers (`width`, `glow`, `height`/`scale`) **multiply** with Studio's `Bar Width`, `Glow Intensity`, and audio `Sensitivity` / geometry length. Settings not exposed as bar properties (`Bar Count`, `Bar Spacing`, and SVG/Shape options) remain controlled solely by Studio.
+> **Studio vs. Bar Script Precedence:** Any overlapping property set in the Bar Style Script (`color`, `tip-color`, `glow`, `glow-color`, `width`, `shape`, `direction`) **overrides** Studio's setting whenever present (`glow` defaults to `0.0` when a bar script is active unless `glow` or `glow-color` is specified). Non-overlapping Studio settings (`Bar Width`, `Bar Count`, `Bar Spacing`, `Audio Sensitivity`, and SVG/Shape geometry options) apply additively alongside the script (`height`/`scale` continues to scale FFT bar length).
 
 ---
 
