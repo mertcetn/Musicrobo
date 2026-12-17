@@ -195,9 +195,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             * u.glow_intensity
             * in.tip_color.a
             * in.color.a;
-        let rgb = in.color.rgb * (line_alpha + aura_alpha);
-        let a = clamp(line_alpha * 0.85 + aura_alpha, 0.0, 1.0);
-        return vec4<f32>(rgb * a, a);
+        let a = clamp(line_alpha + aura_alpha * (1.0 - line_alpha), 0.0, 1.0);
+        let premul_rgb = in.color.rgb * line_alpha + in.tip_color.rgb * aura_alpha * (1.0 - line_alpha);
+        return vec4<f32>(min(premul_rgb, vec3<f32>(a)), a);
     }
 
     let bar_radius = clamp(in.params.y, 0.002, 0.06);

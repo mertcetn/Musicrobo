@@ -92,7 +92,7 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `word_t` | `number` | `0.0 .. < 1.0` | Normalized word progress (`word_idx / word_count`), ideal for sequential word rainbows. |
 | `char_idx` | `number` | `0 .. char_count - 1` | Zero-based character index across the phrase. |
 | `char_count` | `number` | `>= 1` | Total characters in the phrase. |
-| `char_t` | `number` | `0.0 .. < 1.0` | Normalized character progress (`char_idx / char_count`). **Using `char_idx`, `char_t`, or `char_count` automatically enables per-character evaluation!** |
+| `char_t` | `number` | `0.0 .. < 1.0` | Normalized character progress (`char_idx / char_count`). **Using `char_idx`, `char_t`, or `char_count` (or hyphenated `char-idx`, `char-t`, `char-count`) automatically enables per-character evaluation!** |
 | `line_idx` | `number` | `>= 0` | Zero-based line index in the song. |
 
 ### Visualizer Bar Variables
@@ -124,7 +124,7 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 
 | Property | Accepted Value & Range | Default (when script active) | Behavior Notes |
 | --- | --- | --- | --- |
-| `type` | `solid` \| `neon` \| `gradient` | `solid` | Render mode. `neon` adds luminous core + edge bloom; `gradient` blends `color` (top) to `glow-color` (bottom). *(Legacy `hollow` still maps to `transparency = 1` + `border = 1.6`, though using `transparency = 1` + `border` directly is recommended.)* |
+| `type` | `solid` \| `neon` \| `gradient` | `solid` | Render mode. `neon` uses `color` for the luminous core + outer bloom; `gradient` blends `color` (top) to `glow-color` (bottom, defaulting to `color * 0.45`, supporting `#000000`). *(Legacy `hollow` still maps to `transparency = 1` + `border = 1.6`, though using `transparency = 1` + `border` directly is recommended.)* |
 | `color` | Any Color (Section 2) | Tier white/accent | Glyph fill color. If RGBA alpha `< 1.0`, multiplies with `transparency`/`opacity`. |
 | `transparency` | Float `0.0` .. `1.0` | `0.0` | Glyph fill transparency: `0.0` = fully opaque, `1.0` = completely hollow/invisible fill (borders and backdrops stay visible!). |
 | `opacity` | Float `0.0` .. `1.0` | `1.0` | Alternative to `transparency` (`1.0` = opaque, `0.0` = transparent). Ignored if `transparency` is also set. |
@@ -134,8 +134,8 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `background-transparency` | Float `0.0` .. `1.0` | `1.0` (100% transparent) | Character backdrop transparency: `0.0` = opaque, `1.0` = invisible. If set without `background-color`, defaults to dark slate `#0f1421`. |
 | `padding` | Float `0.0` .. `24.0` (px) | `2.0` | Padding applied to each character's optional backdrop box (within glyph tile bounds). |
 | `border-radius` | Float `0.0` .. `32.0` (px) | `4.0` | Corner radius of each character's optional backdrop box. |
-| `glow` | Float `0.0` .. `2.0` | `0.0` (`1.0` in `neon`) | Outer halo strength around each character. |
-| `glow-color` | Any Color | Album accent / highlight | Outer glow color (also used as the bottom stop in `type = gradient`). |
+| `glow` | Float `0.0` .. `2.0` (or Color) | `0.0` (`1.0` in `neon` or when `glow-color` is set outside `gradient`) | Outer halo strength around each character (or color shorthand at intensity `1.0`). |
+| `glow-color` | Any Color | Matches `color` when set, else album accent | Outer glow color (auto-enables `glow = 1.0` outside `gradient` mode); also used as the bottom stop in `type = gradient`. |
 | `shadow` | Float `0.0` .. `2.0` | `0.0` (`1.0` if any `shadow-*` prop is set) | Drop shadow intensity (`0.0` = off; renders ring-only shadow automatically on hollow characters). |
 | `shadow-blur` | Float `0.0` .. `32.0` (px) | `4.0` | Gaussian MSDF drop shadow blur radius in pixels without blurring the character fill. |
 | `shadow-color` | Any Color (Section 2) | Black (`#000000`) | Drop shadow tint and alpha multiplier. |

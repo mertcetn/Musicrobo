@@ -2773,7 +2773,7 @@ impl VisualizerSceneRenderer {
             _ => 0.0,
         };
 
-        let mut fill_opacity = 0.94f32;
+        let mut fill_opacity = 1.0f32;
         if let Some(tr) = clock_eval.get_f32("transparency") {
             fill_opacity *= (1.0 - tr).clamp(0.0, 1.0);
         } else if let Some(op) = clock_eval.get_f32("opacity") {
@@ -2785,6 +2785,7 @@ impl VisualizerSceneRenderer {
 
         let default_rgb = [0.94, 0.96, 1.0];
         let default_glow_rgb = accent;
+        let has_explicit_color = clock_eval.get_color("color").is_some();
         let (color_rgb, color_a) = match clock_eval.get_color("color") {
             Some(c) => ([c[0], c[1], c[2]], fill_opacity * c[3]),
             None => (default_rgb, fill_opacity),
@@ -2862,10 +2863,10 @@ impl VisualizerSceneRenderer {
         );
         let shaped = self.msdf_atlas.shape_word_em_styled(&display_text, &shape_opts);
 
-        let per_char_script = has_script
-            && (raw_script.contains("char_idx")
-                || raw_script.contains("char_t")
-                || raw_script.contains("char_count"));
+        let per_char_script = has_script && script_uses_per_char(raw_script);
+
+        let scale_x = eval_axis_scale(&clock_eval, "scale_x", "stretch_x", 1.0);
+        let scale_y = eval_axis_scale(&clock_eval, "scale_y", "stretch_y", 1.0);
 
         let mut char_evals = Vec::new();
         let mut char_offsets = Vec::new();
@@ -2875,6 +2876,7 @@ impl VisualizerSceneRenderer {
         let total_w_px = if per_char_script && !shaped.glyphs.is_empty() {
             char_evals.reserve(shaped.glyphs.len());
             let mut char_scales = Vec::with_capacity(shaped.glyphs.len());
+            let mut char_scales_x = Vec::with_capacity(shaped.glyphs.len());
             for g_idx in 0..shaped.glyphs.len() {
                 let c_idx = g_idx.min(total_chars.saturating_sub(1));
                 let char_ctx = EvalContext {
@@ -2897,11 +2899,13 @@ impl VisualizerSceneRenderer {
                 };
                 let ce = evaluate_script(&self.cached_clock_script.1, &char_ctx);
                 let c_scale = eval_word_scale_value(&ce, clock_scale);
-                if (c_scale - clock_scale).abs() > 0.001 {
+                let c_scale_x = eval_axis_scale(&ce, "scale_x", "stretch_x", scale_x);
+                if (c_scale - clock_scale).abs() > 0.001 || (c_scale_x - scale_x).abs() > 0.001 {
                     has_custom_char_offsets = true;
                 }
                 max_font_px = max_font_px.max(base_font * c_scale);
                 char_scales.push(c_scale);
+                char_scales_x.push(c_scale_x);
                 char_evals.push(ce);
             }
 
@@ -2920,7 +2924,8 @@ impl VisualizerSceneRenderer {
                         (shaped.advance_em - g.x_em).max(g.w_em)
                     };
                     char_offsets.push((cursor_x, g_rest_font));
-                    cursor_x += adv_em * g_rest_font;
+                    cursor_x +=
+                        adv_em * g_rest_font * (char_scales_x[idx] / scale_x.max(0.2)).max(0.2);
                 }
                 cursor_x
             } else {
@@ -2931,17 +2936,15 @@ impl VisualizerSceneRenderer {
             shaped.advance_em * rest_font_px
         };
 
-        let (glow_rgb, glow_script_mult) = match clock_eval.get_color("glow_color") {
-            Some(c) => ([c[0], c[1], c[2]], c[3]),
-            None => (default_glow_rgb, 1.0),
-        };
-        let default_glow = if has_script {
-            if render_mode == 2.0 { 1.0 } else { 0.0 }
-        } else {
-            0.0
-        };
-        let glow_alpha = (clock_eval.get_f32("glow").unwrap_or(default_glow) * glow_script_mult)
-            .clamp(0.0, 2.0);
+        let (glow_rgb, glow_alpha) = resolve_text_glow(
+            &clock_eval,
+            has_script,
+            render_mode,
+            color_rgb,
+            has_explicit_color,
+            default_glow_rgb,
+            0.0,
+        );
 
         let default_shadow = if has_script { 0.0 } else { 0.65 };
         let shadow_style = eval_shadow_style(&clock_eval, default_shadow, ui_scale);
@@ -2949,19 +2952,7 @@ impl VisualizerSceneRenderer {
 
         let rot_rad = clock_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
         let skew_x = clock_eval.get_f32("skew").unwrap_or(0.0).clamp(-1.5, 1.5);
-        let scale_x = eval_axis_scale(&clock_eval, "scale_x", "stretch_x", 1.0);
-        let scale_y = eval_axis_scale(&clock_eval, "scale_y", "stretch_y", 1.0);
-        let (mirror_x, mirror_y) = match clock_eval
-            .get_ident("mirrored")
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("x") | Some("horizontal") => (-1.0, 1.0),
-            Some("y") | Some("vertical") => (1.0, -1.0),
-            Some("xy") | Some("both") => (-1.0, -1.0),
-            _ if clock_eval.get_bool("mirrored").unwrap_or(false) => (-1.0, 1.0),
-            _ => (1.0, 1.0),
-        };
+        let (mirror_x, mirror_y) = parse_mirrored(&clock_eval);
 
         let off_x = clock_eval.get_f32("offset_x").unwrap_or(0.0) * ui_scale;
         let off_y = (clock_eval.get_f32("offset_y").unwrap_or(0.0)
@@ -2991,10 +2982,18 @@ impl VisualizerSceneRenderer {
             let mut g_glow_rgb = glow_rgb;
             let mut g_glow_alpha = glow_alpha;
             let mut g_bg_color = bg_color;
+            let mut g_bg_padding_px = bg_padding_px;
+            let mut g_bg_radius_px = bg_radius_px;
             let mut g_shadow = shadow_style;
             let mut g_blur_softness = blur_softness;
+            let mut g_rot_rad = rot_rad;
+            let mut g_skew_x = skew_x;
+            let mut g_mirror_x = mirror_x;
+            let mut g_mirror_y = mirror_y;
             let mut g_scale_x = scale_x;
             let mut g_scale_y = scale_y;
+            let mut g_off_x = off_x;
+            let mut g_off_y = off_y;
 
             if let Some(char_eval) = char_evals.get(g_idx) {
                 let c_type = char_eval.get_ident("type").map(str::to_ascii_lowercase);
@@ -3004,7 +3003,7 @@ impl VisualizerSceneRenderer {
                     Some("gradient") => 3.0,
                     _ => 0.0,
                 };
-                let mut c_fill_op = 0.94f32;
+                let mut c_fill_op = 1.0f32;
                 if let Some(tr) = char_eval.get_f32("transparency") {
                     c_fill_op *= (1.0 - tr).clamp(0.0, 1.0);
                 } else if let Some(op) = char_eval.get_f32("opacity") {
@@ -3013,6 +3012,7 @@ impl VisualizerSceneRenderer {
                 if c_hollow {
                     c_fill_op = 0.0;
                 }
+                let c_explicit_color = char_eval.get_color("color").is_some();
                 (g_color_rgb, g_color_a) = match char_eval.get_color("color") {
                     Some(c) => ([c[0], c[1], c[2]], c_fill_op * c[3]),
                     None => (default_rgb, c_fill_op),
@@ -3047,18 +3047,36 @@ impl VisualizerSceneRenderer {
                 } else {
                     [0.0; 4]
                 };
-                let c_glow_mult;
-                (g_glow_rgb, c_glow_mult) = match char_eval.get_color("glow_color") {
-                    Some(c) => ([c[0], c[1], c[2]], c[3]),
-                    None => (default_glow_rgb, 1.0),
-                };
-                let c_glow_def = if g_render_mode == 2.0 { 1.0 } else { 0.0 };
-                g_glow_alpha = (char_eval.get_f32("glow").unwrap_or(c_glow_def) * c_glow_mult)
-                    .clamp(0.0, 2.0);
+                g_bg_padding_px = char_eval
+                    .get_f32("padding")
+                    .unwrap_or(2.0)
+                    .clamp(0.0, 24.0)
+                    * ui_scale;
+                g_bg_radius_px = char_eval
+                    .get_f32("border_radius")
+                    .unwrap_or(4.0)
+                    .clamp(0.0, 32.0)
+                    * ui_scale;
+                (g_glow_rgb, g_glow_alpha) = resolve_text_glow(
+                    char_eval,
+                    true,
+                    g_render_mode,
+                    g_color_rgb,
+                    c_explicit_color,
+                    default_glow_rgb,
+                    0.0,
+                );
                 g_shadow = eval_shadow_style(char_eval, 0.0, ui_scale);
                 g_blur_softness = char_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
+                g_rot_rad = char_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
+                g_skew_x = char_eval.get_f32("skew").unwrap_or(0.0).clamp(-1.5, 1.5);
+                (g_mirror_x, g_mirror_y) = parse_mirrored(char_eval);
                 g_scale_x = eval_axis_scale(char_eval, "scale_x", "stretch_x", scale_x);
                 g_scale_y = eval_axis_scale(char_eval, "scale_y", "stretch_y", scale_y);
+                g_off_x = char_eval.get_f32("offset_x").unwrap_or(0.0) * ui_scale;
+                g_off_y = (char_eval.get_f32("offset_y").unwrap_or(0.0)
+                    + char_eval.get_f32("position").unwrap_or(0.0))
+                    * ui_scale;
             }
 
             if g_color_a <= 0.01 && g_border_w <= 0.05 && g_bg_color[3] <= 0.01 {
@@ -3071,15 +3089,26 @@ impl VisualizerSceneRenderer {
                 (g.x_em * rest_font_px, rest_font_px)
             };
 
+            let delta_off_x = g_off_x - off_x;
+            let delta_off_y = g_off_y - off_y;
             let quad_left =
-                baseline_x + gx_px + (entry.bbox_x_min_em - entry.pad_em) * g_font_px;
-            let quad_top = baseline_y - (entry.bbox_y_max_em + entry.pad_em) * g_font_px;
+                baseline_x + gx_px + delta_off_x + (entry.bbox_x_min_em - entry.pad_em) * g_font_px;
+            let quad_top =
+                baseline_y + delta_off_y - (entry.bbox_y_max_em + entry.pad_em) * g_font_px;
             let quad_w = entry.tile_w * entry.em_per_tile_px * g_font_px;
             let quad_h = entry.tile_h * entry.em_per_tile_px * g_font_px;
             let pad_px = entry.pad_em * g_font_px;
-            let bg_inset_px = (pad_px - bg_padding_px).max(1.0);
-            let g_pivot = if (g_scale_x - scale_x).abs() > 0.001 {
-                [quad_left + quad_w * 0.5, pivot[1]]
+            let bg_inset_px = (pad_px - g_bg_padding_px).max(1.0);
+            let char_has_local_xform = (g_scale_x - scale_x).abs() > 0.001
+                || (g_scale_y - scale_y).abs() > 0.001
+                || (g_rot_rad - rot_rad).abs() > 0.001
+                || (g_skew_x - skew_x).abs() > 0.001
+                || (g_mirror_x - mirror_x).abs() > 0.001
+                || (g_mirror_y - mirror_y).abs() > 0.001
+                || delta_off_x.abs() > 0.001
+                || delta_off_y.abs() > 0.001;
+            let g_pivot = if char_has_local_xform {
+                [quad_left + quad_w * 0.5, quad_top + quad_h * 0.5]
             } else {
                 pivot
             };
@@ -3092,9 +3121,9 @@ impl VisualizerSceneRenderer {
                 border_color: g_border_color,
                 bg_color: g_bg_color,
                 style_params: [g_render_mode, g_border_w, 0.0, g_blur_softness],
-                xform: [rot_rad, skew_x, mirror_x * g_scale_x, mirror_y * g_scale_y],
+                xform: [g_rot_rad, g_skew_x, g_mirror_x * g_scale_x, g_mirror_y * g_scale_y],
                 pivot_anim: [g_pivot[0], g_pivot[1], 1.0, bg_inset_px],
-                bg_meta: [bg_radius_px, 0.0, 0.0, 0.0],
+                bg_meta: [g_bg_radius_px, 0.0, 0.0, 0.0],
             };
             if let Some(sh) = build_shadow_instance(&glyph_inst, g_shadow, ui_scale) {
                 clock_shadows.push(sh);
@@ -3310,10 +3339,7 @@ impl VisualizerSceneRenderer {
                 .map(|w| w.text.chars().count().max(1))
                 .sum::<usize>()
                 .max(1);
-            let per_char_script = has_script
-                && (raw_script.contains("char_idx")
-                    || raw_script.contains("char_t")
-                    || raw_script.contains("char_count"));
+            let per_char_script = has_script && script_uses_per_char(raw_script);
             let mut phrase_char_cursor = 0usize;
 
             let mut measured_words: Vec<MeasuredWord> = Vec::with_capacity(layout.words.len());
@@ -3428,6 +3454,7 @@ impl VisualizerSceneRenderer {
                         accent_hi,
                     ),
                 };
+                let has_explicit_color = word_eval.get_color("color").is_some();
                 let (color_rgb, color_a) = match word_eval.get_color("color") {
                     Some(c) => ([c[0], c[1], c[2]], fill_opacity * c[3]),
                     None => (default_rgb, fill_opacity),
@@ -3512,6 +3539,7 @@ impl VisualizerSceneRenderer {
                 let rest_word_w_px = if per_char_script && !shaped.glyphs.is_empty() {
                     char_evals.reserve(shaped.glyphs.len());
                     let mut char_scales = Vec::with_capacity(shaped.glyphs.len());
+                    let mut char_scales_x = Vec::with_capacity(shaped.glyphs.len());
                     for g_idx in 0..shaped.glyphs.len() {
                         let global_char =
                             (word_char_start + g_idx).min(total_chars.saturating_sub(1));
@@ -3544,7 +3572,10 @@ impl VisualizerSceneRenderer {
                         };
                         let ce = evaluate_script(&self.cached_lyrics_script.1, &char_ctx);
                         let c_scale = eval_word_scale_value(&ce, word_scale);
-                        if (c_scale - word_scale).abs() > 0.001 {
+                        let c_scale_x = eval_axis_scale(&ce, "scale_x", "stretch_x", scale_x);
+                        if (c_scale - word_scale).abs() > 0.001
+                            || (c_scale_x - scale_x).abs() > 0.001
+                        {
                             has_custom_char_offsets = true;
                         }
                         max_char_font_px = max_char_font_px.max(base_font * c_scale);
@@ -3556,6 +3587,7 @@ impl VisualizerSceneRenderer {
                             extra_char_pad_y = extra_char_pad_y.max(bg_padding_px);
                         }
                         char_scales.push(c_scale);
+                        char_scales_x.push(c_scale_x);
                         char_evals.push(ce);
                     }
 
@@ -3574,7 +3606,9 @@ impl VisualizerSceneRenderer {
                                 (shaped.advance_em - g.x_em).max(g.w_em)
                             };
                             char_offsets.push((cursor_x, g_rest_font));
-                            cursor_x += adv_em * g_rest_font;
+                            cursor_x += adv_em
+                                * g_rest_font
+                                * (char_scales_x[idx] / scale_x.max(0.2)).max(0.2);
                         }
                         cursor_x
                     } else {
@@ -3585,17 +3619,17 @@ impl VisualizerSceneRenderer {
                     shaped.advance_em * rest_font_px
                 };
 
-                let (glow_rgb, glow_script_mult) = match word_eval.get_color("glow_color") {
-                    Some(c) => ([c[0], c[1], c[2]], c[3]),
-                    None => (default_glow_rgb, 1.0),
-                };
-                let default_glow = if has_script {
-                    if render_mode == 2.0 { 1.0 } else { 0.0 }
-                } else {
-                    (word.glow_weight + glow_boost + state.rms * 0.45) * widget.style.glow_intensity
-                };
-                let glow_base = word_eval.get_f32("glow").unwrap_or(default_glow);
-                let glow_alpha = (glow_base * glow_script_mult).clamp(0.0, 2.0);
+                let unscripted_default_glow =
+                    (word.glow_weight + glow_boost + state.rms * 0.45) * widget.style.glow_intensity;
+                let (glow_rgb, glow_alpha) = resolve_text_glow(
+                    &word_eval,
+                    has_script,
+                    render_mode,
+                    color_rgb,
+                    has_explicit_color,
+                    default_glow_rgb,
+                    unscripted_default_glow,
+                );
 
                 let default_shadow = if has_script { 0.0 } else { 0.85 };
                 let shadow = eval_shadow_style(&word_eval, default_shadow, ui_scale);
@@ -3603,17 +3637,7 @@ impl VisualizerSceneRenderer {
 
                 let rot_rad = word_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
                 let skew_x = word_eval.get_f32("skew").unwrap_or(0.0).clamp(-1.5, 1.5);
-                let (mirror_x, mirror_y) = match word_eval
-                    .get_ident("mirrored")
-                    .map(str::to_ascii_lowercase)
-                    .as_deref()
-                {
-                    Some("x") | Some("horizontal") => (-1.0, 1.0),
-                    Some("y") | Some("vertical") => (1.0, -1.0),
-                    Some("xy") | Some("both") => (-1.0, -1.0),
-                    _ if word_eval.get_bool("mirrored").unwrap_or(false) => (-1.0, 1.0),
-                    _ => (1.0, 1.0),
-                };
+                let (mirror_x, mirror_y) = parse_mirrored(&word_eval);
                 let off_x = word_eval.get_f32("offset_x").unwrap_or(0.0) * ui_scale;
                 let off_y = (word_eval.get_f32("offset_y").unwrap_or(0.0)
                     + word_eval.get_f32("position").unwrap_or(0.0))
@@ -3731,10 +3755,18 @@ impl VisualizerSceneRenderer {
                     let mut g_glow_rgb = prep.glow_rgb;
                     let mut g_glow_alpha = prep.glow_alpha;
                     let mut g_bg_color = prep.bg_color;
+                    let mut g_bg_padding_px = prep.bg_padding_px;
+                    let mut g_bg_radius_px = prep.bg_radius_px;
                     let mut g_shadow = prep.shadow;
                     let mut g_blur_softness = prep.blur_softness;
+                    let mut g_rot_rad = prep.rot_rad;
+                    let mut g_skew_x = prep.skew_x;
+                    let mut g_mirror_x = prep.mirror_x;
+                    let mut g_mirror_y = prep.mirror_y;
                     let mut g_scale_x = prep.scale_x;
                     let mut g_scale_y = prep.scale_y;
+                    let mut g_off_x = prep.off_x;
+                    let mut g_off_y = prep.off_y;
 
                     if let Some(char_eval) = prep.char_evals.get(g_idx) {
                         let c_type = char_eval.get_ident("type").map(str::to_ascii_lowercase);
@@ -3753,6 +3785,7 @@ impl VisualizerSceneRenderer {
                         if c_hollow {
                             c_fill_op = 0.0;
                         }
+                        let c_explicit_color = char_eval.get_color("color").is_some();
                         (g_color_rgb, g_color_a) = match char_eval.get_color("color") {
                             Some(c) => ([c[0], c[1], c[2]], c_fill_op * c[3]),
                             None => (prep.default_rgb, c_fill_op),
@@ -3787,18 +3820,36 @@ impl VisualizerSceneRenderer {
                         } else {
                             [0.0; 4]
                         };
-                        let c_glow_mult;
-                        (g_glow_rgb, c_glow_mult) = match char_eval.get_color("glow_color") {
-                            Some(c) => ([c[0], c[1], c[2]], c[3]),
-                            None => (prep.default_glow_rgb, 1.0),
-                        };
-                        let c_glow_def = if g_render_mode == 2.0 { 1.0 } else { 0.0 };
-                        g_glow_alpha = (char_eval.get_f32("glow").unwrap_or(c_glow_def) * c_glow_mult)
-                            .clamp(0.0, 2.0);
+                        g_bg_padding_px = char_eval
+                            .get_f32("padding")
+                            .unwrap_or(2.0)
+                            .clamp(0.0, 24.0)
+                            * ui_scale;
+                        g_bg_radius_px = char_eval
+                            .get_f32("border_radius")
+                            .unwrap_or(4.0)
+                            .clamp(0.0, 32.0)
+                            * ui_scale;
+                        (g_glow_rgb, g_glow_alpha) = resolve_text_glow(
+                            char_eval,
+                            true,
+                            g_render_mode,
+                            g_color_rgb,
+                            c_explicit_color,
+                            prep.default_glow_rgb,
+                            0.0,
+                        );
                         g_shadow = eval_shadow_style(char_eval, 0.0, ui_scale);
                         g_blur_softness = char_eval.get_f32("blur").unwrap_or(0.0).clamp(0.0, 4.0);
+                        g_rot_rad = char_eval.get_f32("rotation").unwrap_or(0.0).to_radians();
+                        g_skew_x = char_eval.get_f32("skew").unwrap_or(0.0).clamp(-1.5, 1.5);
+                        (g_mirror_x, g_mirror_y) = parse_mirrored(char_eval);
                         g_scale_x = eval_axis_scale(char_eval, "scale_x", "stretch_x", prep.scale_x);
                         g_scale_y = eval_axis_scale(char_eval, "scale_y", "stretch_y", prep.scale_y);
+                        g_off_x = char_eval.get_f32("offset_x").unwrap_or(0.0) * ui_scale;
+                        g_off_y = (char_eval.get_f32("offset_y").unwrap_or(0.0)
+                            + char_eval.get_f32("position").unwrap_or(0.0))
+                            * ui_scale;
                     }
 
                     if g_color_a <= 0.01 && g_border_w <= 0.05 && g_bg_color[3] <= 0.01 {
@@ -3812,15 +3863,29 @@ impl VisualizerSceneRenderer {
                         (g.x_em * font_px, font_px)
                     };
 
-                    let quad_left =
-                        baseline_x + gx_px + (entry.bbox_x_min_em - entry.pad_em) * g_font_px;
-                    let quad_top = baseline_y - (entry.bbox_y_max_em + entry.pad_em) * g_font_px;
+                    let delta_off_x = g_off_x - prep.off_x;
+                    let delta_off_y = g_off_y - prep.off_y;
+                    let quad_left = baseline_x
+                        + gx_px
+                        + delta_off_x
+                        + (entry.bbox_x_min_em - entry.pad_em) * g_font_px;
+                    let quad_top = baseline_y
+                        + delta_off_y
+                        - (entry.bbox_y_max_em + entry.pad_em) * g_font_px;
                     let quad_w = entry.tile_w * entry.em_per_tile_px * g_font_px;
                     let quad_h = entry.tile_h * entry.em_per_tile_px * g_font_px;
                     let pad_px = entry.pad_em * g_font_px;
-                    let bg_inset_px = (pad_px - prep.bg_padding_px).max(1.0);
-                    let g_pivot = if (g_scale_x - prep.scale_x).abs() > 0.001 {
-                        [quad_left + quad_w * 0.5, pivot[1]]
+                    let bg_inset_px = (pad_px - g_bg_padding_px).max(1.0);
+                    let char_has_local_xform = (g_scale_x - prep.scale_x).abs() > 0.001
+                        || (g_scale_y - prep.scale_y).abs() > 0.001
+                        || (g_rot_rad - prep.rot_rad).abs() > 0.001
+                        || (g_skew_x - prep.skew_x).abs() > 0.001
+                        || (g_mirror_x - prep.mirror_x).abs() > 0.001
+                        || (g_mirror_y - prep.mirror_y).abs() > 0.001
+                        || delta_off_x.abs() > 0.001
+                        || delta_off_y.abs() > 0.001;
+                    let g_pivot = if char_has_local_xform {
+                        [quad_left + quad_w * 0.5, quad_top + quad_h * 0.5]
                     } else {
                         pivot
                     };
@@ -3834,13 +3899,13 @@ impl VisualizerSceneRenderer {
                         bg_color: g_bg_color,
                         style_params: [g_render_mode, g_border_w, 0.0, g_blur_softness],
                         xform: [
-                            prep.rot_rad,
-                            prep.skew_x,
-                            prep.mirror_x * g_scale_x,
-                            prep.mirror_y * g_scale_y,
+                            g_rot_rad,
+                            g_skew_x,
+                            g_mirror_x * g_scale_x,
+                            g_mirror_y * g_scale_y,
                         ],
                         pivot_anim: [g_pivot[0], g_pivot[1], prep.anim_alpha, bg_inset_px],
-                        bg_meta: [prep.bg_radius_px, 0.0, 0.0, 0.0],
+                        bg_meta: [g_bg_radius_px, 0.0, 0.0, 0.0],
                     };
                     if let Some(sh) = build_shadow_instance(&glyph_inst, g_shadow, ui_scale) {
                         word_shadows.push(sh);
@@ -5282,6 +5347,79 @@ fn resolve_bar_style(
     }
 }
 
+fn script_uses_per_char(raw_script: &str) -> bool {
+    let lower = raw_script.to_ascii_lowercase();
+    lower.contains("char_idx")
+        || lower.contains("char-idx")
+        || lower.contains("char_t")
+        || lower.contains("char-t")
+        || lower.contains("char_count")
+        || lower.contains("char-count")
+}
+
+fn parse_mirrored(eval: &EvaluatedStyle) -> (f32, f32) {
+    match eval
+        .get_ident("mirrored")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("x") | Some("horizontal") => (-1.0, 1.0),
+        Some("y") | Some("vertical") => (1.0, -1.0),
+        Some("xy") | Some("both") => (-1.0, -1.0),
+        _ if eval.get_bool("mirrored").unwrap_or(false) => (-1.0, 1.0),
+        _ => (1.0, 1.0),
+    }
+}
+
+fn resolve_text_glow(
+    eval: &EvaluatedStyle,
+    has_script: bool,
+    render_mode: f32,
+    color_rgb: [f32; 3],
+    has_explicit_color: bool,
+    default_glow_rgb: [f32; 3],
+    unscripted_default_glow: f32,
+) -> ([f32; 3], f32) {
+    let script_glow_num = eval.get_f32("glow");
+    let script_glow_as_color = if script_glow_num.is_none() {
+        eval.get_color("glow")
+    } else {
+        None
+    };
+    let script_glow_col = eval.get_color("glow_color").or(script_glow_as_color);
+
+    let (glow_rgb, glow_alpha_mult) = match script_glow_col {
+        Some(c) => ([c[0], c[1], c[2]], c[3]),
+        None if (render_mode - 3.0).abs() < 0.1 => (
+            [
+                color_rgb[0] * 0.45,
+                color_rgb[1] * 0.45,
+                color_rgb[2] * 0.45,
+            ],
+            1.0,
+        ),
+        None if has_explicit_color => (color_rgb, 1.0),
+        None => (default_glow_rgb, 1.0),
+    };
+
+    let glow_intensity = if let Some(g) = script_glow_num {
+        g.clamp(0.0, 2.0)
+    } else if (render_mode - 2.0).abs() < 0.1
+        || ((render_mode - 3.0).abs() >= 0.1 && script_glow_col.is_some())
+    {
+        1.0
+    } else if has_script {
+        0.0
+    } else {
+        unscripted_default_glow
+    };
+
+    (
+        glow_rgb,
+        (glow_intensity * glow_alpha_mult).clamp(0.0, 2.0),
+    )
+}
+
 struct PreparedLyricWord {
     shaped: crate::msdf::ShapedWordEm,
     word_scale: f32,
@@ -5513,6 +5651,7 @@ mod tests {
     use super::{
         ControlButton, MeasuredWord, PixelRect, controls_layout, eval_shadow_style,
         eval_word_scale_value, hit_test_controls, reflow_measured_words, resolve_bar_style,
+        resolve_text_glow, script_uses_per_char,
     };
     use musicrobo_core::style_script::{
         EvalContext, evaluate_script, parse_style_script,
@@ -5770,5 +5909,57 @@ mod tests {
         assert_eq!(r_empty.tip_col, [0.2, 0.9, 0.3, 1.0]);
         assert_eq!(r_empty.glow_color, [0.2, 0.9, 0.3, 1.4]);
         assert!((r_empty.eff_bar_width - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_text_glow_handles_auto_enable_neon_gradient_and_black() {
+        let ctx = EvalContext::default();
+        let accent = [0.2, 0.8, 0.9];
+
+        // 1. `glow-color = rgb(255, 0, 128)` without `glow` auto-enables glow = 1.0 outside gradient mode.
+        let gc = evaluate_script(&parse_style_script("glow-color = rgb(255, 0, 128)"), &ctx);
+        let (rgb1, a1) = resolve_text_glow(&gc, true, 0.0, [1.0, 1.0, 1.0], false, accent, 0.0);
+        assert!((rgb1[0] - 1.0).abs() < 1e-3);
+        assert!((rgb1[1] - 0.0).abs() < 1e-3);
+        assert!((rgb1[2] - 128.0 / 255.0).abs() < 1e-3);
+        assert!((a1 - 1.0).abs() < 1e-6);
+
+        // 2. `glow = rgb(0, 255, 0)` shorthand also works as RGB glow with intensity 1.0.
+        let gs = evaluate_script(&parse_style_script("glow = rgb(0, 255, 0)"), &ctx);
+        let (rgb2, a2) = resolve_text_glow(&gs, true, 0.0, [1.0, 1.0, 1.0], false, accent, 0.0);
+        assert_eq!(rgb2, [0.0, 1.0, 0.0]);
+        assert!((a2 - 1.0).abs() < 1e-6);
+
+        // 3. `type = neon` + `color = red` without `glow-color` uses red (no album accent leak).
+        let neon_red = evaluate_script(&parse_style_script("type = neon\ncolor = red"), &ctx);
+        let (rgb3, a3) = resolve_text_glow(&neon_red, true, 2.0, [1.0, 0.0, 0.0], true, accent, 0.0);
+        assert_eq!(rgb3, [1.0, 0.0, 0.0]);
+        assert!((a3 - 1.0).abs() < 1e-6);
+
+        // 4. `type = gradient` + `color = white` (no `glow-color`) sets darker bottom stop (0.45) and glow = 0.
+        let grad_white = evaluate_script(&parse_style_script("type = gradient\ncolor = white"), &ctx);
+        let (rgb4, a4) =
+            resolve_text_glow(&grad_white, true, 3.0, [1.0, 1.0, 1.0], true, accent, 0.0);
+        assert!((rgb4[0] - 0.45).abs() < 1e-4);
+        assert!((a4 - 0.0).abs() < 1e-6);
+
+        // 5. `type = gradient` + `glow-color = #000000` preserves true black bottom stop and does NOT auto-enable glow.
+        let grad_black = evaluate_script(
+            &parse_style_script("type = gradient\ncolor = white\nglow-color = #000000"),
+            &ctx,
+        );
+        let (rgb5, a5) =
+            resolve_text_glow(&grad_black, true, 3.0, [1.0, 1.0, 1.0], true, accent, 0.0);
+        assert_eq!(rgb5, [0.0, 0.0, 0.0]);
+        assert!((a5 - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn script_uses_per_char_matches_underscore_and_hyphen_forms() {
+        assert!(script_uses_per_char("color = rainbow(char_t)"));
+        assert!(script_uses_per_char("color = rainbow(char-t)"));
+        assert!(script_uses_per_char("rotation = char-idx * 5"));
+        assert!(script_uses_per_char("offset-y = sin(CHAR-T * 6.28) * 10"));
+        assert!(!script_uses_per_char("color = rainbow(word_t)"));
     }
 }

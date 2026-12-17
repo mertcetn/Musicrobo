@@ -218,13 +218,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if mode == 2 {
         // Neon bloom: bright core + luminous edge halo.
-        body_rgb = mix(in.glow_color.rgb, vec3<f32>(1.0, 1.0, 1.0), fill_cov * 0.72);
+        body_rgb = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), fill_cov * 0.72);
         glow_decay = 0.28;
         glow_gain = 0.55;
     } else if mode == 3 {
-        // Vertical two-stop gradient across glyph height.
-        let bot_rgb = select(in.color.rgb * 0.45, in.glow_color.rgb, length(in.glow_color.rgb) > 0.01);
-        body_rgb = mix(in.color.rgb, bot_rgb, clamp(in.local_uv_anim.y, 0.0, 1.0));
+        // Vertical two-stop gradient across glyph height (exact bottom stop supplied by CPU).
+        body_rgb = mix(in.color.rgb, in.glow_color.rgb, clamp(in.local_uv_anim.y, 0.0, 1.0));
     }
 
     let body_alpha = fill_cov * in.color.a;
