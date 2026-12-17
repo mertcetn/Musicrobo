@@ -528,7 +528,7 @@ struct CachedPhrase {
 struct LyricsDirtyInfo {
     phrase_key: String,
     line_idx: usize,
-    words: Vec<(u8, u8, u16, u8)>,
+    words: Vec<(u8, u8, u16, u8, i16)>,
     script_hash: u64,
     dynamic_tick: u32,
 }
@@ -809,7 +809,7 @@ enum WidgetDirtySignature {
     Lyrics {
         phrase_key: String,
         line_idx: usize,
-        words: Vec<(u8, u8, u16, u8)>,
+        words: Vec<(u8, u8, u16, u8, i16)>,
         accent_bits: [u32; 3],
         accent_hi_bits: [u32; 3],
         wallpaper_bits: [u32; 3],
@@ -2954,12 +2954,24 @@ impl VisualizerSceneRenderer {
         let skew_x = clock_eval.get_f32("skew").unwrap_or(0.0).clamp(-1.5, 1.5);
         let (mirror_x, mirror_y) = parse_mirrored(&clock_eval);
 
+        let (align_v, align_h) = parse_box_start_alignment(clock_eval.get_ident("start"));
+        let pad = 6.0 * ui_scale;
         let off_x = clock_eval.get_f32("offset_x").unwrap_or(0.0) * ui_scale;
         let off_y = (clock_eval.get_f32("offset_y").unwrap_or(0.0)
             + clock_eval.get_f32("position").unwrap_or(0.0))
             * ui_scale;
-        let baseline_x = rect.center_x() - total_w_px * 0.5 + off_x;
-        let baseline_y = rect.center_y() + max_font_px * 0.34 + off_y;
+        let baseline_x = match align_h {
+            AlignH::Left => rect.left + pad + off_x,
+            AlignH::Center => rect.center_x() - total_w_px * 0.5 + off_x,
+            AlignH::Right => (rect.right - pad - total_w_px).max(rect.left + pad) + off_x,
+        };
+        let baseline_y = match align_v {
+            AlignV::Top => rect.top + pad + max_font_px * 0.85 + off_y,
+            AlignV::Middle => rect.center_y() + max_font_px * 0.34 + off_y,
+            AlignV::Bottom => (rect.bottom - pad - max_font_px * 0.28)
+                .max(rect.top + pad + max_font_px * 0.85)
+                + off_y,
+        };
         let pivot = [baseline_x + total_w_px * 0.5, baseline_y - max_font_px * 0.34];
 
         let mut clock_shadows = Vec::with_capacity(shaped.glyphs.len());
@@ -3314,7 +3326,7 @@ impl VisualizerSceneRenderer {
             });
         }
 
-        let mut word_sig: Vec<(u8, u8, u16, u8)> = Vec::new();
+        let mut word_sig: Vec<(u8, u8, u16, u8, i16)> = Vec::new();
         if let Some(ref cached) = self.cached_phrase {
             let layout = &cached.layout;
             let base_font = scaled_font;
@@ -3695,6 +3707,7 @@ impl VisualizerSceneRenderer {
             }
 
             // Pass 2: Reflow all words from true shaped sizes so words and rows never collide.
+            let (align_v, align_h) = parse_box_start_alignment(line_eval.get_ident("start"));
             let max_line_width = (rect.width() - 12.0 * ui_scale).max(60.0 * ui_scale);
             let (positions, total_height) = reflow_measured_words(
                 &measured_words,
@@ -3703,8 +3716,16 @@ impl VisualizerSceneRenderer {
                 base_font * 0.34,
                 6.0 * ui_scale,
                 is_rtl,
+                align_h,
+                6.0 * ui_scale,
             );
-            let vert_pad = ((rect.height() - total_height) * 0.5).max(4.0 * ui_scale);
+            let vert_pad = match align_v {
+                AlignV::Top => 4.0 * ui_scale,
+                AlignV::Middle => ((rect.height() - total_height) * 0.5).max(4.0 * ui_scale),
+                AlignV::Bottom => {
+                    (rect.height() - total_height - 4.0 * ui_scale).max(4.0 * ui_scale)
+                }
+            };
 
             // Pass 3: Emit GPU glyph & decoration instances.
             for (w_idx, prep) in prepared_words.into_iter().enumerate() {
@@ -3733,6 +3754,9 @@ impl VisualizerSceneRenderer {
                         .round()
                         .clamp(0.0, u16::MAX as f32) as u16,
                     (prep.glow_alpha * 30.0).round().clamp(0.0, 255.0) as u8,
+                    (prep.anim_y_off * 10.0)
+                        .round()
+                        .clamp(i16::MIN as f32, i16::MAX as f32) as i16,
                 ));
 
                 let mut word_shadows = Vec::with_capacity(prep.shaped.glyphs.len());
@@ -4628,7 +4652,27 @@ impl VisualizerSceneRenderer {
                         accent_hi,
                         &mut lyrics_instances,
                     ) else {
-                        // Detach empty Lyrics visual during instrumental breaks / no lyrics.
+                        // Clear the surface to transparent before detaching so the previous phrase
+                        // never flashes briefly when re-attaching for the next line.
+                        if let Some(mut slot) = self.widget_surfaces.remove(&widget.id) {
+                            if slot.last_dirty.is_some() {
+                                match slot.surface.get_current_texture() {
+                                    wgpu::CurrentSurfaceTexture::Success(frame)
+                                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                                        self.encode_and_present_frame(frame, false, 0, 0, 0, &[]);
+                                        slot.last_dirty = None;
+                                    }
+                                    wgpu::CurrentSurfaceTexture::Lost
+                                    | wgpu::CurrentSurfaceTexture::Outdated => {
+                                        slot.surface.configure(&self.device, &slot.config);
+                                        slot.last_dirty = None;
+                                        needs_commit = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.widget_surfaces.insert(widget.id.clone(), slot);
+                        }
                         continue;
                     };
                     WidgetDirtySignature::Lyrics {
@@ -5044,9 +5088,46 @@ struct ReflowedWordPos {
     baseline_y: f32,
 }
 
-/// Wraps and centers pre-measured words into rows using their true shaped widths and heights
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlignH {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlignV {
+    Top,
+    Middle,
+    Bottom,
+}
+
+fn parse_box_start_alignment(raw: Option<&str>) -> (AlignV, AlignH) {
+    let mut v = AlignV::Middle;
+    let mut h = AlignH::Center;
+    let Some(text) = raw else {
+        return (v, h);
+    };
+    for tok in text.split([',', ' ', '\t', '-', '_']) {
+        match tok.trim().to_ascii_lowercase().as_str() {
+            "top" | "up" => v = AlignV::Top,
+            "bottom" | "down" => v = AlignV::Bottom,
+            "middle" | "center" => {
+                // Keep vertical middle unless another vertical token already specified it,
+                // and leave horizontal center unless left/right was explicitly set.
+            }
+            "left" => h = AlignH::Left,
+            "right" => h = AlignH::Right,
+            _ => {}
+        }
+    }
+    (v, h)
+}
+
+/// Wraps and aligns pre-measured words into rows using their true shaped widths and heights
 /// so script `size`, `font-family`, `weight`, `letter-spacing`, or per-character `size` overrides
 /// never cause words or lines to overlap.
+#[allow(clippy::too_many_arguments)]
 fn reflow_measured_words(
     words: &[MeasuredWord],
     rect_width: f32,
@@ -5054,6 +5135,8 @@ fn reflow_measured_words(
     space_gap_base: f32,
     line_gap_min: f32,
     is_rtl: bool,
+    align_h: AlignH,
+    pad_x: f32,
 ) -> (Vec<ReflowedWordPos>, f32) {
     if words.is_empty() {
         return (Vec::new(), 0.0);
@@ -5126,7 +5209,11 @@ fn reflow_measured_words(
         y_cursor += row_ascent + row_descent + row_gap;
 
         if is_rtl {
-            let mut x_right = (rect_width + row_w) * 0.5;
+            let mut x_right = match align_h {
+                AlignH::Left => pad_x + row_w,
+                AlignH::Center => (rect_width + row_w) * 0.5,
+                AlignH::Right => (rect_width - pad_x).max(row_w),
+            };
             for (pos_in_row, &w_idx) in row.iter().enumerate() {
                 let w = &words[w_idx];
                 let center_x = x_right - w.width_px * 0.5;
@@ -5141,7 +5228,11 @@ fn reflow_measured_words(
                 }
             }
         } else {
-            let mut x_left = (rect_width - row_w) * 0.5;
+            let mut x_left = match align_h {
+                AlignH::Left => pad_x,
+                AlignH::Center => (rect_width - row_w) * 0.5,
+                AlignH::Right => (rect_width - pad_x - row_w).max(pad_x),
+            };
             for (pos_in_row, &w_idx) in row.iter().enumerate() {
                 let w = &words[w_idx];
                 let center_x = x_left + w.width_px * 0.5;
@@ -5480,7 +5571,8 @@ fn eval_scripted_word_motion(
     match anim_mode {
         "fade" => (1.0, spring_alpha, spring_glow * 0.5, 0.0),
         "slide-up" | "slide_up" => {
-            let y_off = (1.0 - t) * (1.0 - t) * 18.0 * ui_scale;
+            let inv = 1.0 - t;
+            let y_off = inv * inv * inv * 18.0 * ui_scale;
             (1.0, spring_alpha, spring_glow * 0.6, y_off)
         }
         "typewriter" => {
@@ -5649,9 +5741,9 @@ fn format_playback_labels(
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlButton, MeasuredWord, PixelRect, controls_layout, eval_shadow_style,
-        eval_word_scale_value, hit_test_controls, reflow_measured_words, resolve_bar_style,
-        resolve_text_glow, script_uses_per_char,
+        AlignH, AlignV, ControlButton, MeasuredWord, PixelRect, controls_layout,
+        eval_shadow_style, eval_word_scale_value, hit_test_controls, parse_box_start_alignment,
+        reflow_measured_words, resolve_bar_style, resolve_text_glow, script_uses_per_char,
     };
     use musicrobo_core::style_script::{
         EvalContext, evaluate_script, parse_style_script,
@@ -5768,7 +5860,16 @@ mod tests {
         ];
 
         for is_rtl in [false, true] {
-            let (positions, total_h) = reflow_measured_words(&words, 360.0, 340.0, 12.0, 6.0, is_rtl);
+            let (positions, total_h) = reflow_measured_words(
+                &words,
+                360.0,
+                340.0,
+                12.0,
+                6.0,
+                is_rtl,
+                AlignH::Center,
+                6.0,
+            );
             assert!(total_h > 0.0);
             assert_eq!(positions.len(), words.len());
 
@@ -5961,5 +6062,46 @@ mod tests {
         assert!(script_uses_per_char("rotation = char-idx * 5"));
         assert!(script_uses_per_char("offset-y = sin(CHAR-T * 6.28) * 10"));
         assert!(!script_uses_per_char("color = rainbow(word_t)"));
+    }
+
+    #[test]
+    fn parse_box_start_alignment_handles_all_corners_and_orders() {
+        assert_eq!(parse_box_start_alignment(None), (AlignV::Middle, AlignH::Center));
+        assert_eq!(
+            parse_box_start_alignment(Some("middle, middle")),
+            (AlignV::Middle, AlignH::Center)
+        );
+        assert_eq!(
+            parse_box_start_alignment(Some("top, left")),
+            (AlignV::Top, AlignH::Left)
+        );
+        assert_eq!(
+            parse_box_start_alignment(Some("bottom, right")),
+            (AlignV::Bottom, AlignH::Right)
+        );
+        assert_eq!(
+            parse_box_start_alignment(Some("right top")),
+            (AlignV::Top, AlignH::Right)
+        );
+    }
+
+    #[test]
+    fn reflow_measured_words_respects_left_center_right_alignment() {
+        let words = vec![MeasuredWord {
+            width_px: 80.0,
+            max_font_px: 30.0,
+            extra_x: 0.0,
+            extra_y: 0.0,
+        }];
+        let (pos_l, _) =
+            reflow_measured_words(&words, 300.0, 280.0, 10.0, 6.0, false, AlignH::Left, 10.0);
+        let (pos_c, _) =
+            reflow_measured_words(&words, 300.0, 280.0, 10.0, 6.0, false, AlignH::Center, 10.0);
+        let (pos_r, _) =
+            reflow_measured_words(&words, 300.0, 280.0, 10.0, 6.0, false, AlignH::Right, 10.0);
+
+        assert!((pos_l[0].center_x - 50.0).abs() < 1e-4);
+        assert!((pos_c[0].center_x - 150.0).abs() < 1e-4);
+        assert!((pos_r[0].center_x - 250.0).abs() < 1e-4);
     }
 }

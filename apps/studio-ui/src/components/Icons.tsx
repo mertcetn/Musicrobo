@@ -31,6 +31,16 @@ export const SlidersIcon: React.FC<IconProps> = ({ className }) => (
   </svg>
 );
 
+export const StarIcon: React.FC<IconProps & { filled?: boolean }> = ({ className, filled }) => (
+  <svg
+    {...baseProps}
+    fill={filled ? 'currentColor' : 'none'}
+    className={className}
+  >
+    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+  </svg>
+);
+
 export const BezierIcon: React.FC<IconProps> = ({ className }) => (
   <svg {...baseProps} className={className}>
     <circle cx="5" cy="18" r="2.5" />
@@ -256,6 +266,16 @@ export const PresetSpecimen: React.FC<{ name: string }> = ({ name }) => {
         <line x1="30" y1="20" x2="33" y2="20" stroke="#e5a03b" strokeWidth="1.5" strokeLinecap="round" />
         <line x1="10.8" y1="10.8" x2="13" y2="13" stroke="#a1a1a6" strokeWidth="1.5" strokeLinecap="round" />
         <line x1="29.2" y1="10.8" x2="27" y2="13" stroke="#ededed" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  if (name === 'Clock Circle') {
+    return (
+      <svg {...common}>
+        <rect x="0.5" y="0.5" width="39" height="39" rx="7.5" fill="#111112" stroke="rgba(237,237,237,0.08)" />
+        <circle cx="20" cy="20" r="10.5" stroke="#38d6f5" strokeWidth="1.25" strokeDasharray="1.8 2.2" />
+        <rect x="13" y="16.5" width="14" height="7" rx="2" stroke="#ededed" strokeWidth="1.2" />
       </svg>
     );
   }

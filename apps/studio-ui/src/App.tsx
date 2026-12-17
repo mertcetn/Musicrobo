@@ -37,6 +37,7 @@ import {
   RotateCcwIcon,
   ShapeGlyph,
   SlidersIcon,
+  StarIcon,
   TrashIcon,
   XIcon,
 } from './components/Icons';
@@ -360,6 +361,16 @@ export const App: React.FC = () => {
       const list = await invoke<UserPresetMeta[]>('restore_default_presets_cmd');
       setUserPresets(list);
       setStatusText('Restored default presets');
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  };
+
+  const handleToggleFavoritePreset = async (name: string) => {
+    try {
+      const list = await invoke<UserPresetMeta[]>('toggle_user_preset_favorite_cmd', { name });
+      setUserPresets(list);
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
@@ -700,6 +711,15 @@ export const App: React.FC = () => {
                                     {active && <span className="active-dot" aria-label="Active" />}
                                   </div>
                                   <div className="user-preset-actions">
+                                    <button
+                                      type="button"
+                                      className={up.favorite ? 'btn-fav btn-icon active' : 'btn-fav btn-icon'}
+                                      aria-label={up.favorite ? `Unfavorite ${up.name}` : `Favorite ${up.name}`}
+                                      title={up.favorite ? 'Remove from favorites' : 'Pin to favorites'}
+                                      onClick={() => void handleToggleFavoritePreset(up.name)}
+                                    >
+                                      <StarIcon filled={up.favorite} />
+                                    </button>
                                     <button
                                       type="button"
                                       className="btn-subtle"

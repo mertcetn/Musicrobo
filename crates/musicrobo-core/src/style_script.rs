@@ -271,6 +271,7 @@ const KNOWN_PROPERTIES: &[&str] = &[
     "offset_x",
     "offset_y",
     "position",
+    "start",
     "size",
     "font_family",
     "weight",
@@ -776,6 +777,54 @@ fn strip_inline_comment(line: &str) -> &str {
     line
 }
 
+fn parse_value_expr(tokens: &[Token]) -> Result<Expr, String> {
+    match tokens {
+        [Token::Ident(a), Token::Comma, Token::Ident(b)]
+        | [Token::Ident(a), Token::Ident(b)] => {
+            return Ok(Expr::Literal(StyleValue::Ident(format!("{a}, {b}"))));
+        }
+        _ => {}
+    }
+    let mut parser = TokenParser::new(tokens);
+    let value = parser.parse_expr()?;
+    if parser.pos != tokens.len() {
+        return Err("Unexpected trailing tokens in rule branch".to_string());
+    }
+    Ok(value)
+}
+
+fn split_assignment(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            continue;
+        }
+        if b == b'(' || b == b';' {
+            break;
+        }
+        if b == b':' {
+            return Some((&line[..i], &line[i + 1..]));
+        }
+        if b == b'=' {
+            let prev = i.checked_sub(1).and_then(|k| bytes.get(k)).copied();
+            let next = bytes.get(i + 1).copied();
+            if matches!(prev, Some(b'!' | b'<' | b'>' | b'=')) || next == Some(b'=') {
+                continue;
+            }
+            return Some((&line[..i], &line[i + 1..]));
+        }
+    }
+    None
+}
+
 fn parse_branch(branch_src: &str) -> Result<StyleBranch, String> {
     let tokens = tokenize_branch(branch_src)?;
     if tokens.is_empty() {
@@ -786,11 +835,7 @@ fn parse_branch(branch_src: &str) -> Result<StyleBranch, String> {
         if if_idx == 0 {
             return Err("Missing value before 'if'".to_string());
         }
-        let mut val_parser = TokenParser::new(&tokens[..if_idx]);
-        let value = val_parser.parse_expr()?;
-        if val_parser.pos != if_idx {
-            return Err("Unexpected extra tokens before 'if'".to_string());
-        }
+        let value = parse_value_expr(&tokens[..if_idx])?;
         let mut cond_parser = TokenParser::new(&tokens[if_idx + 1..]);
         let condition = cond_parser.parse_expr()?;
         if cond_parser.pos != tokens.len() - (if_idx + 1) {
@@ -815,11 +860,7 @@ fn parse_branch(branch_src: &str) -> Result<StyleBranch, String> {
         return Err("Missing fallback value around 'else'".to_string());
     }
 
-    let mut parser = TokenParser::new(expr_tokens);
-    let value = parser.parse_expr()?;
-    if parser.pos != expr_tokens.len() {
-        return Err("Unexpected trailing tokens in rule branch".to_string());
-    }
+    let value = parse_value_expr(expr_tokens)?;
     Ok(StyleBranch {
         value,
         condition: None,
@@ -843,7 +884,7 @@ pub fn parse_style_script(src: &str) -> ParsedStyleScript {
             continue;
         }
 
-        let Some((lhs, rhs)) = line.split_once('=') else {
+        let Some((lhs, rhs)) = split_assignment(line) else {
             parsed.diagnostics.push(StyleDiagnostic {
                 line: line_no,
                 message: "Expected `property = value` assignment".to_string(),
@@ -1442,5 +1483,48 @@ mod tests {
         assert!((twp[0] - 0.9).abs() < 1e-4);
         assert!((twp[1] - 0.25).abs() < 1e-4);
         assert!((twp[2] - 0.7).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_colon_assignments_and_start_alignment_pairs() {
+        let p_mid = parse_style_script("start: middle, middle");
+        assert!(p_mid.diagnostics.is_empty(), "{:?}", p_mid.diagnostics);
+        assert_eq!(
+            evaluate_script(&p_mid, &EvalContext::default()).get_ident("start"),
+            Some("middle, middle")
+        );
+
+        let p_tl = parse_style_script("start: top, left");
+        assert!(p_tl.diagnostics.is_empty(), "{:?}", p_tl.diagnostics);
+        assert_eq!(
+            evaluate_script(&p_tl, &EvalContext::default()).get_ident("start"),
+            Some("top, left")
+        );
+
+        let p_br = parse_style_script("start: bottom, right");
+        assert!(p_br.diagnostics.is_empty(), "{:?}", p_br.diagnostics);
+        assert_eq!(
+            evaluate_script(&p_br, &EvalContext::default()).get_ident("start"),
+            Some("bottom, right")
+        );
+
+        let p_cond = parse_style_script("start = top, left if emphasis; bottom, right else");
+        assert!(p_cond.diagnostics.is_empty(), "{:?}", p_cond.diagnostics);
+        let ctx_e = EvalContext {
+            emphasis: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_script(&p_cond, &ctx_e).get_ident("start"),
+            Some("top, left")
+        );
+        let ctx_n = EvalContext {
+            emphasis: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_script(&p_cond, &ctx_n).get_ident("start"),
+            Some("bottom, right")
+        );
     }
 }

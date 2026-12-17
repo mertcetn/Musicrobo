@@ -5,7 +5,7 @@ use musicrobo_core::{
     default_daemon_state_path, default_presets_dir, default_profile_path, delete_user_preset,
     list_user_presets, load_daemon_state, load_or_create_profile, load_user_preset,
     rename_user_preset, restore_default_presets, save_profile, save_user_preset,
-    validate_style_script,
+    toggle_user_preset_favorite, validate_style_script,
 };
 use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
@@ -247,6 +247,12 @@ fn restore_default_presets_cmd() -> Result<Vec<UserPresetMeta>, String> {
     restore_default_presets(&dir)
 }
 
+#[tauri::command]
+fn toggle_user_preset_favorite_cmd(name: String) -> Result<Vec<UserPresetMeta>, String> {
+    let dir = default_presets_dir();
+    toggle_user_preset_favorite(&dir, &name)
+}
+
 fn main() {
     tauri::Builder::default()
         .on_window_event(|window, event| {
@@ -271,6 +277,7 @@ fn main() {
             rename_user_preset_cmd,
             delete_user_preset_cmd,
             restore_default_presets_cmd,
+            toggle_user_preset_favorite_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Musicrobo Studio")

@@ -484,6 +484,30 @@ textarea {
   padding: 0;
 }
 
+.btn-fav {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 8px;
+  height: 32px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+
+.btn-fav:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+}
+
+.btn-fav.active {
+  color: #f5b942;
+  background: rgba(245, 185, 66, 0.12);
+  border-color: rgba(245, 185, 66, 0.34);
+}
+
 /* Segmented Controls */
 .segmented {
   display: inline-flex;

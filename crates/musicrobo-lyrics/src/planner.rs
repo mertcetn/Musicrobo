@@ -202,7 +202,7 @@ pub fn evaluate_word_motion(
         1.0
     };
 
-    let fade_in = (since_start / 0.075).clamp(0.0, 1.0);
+    let fade_in = ((since_start + 0.008) / 0.075).clamp(0.0, 1.0);
     let fade_out = if position_ms > line_end_ms {
         let over = (position_ms - line_end_ms) as f32 / 340.0;
         (1.0 - over).clamp(0.0, 1.0)

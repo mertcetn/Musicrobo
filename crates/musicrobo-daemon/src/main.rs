@@ -102,10 +102,29 @@ impl PlaybackClock {
             session.is_playing,
         );
 
-        let needs_reanchor = self.track_key != key
-            || self.last_playing != session.is_playing
-            || self.last_updated_ticks != session.last_updated_win_ticks
+        let same_playing_track =
+            self.track_key == key && self.last_playing && session.is_playing;
+        let ticks_or_pos_changed = self.last_updated_ticks != session.last_updated_win_ticks
             || self.last_raw_pos_ms != session.raw_position_ms;
+
+        if same_playing_track && ticks_or_pos_changed {
+            let current_pos = extrapolate_position_ms(
+                self.anchor_pos_ms,
+                self.anchor_instant.elapsed().as_millis() as i64,
+                session.playback_rate,
+                session.duration_ms,
+                true,
+            );
+            // Suppress small backward SMTC poll jitter (< 900ms) so newly revealed lines never
+            // snap back behind their start timestamp and flicker.
+            if incoming_pos < current_pos && current_pos - incoming_pos < 900 {
+                self.last_updated_ticks = session.last_updated_win_ticks;
+                self.last_raw_pos_ms = session.raw_position_ms;
+                return current_pos;
+            }
+        }
+
+        let needs_reanchor = !same_playing_track || ticks_or_pos_changed;
 
         if needs_reanchor {
             self.track_key = key;

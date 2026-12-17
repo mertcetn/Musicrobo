@@ -6,10 +6,11 @@ Musicrobo's **Style Script** is a lightweight CSS-like rule language evaluated i
 
 ## 1. Rule Syntax & Evaluation
 
-Each non-empty line defines one property assignment:
+Each non-empty line defines one property assignment (either `=` or CSS-style `:`):
 
 ```txt
 property = expression
+property: value
 ```
 
 You can chain conditional branches separated by semicolons `;`. Branches are evaluated **from left to right**; the first branch whose condition evaluates to truthy wins:
@@ -154,6 +155,7 @@ Every color property (`color`, `border-color`, `background-color`, `glow-color`,
 | `mirrored` | `x` \| `horizontal` \| `y` \| `vertical` \| `xy` \| `both` \| `bool` | `none` | Mirrors each word horizontally and/or vertically. |
 | `scale-x` / `scale-y` | Float `0.2` .. `4.0` | `1.0` | Stretches glyphs independently along the X or Y axis (`stretch-x` / `stretch-y` aliases supported). |
 | `offset-x` / `offset-y` | Float (px) | `0.0` | Pixel offset (`position` is accepted as an alias for `offset-y`). |
+| `start` | `top\|middle\|bottom, left\|middle\|right` | `middle, middle` | Sets the starting corner / anchor inside the widget box (supports CSS syntax `start: top, left` or `start = bottom, right`). |
 | `anim` | `spring` \| `fade` \| `slide-up` \| `typewriter` \| `bounce` | `spring` | Per-word entrance motion preset. |
 
 ---

@@ -11,7 +11,7 @@ pub use profile::{
     default_daemon_state_path, default_presets_dir, default_profile_path, delete_user_preset,
     ensure_default_presets, list_user_presets, load_daemon_state, load_or_create_profile,
     load_user_preset, rename_user_preset, restore_default_presets, save_daemon_state, save_profile,
-    save_user_preset,
+    save_user_preset, toggle_user_preset_favorite,
 };
 pub use scene::{
     DragHandle, EditHit, PixelRect, SnapGuides, apply_drag_and_snap, hit_test_widgets,

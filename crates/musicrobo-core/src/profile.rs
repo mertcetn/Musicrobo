@@ -294,6 +294,8 @@ pub struct WidgetProfile {
     pub profile_name: String,
     #[serde(default)]
     pub target_monitor: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
     #[serde(default = "default_max_fps")]
     pub max_fps: u32,
     #[serde(default = "default_render_scale")]
@@ -306,7 +308,7 @@ pub struct WidgetProfile {
 impl WidgetProfile {
     /// Lists the built-in curated aesthetic presets seeded into Studio on first launch.
     pub fn preset_names() -> &'static [&'static str] {
-        &["Cosmic Clarity", "Minimal Wave"]
+        &["Cosmic Clarity", "Minimal Wave", "Clock Circle"]
     }
 
     /// Builds one of the built-in curated presets by display name.
@@ -336,8 +338,99 @@ impl WidgetProfile {
                 }
                 Some(profile)
             }
+            "Clock Circle" => Some(Self::clock_circle()),
             _ => None,
         }
+    }
+
+    /// Hollow mono clock framed inside a custom circular sharp-bar ring with bouncing neon lyrics.
+    pub fn clock_circle() -> Self {
+        let mut profile = Self::default_cosmic_clarity();
+        profile.profile_name = "Clock Circle".to_string();
+
+        if let Some(vis) = profile
+            .widgets
+            .iter_mut()
+            .find(|w| w.kind == WidgetKind::Visualizer)
+        {
+            vis.bounds = NormalizedRect {
+                x: 0.51,
+                y: 0.42902777,
+                width: 0.22833331,
+                height: 0.41740745,
+            };
+            vis.style.bar_count = 100;
+            vis.style.palette_mode = PaletteMode::Custom;
+            vis.style.show_album_art = false;
+            vis.style.shape_mode = ShapeMode::CustomSvg;
+            vis.style.custom_shape = CustomShapeDef {
+                name: "Clock Circle".to_string(),
+                svg_path_or_doc: "<svg width=\"100\" height=\"100\" viewBox=\"0 0 100 100\" xmlns=\"http://www.w3.org/2000/svg\">\n  <circle cx=\"50\" cy=\"50\" r=\"40\" fill=\"none\" stroke=\"white\" stroke-width=\"0.2\" />\n</svg>\n".to_string(),
+                control_points: Vec::new(),
+                closed: true,
+                show_contour: true,
+                scale: 1.15,
+                contour_thickness: 1.0,
+                rotation_deg: 0.0,
+                aspect_mode: ShapeAspectMode::Fit,
+                pulse_strength: 1.0,
+                preserve_svg_colors: false,
+                max_contours: 128,
+                show_svg_artwork: true,
+            };
+            vis.style.bar_width = 1.0;
+            vis.style.bar_spacing = 0.55;
+            vis.style.bar_shape = BarShape::Sharp;
+            vis.style.bar_direction = BarDirection::Outward;
+            vis.style.bar_style_script = "color=wallpaper-primary\n".to_string();
+        }
+
+        if let Some(ctrl) = profile
+            .widgets
+            .iter_mut()
+            .find(|w| w.kind == WidgetKind::PlaybackControls)
+        {
+            ctrl.bounds = NormalizedRect {
+                x: 0.51,
+                y: 0.8888889,
+                width: 0.325,
+                height: 0.11851852,
+            };
+        }
+
+        if let Some(clock) = profile
+            .widgets
+            .iter_mut()
+            .find(|w| w.kind == WidgetKind::ClockInfo)
+        {
+            clock.bounds = NormalizedRect {
+                x: 0.51,
+                y: 0.42902777,
+                width: 0.26666668,
+                height: 0.35435182,
+            };
+            clock.style.clock_font_size = 36.0;
+            clock.style.clock_style_script =
+                "size=3\ntransparency=1\nborder=2\nfont-family=Mono".to_string();
+        }
+
+        if let Some(lyrics) = profile
+            .widgets
+            .iter_mut()
+            .find(|w| w.kind == WidgetKind::KineticLyrics)
+        {
+            lyrics.bounds = NormalizedRect {
+                x: 0.17083333,
+                y: 0.42902777,
+                width: 0.29166666,
+                height: 0.41740745,
+            };
+            lyrics.style.lyrics_offset_ms = -100;
+            lyrics.style.lyrics_style_script =
+                "direction = auto\ntype = neon\nglow-color = album_secondary\nglow = 1.3 if emphasis; 0.8 else\nanim=bounce\nrotation=randfloat(-6,6)".to_string();
+        }
+
+        profile
     }
 
     /// Default layout inspired by the Cosmic Clarity desktop aesthetic:
@@ -347,6 +440,7 @@ impl WidgetProfile {
             version: 1,
             profile_name: "Cosmic Clarity".to_string(),
             target_monitor: None,
+            favorite: false,
             max_fps: default_max_fps(),
             render_scale: default_render_scale(),
             audio_source: AudioSourcePreference::AutoActiveSmtc,
@@ -481,6 +575,8 @@ pub fn load_daemon_state(path: &Path) -> DaemonRuntimeState {
 pub struct UserPresetMeta {
     pub name: String,
     pub file_stem: String,
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 fn sanitize_preset_stem(raw: &str) -> Result<String, String> {
@@ -589,18 +685,29 @@ pub fn list_user_presets(dir: &Path) -> Result<Vec<UserPresetMeta>, String> {
         if stem.is_empty() {
             continue;
         }
-        let display = fs::read_to_string(&path)
+        let (display, favorite) = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<WidgetProfile>(&raw).ok())
-            .map(|p| p.profile_name)
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| stem.clone());
+            .map(|p| {
+                let name = if p.profile_name.trim().is_empty() {
+                    stem.clone()
+                } else {
+                    p.profile_name
+                };
+                (name, p.favorite)
+            })
+            .unwrap_or_else(|| (stem.clone(), false));
         items.push(UserPresetMeta {
             name: display,
             file_stem: stem,
+            favorite,
         });
     }
-    items.sort_by_key(|a| a.name.to_ascii_lowercase());
+    items.sort_by(|a, b| {
+        b.favorite
+            .cmp(&a.favorite)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
     Ok(items)
 }
 
@@ -619,10 +726,18 @@ pub fn save_user_preset(
     let mut stored = profile.clone();
     stored.profile_name = display.to_string();
     let path = dir.join(format!("{stem}.json"));
+    if !stored.favorite
+        && path.exists()
+        && let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(prev) = serde_json::from_str::<WidgetProfile>(&raw)
+    {
+        stored.favorite = prev.favorite;
+    }
     save_profile(&path, &stored)?;
     Ok(UserPresetMeta {
         name: display.to_string(),
         file_stem: stem,
+        favorite: stored.favorite,
     })
 }
 
@@ -655,7 +770,16 @@ pub fn rename_user_preset(
     Ok(UserPresetMeta {
         name: new_display.to_string(),
         file_stem: new_stem,
+        favorite: profile.favorite,
     })
+}
+
+pub fn toggle_user_preset_favorite(dir: &Path, name: &str) -> Result<Vec<UserPresetMeta>, String> {
+    let path = resolve_preset_path(dir, name)?;
+    let mut profile = load_or_create_profile(&path)?;
+    profile.favorite = !profile.favorite;
+    save_profile(&path, &profile)?;
+    list_user_presets(dir)
 }
 
 pub fn delete_user_preset(dir: &Path, name: &str) -> Result<(), String> {
@@ -920,7 +1044,7 @@ mod tests {
 
         let meta = save_user_preset(&temp_dir, "My Neon Club", &prof).unwrap();
         assert_eq!(meta.file_stem, "my-neon-club");
-        assert_eq!(list_user_presets(&temp_dir).unwrap().len(), 3);
+        assert_eq!(list_user_presets(&temp_dir).unwrap().len(), 4);
 
         let loaded = load_user_preset(&temp_dir, "My Neon Club").unwrap();
         assert_eq!(loaded.widgets[0].style.bar_shape, BarShape::Needle);
@@ -931,7 +1055,7 @@ mod tests {
         assert!(load_user_preset(&temp_dir, "Midnight Drive").is_ok());
 
         delete_user_preset(&temp_dir, "Midnight Drive").unwrap();
-        assert_eq!(list_user_presets(&temp_dir).unwrap().len(), 2);
+        assert_eq!(list_user_presets(&temp_dir).unwrap().len(), 3);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -946,16 +1070,47 @@ mod tests {
 
         let initial = list_user_presets(&temp_dir).unwrap();
         let names: Vec<&str> = initial.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, vec!["Cosmic Clarity", "Minimal Wave"]);
+        assert_eq!(names, vec!["Clock Circle", "Cosmic Clarity", "Minimal Wave"]);
 
         delete_user_preset(&temp_dir, "Minimal Wave").unwrap();
         let after_delete = list_user_presets(&temp_dir).unwrap();
-        assert_eq!(after_delete.len(), 1);
-        assert_eq!(after_delete[0].name, "Cosmic Clarity");
+        assert_eq!(after_delete.len(), 2);
+        assert_eq!(after_delete[0].name, "Clock Circle");
 
         let restored = restore_default_presets(&temp_dir).unwrap();
         let restored_names: Vec<&str> = restored.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(restored_names, vec!["Cosmic Clarity", "Minimal Wave"]);
+        assert_eq!(restored_names, vec!["Clock Circle", "Cosmic Clarity", "Minimal Wave"]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn favorite_presets_sort_first_and_persist_across_rename() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "musicrobo-fav-preset-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let initial = list_user_presets(&temp_dir).unwrap();
+        assert!(initial.iter().all(|p| !p.favorite));
+        assert_eq!(initial[0].name, "Clock Circle");
+
+        let after_fav = toggle_user_preset_favorite(&temp_dir, "Minimal Wave").unwrap();
+        assert!(after_fav[0].favorite);
+        assert_eq!(after_fav[0].name, "Minimal Wave");
+        assert!(!after_fav[1].favorite);
+
+        // Renaming preserves favorite flag and keeps it pinned above non-favorites.
+        let renamed = rename_user_preset(&temp_dir, "Minimal Wave", "Zebra Wave").unwrap();
+        assert!(renamed.favorite);
+        let listed = list_user_presets(&temp_dir).unwrap();
+        assert_eq!(listed[0].name, "Zebra Wave");
+        assert!(listed[0].favorite);
+
+        // Overwriting via save_user_preset preserves favorite status unless cleared explicitly.
+        let resaved = save_user_preset(&temp_dir, "Zebra Wave", &WidgetProfile::default_cosmic_clarity()).unwrap();
+        assert!(resaved.favorite);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

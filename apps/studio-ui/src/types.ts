@@ -110,6 +110,7 @@ export interface SvgComplexityReport {
 export interface UserPresetMeta {
   name: string;
   file_stem: string;
+  favorite: boolean;
 }
 
 export interface RuntimeSyncState {
