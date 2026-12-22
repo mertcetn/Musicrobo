@@ -104,9 +104,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if u.glow_intensity > 0.01 {
         let neon_ring = exp(-ring_dist * 110.0) * (0.45 + u.rms * 0.55);
         ring_line = mix(crisp_ring, neon_ring, clamp(u.glow_intensity, 0.0, 1.0));
+        let radial_edge_fade = 1.0 - smoothstep(1.10, 1.34, r);
         aura_glow = exp(-abs(r - (base_radius + bar_len * 0.35)) * 7.5)
             * (0.08 + energy * 0.26)
-            * u.glow_intensity;
+            * u.glow_intensity
+            * radial_edge_fade;
     }
 
     let halo_a = clamp(ring_line * 0.85 + aura_glow, 0.0, 1.0) * (1.0 - bar_alpha);

@@ -45,6 +45,20 @@ struct VsOut {
     @location(6) glow_color: vec4<f32>,
 };
 
+fn contour_aura_px(thick: f32, glow: f32) -> f32 {
+    return clamp((12.0 + min(glow, 3.0) * 14.0) * sqrt(thick), 8.0, 44.0);
+}
+
+fn bar_glow_px(glow: f32) -> f32 {
+    return clamp(12.0 + min(glow, 3.0) * 14.0, 10.0, 46.0);
+}
+
+fn natural_bloom(dist_px: f32, max_px: f32) -> f32 {
+    let t = clamp(dist_px / max(max_px, 1.0), 0.0, 1.0);
+    let w = 1.0 - t;
+    return exp(-t * t * 5.2) * w * w;
+}
+
 @vertex
 fn vs_main(
     @builtin(vertex_index) v_idx: u32,
@@ -113,16 +127,23 @@ fn vs_main(
     let seg_len = length(delta);
     let axis = select(vec2<f32>(1.0, 0.0), delta / seg_len, seg_len > 1e-5);
     let perp = vec2<f32>(-axis.y, axis.x);
+    let axis_scale = max(length(axis * scale), 1.0);
+    let perp_scale = max(length(perp * scale), 1.0);
 
     var axis_pad = 0.015;
     var perp_pad = 0.015;
     if kind > 0.5 {
         let thick = clamp(inst.params.y, 0.25, 4.0);
         let has_aura = u.glow_intensity > 0.01 && inst.tip_color.a > 0.01;
-        let core_p = select(0.005 * thick + 0.006, 0.055 * thick + 0.008, has_aura);
-        let aura_p = select(0.0, 0.16 * sqrt(thick) + 0.008, has_aura);
-        perp_pad = min(max(core_p, aura_p), 0.35);
-        axis_pad = min(perp_pad, select(0.006 * thick + 0.006, 0.08 * thick + 0.015, has_aura));
+        if has_aura {
+            let pad_px = max(6.0 * thick + 4.0, contour_aura_px(thick, u.glow_intensity)) + 2.0;
+            perp_pad = min(pad_px / perp_scale, 0.45);
+            axis_pad = min(pad_px / axis_scale, 0.45);
+        } else {
+            let line_px = 2.5 * thick + 2.0;
+            perp_pad = min(line_px / perp_scale, 0.08);
+            axis_pad = min(line_px / axis_scale, 0.08);
+        }
     } else {
         let bar_r = clamp(inst.params.y, 0.002, 0.06);
         let bar_shape = i32(round(inst.params.z));
@@ -135,9 +156,18 @@ fn vs_main(
             core_p = bar_r * 1.45 + 0.008;
         }
         let has_glow = inst.glow_color.a > 0.01;
-        let glow_p = select(0.0, 0.075 + min(inst.glow_color.a, 3.0) * 0.025, has_glow);
-        perp_pad = core_p + glow_p;
-        axis_pad = select(perp_pad, bar_r * 1.35 + 0.012 + select(0.0, 0.018, has_glow), bar_shape == 5);
+        if has_glow {
+            let g_px = bar_glow_px(inst.glow_color.a) + 2.0;
+            perp_pad = core_p + g_px / perp_scale;
+            axis_pad = select(
+                core_p + g_px / axis_scale,
+                bar_r * 1.35 + 0.012 + min(g_px, 14.0) / axis_scale,
+                bar_shape == 5
+            );
+        } else {
+            perp_pad = core_p;
+            axis_pad = select(core_p, bar_r * 1.35 + 0.012, bar_shape == 5);
+        }
     }
     let local_p = a + axis * (q.x * (seg_len + 2.0 * axis_pad) - axis_pad) + perp * (q.y * perp_pad);
     let pixel = u.widget_center + local_p * scale;
@@ -205,12 +235,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let h = clamp(dot(pa, ba) / ba_dot, 0.0, 1.0);
     let d_seg = length(pa - ba * h);
 
+    let scale = max(u.widget_scale, vec2<f32>(1.0, 1.0));
     if kind > 0.5 {
-        // Contour polyline segment: crisp pixel-AA line when glow is off, neon halo when enabled.
+        // Contour polyline segment: crisp pixel-AA line when glow is off, isotropic pixel bloom when enabled.
         let thick = clamp(in.params.y, 0.25, 4.0);
         let line_r = 0.0022 * thick;
         let line_aa = clamp(
-            0.75 / max(min(u.widget_scale.x, u.widget_scale.y), 1.0),
+            0.75 / max(min(scale.x, scale.y), 1.0),
             0.0008,
             max(line_r * 0.6, 0.0008)
         );
@@ -220,10 +251,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         var line_alpha = crisp_line;
         var aura_alpha = 0.0;
         if u.glow_intensity > 0.01 && in.tip_color.a > 0.01 {
-            let neon_line = exp(-d_seg * (115.0 / thick)) * (0.45 + u.rms * 0.45) * in.color.a;
+            let pa_px = pa * scale;
+            let ba_px = ba * scale;
+            let ba_px_dot = max(dot(ba_px, ba_px), 1e-4);
+            let h_px = clamp(dot(pa_px, ba_px) / ba_px_dot, 0.0, 1.0);
+            let d_seg_px = length(pa_px - ba_px * h_px);
+            let neon_line = natural_bloom(d_seg_px, 6.0 * thick + 4.0) * (0.45 + u.rms * 0.45) * in.color.a;
             line_alpha = mix(crisp_line, neon_line, clamp(u.glow_intensity, 0.0, 1.0));
-            aura_alpha = exp(-d_seg * (24.0 / sqrt(thick)))
-                * (0.045 + u.rms * 0.12)
+            aura_alpha = natural_bloom(d_seg_px, contour_aura_px(thick, u.glow_intensity))
+                * (0.06 + u.rms * 0.14)
                 * u.glow_intensity
                 * in.tip_color.a
                 * in.color.a;
@@ -239,13 +275,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Pixel-aware anti-aliasing width capped cleanly below half the bar radius so bars stay solid.
     let aa = clamp(
-        0.75 / max(min(u.widget_scale.x, u.widget_scale.y), 1.0),
+        0.75 / max(min(scale.x, scale.y), 1.0),
         0.0008,
         max(bar_radius * 0.45, 0.0008)
     );
 
     var bar_alpha = 0.0;
-    var glow_dist = max(d_seg - bar_radius, 0.0);
+    var glow_dist_px = 0.0;
+    var curve_glow_mask = 1.0;
 
     if bar_shape == 1 {
         // True signed distance to an oriented sharp rectangular bar.
@@ -258,30 +295,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let outside_v = max(vec2<f32>(along_d, perp_d), vec2<f32>(0.0, 0.0));
         let rect_d = length(outside_v) + min(max(along_d, perp_d), 0.0);
         bar_alpha = 1.0 - smoothstep(-aa, aa, rect_d);
-        glow_dist = max(rect_d, 0.0);
+        if in.glow_color.a > 0.001 {
+            let dir_scale = max(length(dir * scale), 1.0);
+            let perp_scale = max(length(perp * scale), 1.0);
+            glow_dist_px = length(vec2<f32>(outside_v.x * dir_scale, outside_v.y * perp_scale));
+        }
     } else if bar_shape == 2 {
         // Floating orb / dot at tip + subtle stem.
-        let tip_d = length(p - in.seg_b);
+        let v_tip = p - in.seg_b;
+        let tip_d = length(v_tip);
         let dot_r = bar_radius * 1.45;
         let orb_alpha = 1.0 - smoothstep(dot_r - aa, dot_r + aa, tip_d);
         let stem_aa = min(aa, max(bar_radius * 0.25, 0.0008));
         let stem_alpha = (1.0 - smoothstep(bar_radius * 0.35 - stem_aa, bar_radius * 0.35 + stem_aa, d_seg)) * 0.25;
         bar_alpha = max(orb_alpha, stem_alpha);
-        glow_dist = max(tip_d - dot_r, 0.0);
+        if in.glow_color.a > 0.001 {
+            glow_dist_px = length(v_tip * scale) * (1.0 - clamp(dot_r / max(tip_d, 1e-5), 0.0, 1.0));
+        }
     } else if bar_shape == 3 {
         // Tapered needle spike.
         let r_taper = mix(bar_radius * 1.35, bar_radius * 0.14, h);
         let n_aa = min(aa, max(r_taper * 0.5, 0.0008));
         bar_alpha = 1.0 - smoothstep(r_taper - n_aa, r_taper + n_aa, d_seg);
-        glow_dist = max(d_seg - r_taper, 0.0);
+        if in.glow_color.a > 0.001 {
+            let v_seg = pa - ba * h;
+            glow_dist_px = length(v_seg * scale) * (1.0 - clamp(r_taper / max(d_seg, 1e-5), 0.0, 1.0));
+        }
     } else if bar_shape == 4 {
         // Soft ribbon band.
         let r_rib = bar_radius * 1.9;
         bar_alpha = (1.0 - smoothstep(0.0, r_rib + aa * 2.0, d_seg)) * (0.65 + 0.35 * (1.0 - h));
-        glow_dist = max(d_seg - r_rib * 0.6, 0.0);
+        if in.glow_color.a > 0.001 {
+            let v_seg = pa - ba * h;
+            glow_dist_px = length(v_seg * scale) * (1.0 - clamp((bar_radius * 1.15) / max(d_seg, 1e-5), 0.0, 1.0));
+        }
     } else {
         // Classic rounded capsule (and continuous Curve segment bar_shape == 5).
         bar_alpha = 1.0 - smoothstep(bar_radius - aa, bar_radius + aa, d_seg);
+        if in.glow_color.a > 0.001 {
+            let v_seg = pa - ba * h;
+            glow_dist_px = length(v_seg * scale) * (1.0 - clamp(bar_radius / max(d_seg, 1e-5), 0.0, 1.0));
+            if bar_shape == 5 {
+                let seg_len = sqrt(ba_dot);
+                let dir = ba / seg_len;
+                let proj = dot(pa, dir);
+                let glow_along = max(-proj, proj - seg_len);
+                let glow_along_px = glow_along * max(length(dir * scale), 1.0);
+                curve_glow_mask = (1.0 - smoothstep(0.0, 12.0, glow_along_px)) * 0.65;
+            }
+        }
     }
 
     bar_alpha *= in.color.a;
@@ -296,15 +358,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     );
     var bar_glow = 0.0;
     if in.glow_color.a > 0.001 {
-        var curve_glow_mask = 1.0;
-        if bar_shape == 5 {
-            let seg_len = sqrt(ba_dot);
-            let proj = dot(pa, ba) / max(seg_len, 1e-6);
-            let glow_along = max(-proj, proj - seg_len);
-            curve_glow_mask = (1.0 - smoothstep(0.0, bar_radius * 1.2 + 0.008, glow_along)) * 0.65;
-        }
-        bar_glow = exp(-glow_dist * 28.0)
-            * (0.14 + energy * 0.28)
+        bar_glow = natural_bloom(glow_dist_px, bar_glow_px(in.glow_color.a))
+            * (0.16 + energy * 0.28)
             * in.glow_color.a
             * in.color.a
             * curve_glow_mask;
