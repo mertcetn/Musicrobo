@@ -118,11 +118,11 @@ fn vs_main(
     var perp_pad = 0.015;
     if kind > 0.5 {
         let thick = clamp(inst.params.y, 0.25, 4.0);
-        let core_p = 0.055 * thick + 0.008;
         let has_aura = u.glow_intensity > 0.01 && inst.tip_color.a > 0.01;
+        let core_p = select(0.005 * thick + 0.006, 0.055 * thick + 0.008, has_aura);
         let aura_p = select(0.0, 0.16 * sqrt(thick) + 0.008, has_aura);
         perp_pad = min(max(core_p, aura_p), 0.35);
-        axis_pad = min(perp_pad, 0.08 * thick + 0.015);
+        axis_pad = min(perp_pad, select(0.006 * thick + 0.006, 0.08 * thick + 0.015, has_aura));
     } else {
         let bar_r = clamp(inst.params.y, 0.002, 0.06);
         let bar_shape = i32(round(inst.params.z));
@@ -192,7 +192,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             core_rgb = textureSampleLevel(album_tex, album_sampler, art_uv, 0.0).rgb;
         }
         let hole = 1.0 - smoothstep(0.025, 0.034, r);
-        let rim = exp(-abs(r - art_radius) * 140.0) * 0.45;
+        let rim = select(0.0, exp(-abs(r - art_radius) * 140.0) * 0.45 * clamp(u.glow_intensity, 0.0, 1.0), u.glow_intensity > 0.01);
         let final_core = mix(core_rgb, vec3<f32>(0.04, 0.05, 0.08), hole * 0.85)
             + u.secondary_color.rgb * rim;
         let alpha = art_mask * 0.96;
@@ -206,11 +206,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let d_seg = length(pa - ba * h);
 
     if kind > 0.5 {
-        // Neon contour polyline segment with configurable thickness.
+        // Contour polyline segment: crisp pixel-AA line when glow is off, neon halo when enabled.
         let thick = clamp(in.params.y, 0.25, 4.0);
-        let line_alpha = exp(-d_seg * (115.0 / thick)) * (0.45 + u.rms * 0.45) * in.color.a;
+        let line_r = 0.0022 * thick;
+        let line_aa = clamp(
+            0.75 / max(min(u.widget_scale.x, u.widget_scale.y), 1.0),
+            0.0008,
+            max(line_r * 0.6, 0.0008)
+        );
+        let crisp_line = (1.0 - smoothstep(line_r - line_aa, line_r + line_aa, d_seg))
+            * (0.45 + u.rms * 0.45)
+            * in.color.a;
+        var line_alpha = crisp_line;
         var aura_alpha = 0.0;
         if u.glow_intensity > 0.01 && in.tip_color.a > 0.01 {
+            let neon_line = exp(-d_seg * (115.0 / thick)) * (0.45 + u.rms * 0.45) * in.color.a;
+            line_alpha = mix(crisp_line, neon_line, clamp(u.glow_intensity, 0.0, 1.0));
             aura_alpha = exp(-d_seg * (24.0 / sqrt(thick)))
                 * (0.045 + u.rms * 0.12)
                 * u.glow_intensity

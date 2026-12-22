@@ -95,12 +95,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let bar_color = mix(u.primary_color.rgb, u.secondary_color.rgb, clamp(energy * 0.9, 0.0, 1.0));
 
-    // Analytic soft glow around the spectrum ring.
+    // Crisp ring when glow is off, smoothly blending into neon glow halo when enabled.
     let ring_dist = abs(r - base_radius);
-    let ring_line = exp(-ring_dist * 110.0) * (0.45 + u.rms * 0.55);
-    let aura_glow = exp(-abs(r - (base_radius + bar_len * 0.35)) * 7.5)
-        * (0.08 + energy * 0.26)
-        * u.glow_intensity;
+    let ring_aa = clamp(0.75 / max(u.widget_half_size, 1.0), 0.0008, 0.0025);
+    let crisp_ring = (1.0 - smoothstep(0.0022 - ring_aa, 0.0022 + ring_aa, ring_dist)) * (0.45 + u.rms * 0.55);
+    var ring_line = crisp_ring;
+    var aura_glow = 0.0;
+    if u.glow_intensity > 0.01 {
+        let neon_ring = exp(-ring_dist * 110.0) * (0.45 + u.rms * 0.55);
+        ring_line = mix(crisp_ring, neon_ring, clamp(u.glow_intensity, 0.0, 1.0));
+        aura_glow = exp(-abs(r - (base_radius + bar_len * 0.35)) * 7.5)
+            * (0.08 + energy * 0.26)
+            * u.glow_intensity;
+    }
 
     let halo_a = clamp(ring_line * 0.85 + aura_glow, 0.0, 1.0) * (1.0 - bar_alpha);
     var out_alpha = clamp(bar_alpha + halo_a, 0.0, 1.0);
@@ -127,7 +134,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         // Subtle center vinyl spindle ring.
         let hole = 1.0 - smoothstep(0.032, 0.042, r);
-        let rim = exp(-abs(r - art_radius) * 140.0) * 0.45;
+        let rim = select(0.0, exp(-abs(r - art_radius) * 140.0) * 0.45 * clamp(u.glow_intensity, 0.0, 1.0), u.glow_intensity > 0.01);
         let final_core = mix(core_rgb, vec3<f32>(0.04, 0.05, 0.08), hole * 0.85)
             + u.secondary_color.rgb * rim;
 

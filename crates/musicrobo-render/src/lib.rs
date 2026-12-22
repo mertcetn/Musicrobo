@@ -4194,21 +4194,6 @@ impl VisualizerSceneRenderer {
 
         let show_center_art = vis.style.show_album_art && !sample_set.is_linear_wave;
         let pulse_strength = vis.style.custom_shape.pulse_strength.clamp(0.0, 3.0);
-        let uniforms = ShapeUniforms {
-            screen_size: [screen_w, screen_h],
-            widget_center: [r.center_x(), r.center_y()],
-            widget_scale: scale,
-            glow_intensity: vis.style.glow_intensity,
-            rms,
-            spin_angle: spin,
-            has_album_art: if self.has_album_art { 1.0 } else { 0.0 },
-            pulse_strength,
-            _pad: 0.0,
-            primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
-            secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
-        };
-        self.queue
-            .write_buffer(&self.shape_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let bass: f32 = bands[..8].iter().sum::<f32>() / 8.0;
         let mid: f32 = bands[8..28].iter().sum::<f32>() / 20.0;
@@ -4286,6 +4271,7 @@ impl VisualizerSceneRenderer {
             &sample_set.sample_subpaths[..]
         };
 
+        let mut max_bar_glow = 0.0f32;
         for &(sub_start, sub_count, sub_closed) in subpath_slice {
             if sub_count == 0 || sub_start >= sample_set.samples.len() {
                 continue;
@@ -4379,6 +4365,7 @@ impl VisualizerSceneRenderer {
                     vis.style.glow_intensity,
                     vis.style.bar_width,
                 );
+                max_bar_glow = max_bar_glow.max(resolved.glow_color[3]);
                 let anchor = [samp[0], samp[1]];
                 let normal = [samp[2], samp[3]];
 
@@ -4528,6 +4515,26 @@ impl VisualizerSceneRenderer {
                 glow_color: [0.0; 4],
             });
         }
+
+        let uniforms = ShapeUniforms {
+            screen_size: [screen_w, screen_h],
+            widget_center: [r.center_x(), r.center_y()],
+            widget_scale: scale,
+            glow_intensity: resolve_contour_glow(
+                has_bar_script,
+                max_bar_glow,
+                vis.style.glow_intensity,
+            ),
+            rms,
+            spin_angle: spin,
+            has_album_art: if self.has_album_art { 1.0 } else { 0.0 },
+            pulse_strength,
+            _pad: 0.0,
+            primary_color: [p_col[0], p_col[1], p_col[2], 1.0],
+            secondary_color: [s_col[0], s_col[1], s_col[2], 1.0],
+        };
+        self.queue
+            .write_buffer(&self.shape_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         (false, instances, p_col, s_col, bar_script_hash)
     }
@@ -5522,6 +5529,14 @@ struct ResolvedBarStyle {
     tip_col: [f32; 4],
     glow_color: [f32; 4],
     eff_bar_width: f32,
+}
+
+fn resolve_contour_glow(has_bar_script: bool, max_bar_glow: f32, studio_glow: f32) -> f32 {
+    if has_bar_script {
+        max_bar_glow.clamp(0.0, 3.0)
+    } else {
+        studio_glow.clamp(0.0, 3.0)
+    }
 }
 
 fn resolve_bar_style(
@@ -6595,5 +6610,64 @@ mod tests {
         let q_spin_a = quantize_visualizer_dynamic(&bands_b, 0.20, 1.0, 0.0, true, 1000, false);
         let q_spin_b = quantize_visualizer_dynamic(&bands_b, 0.20, 1.0, 0.05, true, 1000, false);
         assert_ne!(q_spin_a, q_spin_b);
+    }
+
+    #[test]
+    fn bar_script_glow_zero_silences_contour_glow() {
+        use super::{resolve_bar_style, resolve_contour_glow};
+        use musicrobo_core::style_script::{EvalContext, evaluate_script, parse_style_script};
+
+        let studio_primary = [0.2, 0.5, 1.0];
+        let studio_secondary = [0.8, 0.9, 1.0];
+        let ctx = EvalContext::default();
+
+        // Explicit glow = 0 in script overrides Studio glow_intensity = 0.75.
+        let script_zero = parse_style_script("glow = 0");
+        let eval_zero = evaluate_script(&script_zero, &ctx);
+        let res_zero = resolve_bar_style(
+            &eval_zero,
+            !script_zero.is_empty(),
+            studio_primary,
+            studio_secondary,
+            0.75,
+            1.0,
+        );
+        assert_eq!(res_zero.glow_color[3], 0.0);
+        assert_eq!(resolve_contour_glow(true, res_zero.glow_color[3], 0.75), 0.0);
+
+        // Script omitting glow overrides Studio glow_intensity = 0.75 to 0.0.
+        let script_omitted = parse_style_script("color = #ffffff");
+        let eval_omitted = evaluate_script(&script_omitted, &ctx);
+        let res_omitted = resolve_bar_style(
+            &eval_omitted,
+            !script_omitted.is_empty(),
+            studio_primary,
+            studio_secondary,
+            0.75,
+            1.0,
+        );
+        assert_eq!(res_omitted.glow_color[3], 0.0);
+        assert_eq!(
+            resolve_contour_glow(true, res_omitted.glow_color[3], 0.75),
+            0.0
+        );
+
+        // Explicit positive glow in script propagates to contour glow.
+        let script_pos = parse_style_script("glow = 1.2");
+        let eval_pos = evaluate_script(&script_pos, &ctx);
+        let res_pos = resolve_bar_style(
+            &eval_pos,
+            !script_pos.is_empty(),
+            studio_primary,
+            studio_secondary,
+            0.75,
+            1.0,
+        );
+        assert!((res_pos.glow_color[3] - 1.2).abs() < 1e-6);
+        assert!((resolve_contour_glow(true, res_pos.glow_color[3], 0.75) - 1.2).abs() < 1e-6);
+
+        // Without a script, Studio glow_intensity controls contour glow directly.
+        assert_eq!(resolve_contour_glow(false, 0.0, 0.0), 0.0);
+        assert!((resolve_contour_glow(false, 0.0, 0.75) - 0.75).abs() < 1e-6);
     }
 }
