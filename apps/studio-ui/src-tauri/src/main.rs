@@ -119,6 +119,7 @@ fn apply_preset(name: String) -> Result<WidgetProfile, String> {
     if let Some(prev) = existing {
         preset.audio_source = prev.audio_source;
         preset.target_monitor = prev.target_monitor;
+        preset.lyrics_provider = prev.lyrics_provider;
     }
     save_profile(&path, &preset)?;
     Ok(preset)
@@ -218,6 +219,7 @@ fn load_user_preset_cmd(name: String) -> Result<WidgetProfile, String> {
     if let Some(prev) = existing {
         loaded.audio_source = prev.audio_source;
         loaded.target_monitor = prev.target_monitor;
+        loaded.lyrics_provider = prev.lyrics_provider;
     }
     save_profile(&profile_path, &loaded)?;
     Ok(loaded)

@@ -12,6 +12,8 @@ export type ControlsAccentMode = 'custom' | 'wallpaper';
 
 export type LyricsRevealMode = 'paced_words' | 'instant_line';
 
+export type LyricsProviderMode = 'auto' | 'lrcmux' | 'lrclib';
+
 export type ShapeMode =
   | 'radial_circle'
   | 'linear_wave'
@@ -261,6 +263,7 @@ export interface WidgetProfile {
   max_fps?: number;
   render_scale?: number;
   audio_source: AudioSourcePreference;
+  lyrics_provider?: LyricsProviderMode;
   widgets: WidgetConfig[];
 }
 

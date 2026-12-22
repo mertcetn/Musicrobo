@@ -29,6 +29,17 @@ pub enum LyricsRevealMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum LyricsProviderMode {
+    #[default]
+    Auto,
+    #[serde(rename = "lrcmux")]
+    LrcMux,
+    #[serde(rename = "lrclib")]
+    LrcLib,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ShapeMode {
     #[default]
     RadialCircle,
@@ -303,6 +314,8 @@ pub struct WidgetProfile {
     pub render_scale: f32,
     #[serde(default)]
     pub audio_source: AudioSourcePreference,
+    #[serde(default)]
+    pub lyrics_provider: LyricsProviderMode,
     pub widgets: Vec<WidgetConfig>,
 }
 
@@ -468,6 +481,7 @@ impl WidgetProfile {
             max_fps: default_max_fps(),
             render_scale: default_render_scale(),
             audio_source: AudioSourcePreference::AutoActiveSmtc,
+            lyrics_provider: LyricsProviderMode::Auto,
             widgets: vec![
                 WidgetConfig {
                     id: "vis-main".to_string(),
@@ -1265,6 +1279,35 @@ mod tests {
                 assert_eq!(vis.style.bar_direction, BarDirection::Mirror);
             }
         }
+    }
+
+    #[test]
+    fn lyrics_provider_mode_roundtrips_and_defaults_to_auto() {
+        let mut prof = WidgetProfile::default_cosmic_clarity();
+        assert_eq!(prof.lyrics_provider, LyricsProviderMode::Auto);
+
+        for (mode, expected) in [
+            (LyricsProviderMode::Auto, "\"auto\""),
+            (LyricsProviderMode::LrcMux, "\"lrcmux\""),
+            (LyricsProviderMode::LrcLib, "\"lrclib\""),
+        ] {
+            prof.lyrics_provider = mode;
+            let json = serde_json::to_string(&prof).unwrap();
+            assert!(
+                json.contains(&format!("\"lyrics_provider\":{expected}")),
+                "expected lyrics_provider {expected} in {json}"
+            );
+            let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.lyrics_provider, mode);
+        }
+
+        let legacy_json = r#"{
+            "version": 1,
+            "profile_name": "Legacy",
+            "widgets": []
+        }"#;
+        let legacy: WidgetProfile = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.lyrics_provider, LyricsProviderMode::Auto);
     }
 
     #[test]

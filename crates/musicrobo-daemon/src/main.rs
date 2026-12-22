@@ -1,12 +1,15 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource, SpectrumSnapshot};
 use musicrobo_core::{
-    AudioSourcePreference, DaemonRuntimeState, DragHandle, NormalizedRect, PixelRect, SnapGuides,
-    WidgetKind, WidgetProfile, apply_drag_and_snap, default_daemon_state_path,
-    default_profile_path, hit_test_widgets, load_or_create_profile, save_daemon_state,
-    save_profile,
+    AudioSourcePreference, DaemonRuntimeState, DragHandle, LyricsProviderMode, NormalizedRect,
+    PixelRect, SnapGuides, WidgetKind, WidgetProfile, apply_drag_and_snap,
+    default_daemon_state_path, default_profile_path, hit_test_widgets, load_or_create_profile,
+    save_daemon_state, save_profile,
 };
 use musicrobo_lyrics::lrclib::SidecarForcedAligner;
-use musicrobo_lyrics::{LyricsTrack, default_lyrics_cache_dir, fetch_lyrics_for_track};
+use musicrobo_lyrics::{
+    LyricsProviderPreference, LyricsTrack, default_lyrics_cache_dir,
+    fetch_lyrics_for_track_with_provider,
+};
 use musicrobo_media::{
     MediaCommand, SmtcSessionSnapshot, extrapolate_position_ms, query_current_smtc_session,
     read_session_thumbnail_bytes, send_media_command,
@@ -152,11 +155,13 @@ struct LyricsLookupJob {
     title: String,
     album: String,
     duration_ms: i64,
+    provider: LyricsProviderMode,
 }
 
 enum WorkerRequest {
     Command(MediaCommand),
     SetAudioSource(AudioSourcePreference),
+    SetLyricsProvider(LyricsProviderMode),
 }
 
 struct ActiveDrag {
@@ -233,6 +238,7 @@ fn main() {
         WidgetProfile::default_cosmic_clarity()
     });
     let _ = cmd_tx.send(WorkerRequest::SetAudioSource(profile.audio_source.clone()));
+    let _ = cmd_tx.send(WorkerRequest::SetLyricsProvider(profile.lyrics_provider));
     let profile_modified = profile_mtime(&profile_path);
 
     let self_pid = std::process::id();
@@ -358,13 +364,19 @@ fn lyrics_worker(
             continue;
         }
 
-        let fetched = match fetch_lyrics_for_track(
+        let provider_pref = match job.provider {
+            LyricsProviderMode::Auto => LyricsProviderPreference::Auto,
+            LyricsProviderMode::LrcMux => LyricsProviderPreference::LrcMux,
+            LyricsProviderMode::LrcLib => LyricsProviderPreference::LrcLib,
+        };
+        let fetched = match fetch_lyrics_for_track_with_provider(
             &job.artist,
             &job.title,
             &job.album,
             job.duration_ms,
             &cache_dir,
             Some(&aligner),
+            provider_pref,
         ) {
             Ok(track) => track,
             Err(e) => {
@@ -408,6 +420,7 @@ fn media_audio_worker(
 ) {
     let mut capture: Option<(String, AudioCaptureHandle)> = None;
     let mut audio_pref = AudioSourcePreference::AutoActiveSmtc;
+    let mut lyrics_provider = LyricsProviderMode::Auto;
     let mut last_track_key = String::new();
     let mut last_smtc_poll = Instant::now() - Duration::from_secs(1);
     let mut prev_left_down = false;
@@ -433,6 +446,28 @@ fn media_audio_worker(
                     if pref != audio_pref {
                         audio_pref = pref;
                         last_smtc_poll = Instant::now() - Duration::from_secs(1);
+                    }
+                }
+                WorkerRequest::SetLyricsProvider(mode) => {
+                    if mode != lyrics_provider {
+                        lyrics_provider = mode;
+                        let current_session = if let Ok(mut guard) = shared.lock() {
+                            guard.lyrics_track = None;
+                            guard.session.clone()
+                        } else {
+                            None
+                        };
+                        if let Some(s) = current_session {
+                            let _ = lyrics_tx.send(LyricsLookupJob {
+                                track_key: s.track_key(),
+                                artist: s.artist,
+                                title: s.title,
+                                album: s.album,
+                                duration_ms: s.duration_ms,
+                                provider: lyrics_provider,
+                            });
+                        }
+                        let _ = proxy.send_event(DaemonEvent::MediaUpdated);
                     }
                 }
             }
@@ -520,6 +555,7 @@ fn media_audio_worker(
                             title: s.title.clone(),
                             album: s.album.clone(),
                             duration_ms: s.duration_ms,
+                            provider: lyrics_provider,
                         });
                         let art = read_session_thumbnail_bytes(Some(&s.app_id))
                             .ok()
@@ -533,6 +569,7 @@ fn media_audio_worker(
                             title: String::new(),
                             album: String::new(),
                             duration_ms: 0,
+                            provider: lyrics_provider,
                         });
                     }
                 }
@@ -960,6 +997,11 @@ impl DaemonApp {
                     let _ = self
                         .cmd_tx
                         .send(WorkerRequest::SetAudioSource(reloaded.audio_source.clone()));
+                }
+                if reloaded.lyrics_provider != self.profile.lyrics_provider {
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerRequest::SetLyricsProvider(reloaded.lyrics_provider));
                 }
                 self.profile = reloaded;
                 self.sync_overlay_viewport(monitor_changed);

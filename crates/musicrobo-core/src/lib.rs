@@ -5,7 +5,8 @@ pub mod svg_analyze;
 
 pub use profile::{
     AudioSourcePreference, BarDirection, BarShape, ControlsAccentMode, ControlsThemeMode,
-    CustomShapeDef, DaemonRuntimeState, LyricsRevealMode, NormalizedRect, PaletteMode,
+    CustomShapeDef, DaemonRuntimeState, LyricsProviderMode, LyricsRevealMode, NormalizedRect,
+    PaletteMode,
     ShapeAspectMode, ShapeMode, UserPresetMeta, WidgetConfig, WidgetKind, WidgetProfile,
     WidgetStyle, compute_locked_viewport_rect, compute_widget_surface_rect,
     default_daemon_state_path, default_presets_dir, default_profile_path, delete_user_preset,

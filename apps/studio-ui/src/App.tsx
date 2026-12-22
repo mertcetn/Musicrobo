@@ -10,6 +10,7 @@ import {
   ControlsAccentMode,
   ControlsThemeMode,
   DisplayMonitorItem,
+  LyricsProviderMode,
   RuntimeSyncState,
   ShapeAspectMode,
   ShapeMode,
@@ -1380,6 +1381,44 @@ export const App: React.FC = () => {
                               </button>
                             </div>
                           </div>
+
+                          <div className="offset-bar">
+                            <span>Lyrics provider</span>
+                            <div className="segmented" aria-label="Lyrics provider">
+                              {(
+                                [
+                                  { value: 'auto', label: 'Auto' },
+                                  { value: 'lrcmux', label: 'LrcMux' },
+                                  { value: 'lrclib', label: 'LRCLIB' },
+                                ] as { value: LyricsProviderMode; label: string }[]
+                              ).map((opt) => (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  className={
+                                    (profile.lyrics_provider ?? 'auto') === opt.value
+                                      ? 'active'
+                                      : ''
+                                  }
+                                  onClick={() =>
+                                    updateProfile(
+                                      (prev) => ({ ...prev, lyrics_provider: opt.value }),
+                                      true,
+                                    )
+                                  }
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <p className="muted-note">
+                            {(profile.lyrics_provider ?? 'auto') === 'lrcmux'
+                              ? 'Queries LrcMux only (word-level sync when available).'
+                              : (profile.lyrics_provider ?? 'auto') === 'lrclib'
+                                ? 'Queries LRCLIB only (line-synced and plain lyrics).'
+                                : 'Tries LrcMux first for word-level sync, falling back to LRCLIB.'}
+                          </p>
                         </div>
                       </section>
                     )}

@@ -492,6 +492,40 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LyricsProviderPreference {
+    #[default]
+    Auto,
+    LrcMux,
+    LrcLib,
+}
+
+impl LyricsProviderPreference {
+    pub fn cache_tag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LrcMux => "lrcmux",
+            Self::LrcLib => "lrclib",
+        }
+    }
+}
+
+pub(crate) fn resolve_for_provider<P1, P2>(
+    provider: LyricsProviderPreference,
+    lrcmux: P1,
+    lrclib: P2,
+) -> Result<Option<LyricsLookupResult>, String>
+where
+    P1: FnOnce() -> Result<Option<LyricsLookupResult>, String>,
+    P2: FnOnce() -> Result<Option<LyricsLookupResult>, String>,
+{
+    match provider {
+        LyricsProviderPreference::Auto => resolve_with_fallback(lrcmux, lrclib),
+        LyricsProviderPreference::LrcMux => lrcmux(),
+        LyricsProviderPreference::LrcLib => lrclib(),
+    }
+}
+
 /// Fetches lyrics from local cache first, then `lrcmux` (word-synced) with fallback to `LRCLIB`,
 /// and optional forced-aligner fallback.
 pub fn fetch_lyrics_for_track(
@@ -502,13 +536,36 @@ pub fn fetch_lyrics_for_track(
     cache_dir: &Path,
     aligner: Option<&dyn ForcedAlignerHook>,
 ) -> Result<Option<LyricsTrack>, String> {
+    fetch_lyrics_for_track_with_provider(
+        raw_artist,
+        raw_title,
+        raw_album,
+        duration_ms,
+        cache_dir,
+        aligner,
+        LyricsProviderPreference::Auto,
+    )
+}
+
+/// Fetches lyrics using an explicit provider preference (`Auto`, `LrcMux`, or `LrcLib`),
+/// scoping the on-disk cache key by provider so switching providers immediately returns fresh data.
+pub fn fetch_lyrics_for_track_with_provider(
+    raw_artist: &str,
+    raw_title: &str,
+    raw_album: &str,
+    duration_ms: i64,
+    cache_dir: &Path,
+    aligner: Option<&dyn ForcedAlignerHook>,
+    provider: LyricsProviderPreference,
+) -> Result<Option<LyricsTrack>, String> {
     let q = normalize_track_query(raw_artist, raw_title, raw_album, duration_ms);
     if q.title.is_empty() {
         return Ok(None);
     }
 
     let cache_key = format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
+        provider.cache_tag(),
         q.artist.to_lowercase(),
         q.title.to_lowercase(),
         q.duration_secs.unwrap_or(0)
@@ -525,7 +582,11 @@ pub fn fetch_lyrics_for_track(
         mut lines,
         plain_text,
         mut source,
-    }) = resolve_with_fallback(|| lrcmux.lookup_query(&q), || lrclib.lookup_query(&q))?
+    }) = resolve_for_provider(
+        provider,
+        || lrcmux.lookup_query(&q),
+        || lrclib.lookup_query(&q),
+    )?
     else {
         return Ok(None);
     };
@@ -648,5 +709,61 @@ mod tests {
         .unwrap();
         assert_eq!(out3.source, LyricsSource::LrcMux);
         assert_eq!(out3.plain_text.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn resolve_for_provider_honors_auto_lrcmux_and_lrclib_modes() {
+        let mk = |src| {
+            Ok(Some(LyricsLookupResult {
+                lines: vec![SyncedLine {
+                    start_ms: 0,
+                    end_ms: 1000,
+                    text: "hi".into(),
+                    words: Vec::new(),
+                    has_word_timings: true,
+                }],
+                plain_text: Some("hi".into()),
+                source: src,
+            }))
+        };
+
+        // LrcMux mode never calls LRCLIB even when LrcMux returns None.
+        let mut called_lrclib = false;
+        let out_mux = resolve_for_provider(
+            LyricsProviderPreference::LrcMux,
+            || Ok(None),
+            || {
+                called_lrclib = true;
+                mk(LyricsSource::LrcLib)
+            },
+        )
+        .unwrap();
+        assert!(!called_lrclib);
+        assert!(out_mux.is_none());
+
+        // LRCLIB mode never calls LrcMux.
+        let mut called_mux = false;
+        let out_lib = resolve_for_provider(
+            LyricsProviderPreference::LrcLib,
+            || {
+                called_mux = true;
+                mk(LyricsSource::LrcMux)
+            },
+            || mk(LyricsSource::LrcLib),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!called_mux);
+        assert_eq!(out_lib.source, LyricsSource::LrcLib);
+
+        // Auto mode tries LrcMux first and falls back to LRCLIB.
+        let out_auto = resolve_for_provider(
+            LyricsProviderPreference::Auto,
+            || Ok(None),
+            || mk(LyricsSource::LrcLib),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out_auto.source, LyricsSource::LrcLib);
     }
 }
