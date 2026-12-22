@@ -1,8 +1,9 @@
 use musicrobo_audio::{AudioCaptureHandle, CaptureSource, SpectrumSnapshot};
 use musicrobo_core::{
     AudioSourcePreference, DaemonRuntimeState, DragHandle, LyricsProviderMode, NormalizedRect,
-    PixelRect, SnapGuides, WidgetKind, WidgetProfile, apply_drag_and_snap,
-    default_daemon_state_path, default_profile_path, hit_test_widgets, load_or_create_profile,
+    PixelRect, RELEASES_PAGE_URL, SnapGuides, UpdateInfo, WidgetKind, WidgetProfile,
+    apply_drag_and_snap, check_for_update, default_daemon_state_path, default_profile_path,
+    hit_test_widgets, install_panic_hook, load_or_create_profile, log_error, log_info, log_warn,
     save_daemon_state, save_profile,
 };
 use musicrobo_lyrics::lrclib::SidecarForcedAligner;
@@ -20,7 +21,7 @@ use musicrobo_platform::{
     close_windows_for_process_name, current_desktop_wallpaper_path, cursor_screen_pos,
     ensure_z_order_above_wallpaper, enumerate_display_monitors, find_pids_by_name,
     has_live_wallpaper_behind, focus_edit_overlay, is_desktop_clickable_at,
-    is_desktop_monitor_occluded, is_left_mouse_down, local_clock_hhmm,
+    is_desktop_monitor_occluded, is_left_mouse_down, local_clock_hhmm, open_url_in_browser,
     reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
     system_uses_dark_theme, windows_dwm_accent_color_rgb,
 };
@@ -51,6 +52,7 @@ enum DaemonEvent {
     Tray(TrayCommand),
     MediaUpdated,
     DesktopControlHover(Option<ControlButton>),
+    UpdateChecked(UpdateInfo),
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -223,6 +225,8 @@ fn has_no_auto_onboarding_arg() -> bool {
 }
 
 pub fn run_daemon() {
+    install_panic_hook("daemon");
+    log_info("daemon", "Musicrobo daemon starting");
     let duration_secs = parse_duration_arg();
     let no_auto_onboarding = has_no_auto_onboarding_arg();
 
@@ -273,7 +277,10 @@ pub fn run_daemon() {
 
     let profile_path = default_profile_path();
     let profile = load_or_create_profile(&profile_path).unwrap_or_else(|e| {
-        eprintln!("Warning loading profile ({e}); using default Cosmic Clarity.");
+        log_warn(
+            "daemon",
+            &format!("Warning loading profile ({e}); using default Cosmic Clarity."),
+        );
         WidgetProfile::default_cosmic_clarity()
     });
     let _ = cmd_tx.send(WorkerRequest::SetAudioSource(profile.audio_source.clone()));
@@ -340,10 +347,32 @@ pub fn run_daemon() {
         last_theme_check: Instant::now(),
         wallpaper_accent_rgb: windows_dwm_accent_color_rgb()
             .unwrap_or([22.0 / 255.0, 66.0 / 255.0, 208.0 / 255.0]),
+        update_url: None,
     };
 
+    if duration_secs == 0 {
+        let update_proxy = proxy.clone();
+        let _ = thread::Builder::new()
+            .name("musicrobo-update-check".to_string())
+            .spawn(move || {
+                thread::sleep(Duration::from_secs(3));
+                if let Ok(info) = check_for_update()
+                    && info.update_available
+                {
+                    log_info(
+                        "update",
+                        &format!(
+                            "Update available: {} -> {} ({})",
+                            info.current_version, info.latest_version, info.latest_tag
+                        ),
+                    );
+                    let _ = update_proxy.send_event(DaemonEvent::UpdateChecked(info));
+                }
+            });
+    }
+
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("Daemon event loop error: {e}");
+        log_error("daemon", &format!("Daemon event loop error: {e}"));
     }
 
     stop_flag.store(true, Ordering::Relaxed);
@@ -422,7 +451,10 @@ fn lyrics_worker(
         ) {
             Ok(track) => track,
             Err(e) => {
-                eprintln!("Lyrics fetch error for '{} - {}': {e}", job.artist, job.title);
+                log_warn(
+                    "lyrics",
+                    &format!("Lyrics fetch error for '{} - {}': {e}", job.artist, job.title),
+                );
                 None
             }
         };
@@ -689,6 +721,7 @@ struct DaemonApp {
     system_dark_theme: bool,
     last_theme_check: Instant,
     wallpaper_accent_rgb: [f32; 3],
+    update_url: Option<String>,
 }
 
 impl DaemonApp {
@@ -1265,8 +1298,21 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DaemonEvent) {
         match event {
+            DaemonEvent::UpdateChecked(info) => {
+                self.update_url = Some(info.release_url);
+                self.tray.set_update_available(true);
+            }
             DaemonEvent::Tray(cmd) => match cmd {
                 TrayCommand::OpenStudio => launch_studio_app(None),
+                TrayCommand::OpenUpdate => {
+                    let url = self
+                        .update_url
+                        .as_deref()
+                        .unwrap_or(RELEASES_PAGE_URL);
+                    if let Err(e) = open_url_in_browser(url) {
+                        log_error("update", &format!("Failed to open release URL '{url}': {e}"));
+                    }
+                }
                 TrayCommand::ToggleEditMode => self.toggle_edit_mode(None),
                 TrayCommand::ExitEditMode => self.toggle_edit_mode(Some(false)),
                 TrayCommand::PlayPause => {
@@ -1287,20 +1333,23 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                         self.edit_undo.push(self.profile.clone());
                     }
                     let prev_source = self.profile.audio_source.clone();
+                    let prev_provider = self.profile.lyrics_provider;
                     let prev_monitor = self.profile.target_monitor.clone();
+                    let prev_fps = self.profile.max_fps;
+                    let prev_scale = self.profile.render_scale;
                     let prev_onboarding = self.profile.onboarding_completed;
                     self.profile = WidgetProfile::default_cosmic_clarity();
+                    self.profile.audio_source = prev_source;
+                    self.profile.lyrics_provider = prev_provider;
                     self.profile.target_monitor = prev_monitor;
+                    self.profile.max_fps = prev_fps;
+                    self.profile.render_scale = prev_scale;
                     self.profile.onboarding_completed = prev_onboarding;
                     self.backdrop_dirty = true;
                     self.persist_profile();
                     self.sync_overlay_viewport(false);
                     self.sync_interact_target();
-                    if self.profile.audio_source != prev_source {
-                        let _ = self
-                            .cmd_tx
-                            .send(WorkerRequest::SetAudioSource(self.profile.audio_source.clone()));
-                    }
+                    self.next_frame_at = Instant::now();
                     if let Some(ref window) = self.window {
                         window.request_redraw();
                     }
@@ -1585,7 +1634,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             wallpaper_accent_rgb: self.wallpaper_accent_rgb,
                         };
                         if let Err(e) = renderer.render(&scene) {
-                            eprintln!("Render error: {e}");
+                            log_error("render", &format!("Render error: {e}"));
                         }
                     }
                 }
@@ -1843,6 +1892,17 @@ fn friendly_source_name(app_id: &str) -> String {
     }
 }
 
+fn spawn_hidden(program: &std::ffi::OsStr, args: &[&str]) -> std::io::Result<std::process::Child> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.spawn()
+}
+
 fn launch_studio_app(extra_arg: Option<&str>) {
     let mut studio_args = vec!["--studio"];
     if let Some(arg) = extra_arg {
@@ -1858,30 +1918,32 @@ fn launch_studio_app(extra_arg: Option<&str>) {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("musicrobo-daemon.exe"));
         if !is_legacy_daemon {
-            if let Err(e) = Command::new(&exe).args(&studio_args).spawn() {
-                eprintln!("Failed to launch Studio via '{}': {e}", exe.display());
+            if let Err(e) = spawn_hidden(exe.as_os_str(), &studio_args) {
+                log_error(
+                    "daemon",
+                    &format!("Failed to launch Studio via '{}': {e}", exe.display()),
+                );
             }
             return;
         }
         if let Some(dir) = exe.parent() {
             let unified = dir.join("musicrobo.exe");
-            if unified.exists()
-                && Command::new(&unified).args(&studio_args).spawn().is_ok()
-            {
+            if unified.exists() && spawn_hidden(unified.as_os_str(), &studio_args).is_ok() {
                 return;
             }
             let legacy = dir.join("musicrobo-studio.exe");
             let legacy_args: Vec<&str> = extra_arg.into_iter().collect();
-            if legacy.exists()
-                && Command::new(&legacy).args(&legacy_args).spawn().is_ok()
-            {
+            if legacy.exists() && spawn_hidden(legacy.as_os_str(), &legacy_args).is_ok() {
                 return;
             }
         }
     }
 
-    if let Err(e) = Command::new("musicrobo.exe").args(&studio_args).spawn() {
-        eprintln!("Failed to launch musicrobo.exe --studio: {e}");
+    if let Err(e) = spawn_hidden(std::ffi::OsStr::new("musicrobo.exe"), &studio_args) {
+        log_error(
+            "daemon",
+            &format!("Failed to launch musicrobo.exe --studio: {e}"),
+        );
     }
 }
 

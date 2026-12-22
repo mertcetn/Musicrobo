@@ -1,17 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use musicrobo_core::{
-    StyleDiagnostic, SvgComplexityReport, UserPresetMeta, WidgetProfile, analyze_svg_complexity,
-    default_daemon_state_path, default_presets_dir, default_profile_path,
-    default_webview_data_dir, delete_user_preset, list_user_presets, load_daemon_state,
-    load_or_create_profile, load_user_preset, rename_user_preset, restore_default_presets,
-    save_profile, save_user_preset, toggle_user_preset_favorite, validate_style_script,
+    CURRENT_VERSION, StyleDiagnostic, SvgComplexityReport, UpdateInfo, UserPresetMeta,
+    WidgetProfile, analyze_svg_complexity, check_for_update, default_daemon_state_path,
+    default_presets_dir, default_profile_path, default_webview_data_dir, delete_user_preset,
+    install_panic_hook, list_user_presets, load_daemon_state, load_or_create_profile,
+    load_user_preset, log_error, rename_user_preset, restore_default_presets, save_profile,
+    save_user_preset, toggle_user_preset_favorite, validate_style_script,
 };
 use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
 use musicrobo_platform::{
     enumerate_display_monitors, is_process_running, is_run_on_startup_enabled,
-    list_running_process_names, set_run_on_startup,
+    list_running_process_names, open_url_in_browser, set_run_on_startup,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -282,6 +283,23 @@ fn toggle_user_preset_favorite_cmd(name: String) -> Result<Vec<UserPresetMeta>, 
     toggle_user_preset_favorite(&dir, &name)
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    CURRENT_VERSION.to_string()
+}
+
+#[tauri::command]
+async fn check_for_update_cmd() -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(check_for_update)
+        .await
+        .map_err(|e| format!("Update check task failed: {e}"))?
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    open_url_in_browser(&url)
+}
+
 fn should_launch_studio(args: &[String], daemon_running: bool) -> bool {
     let explicit_studio = args
         .iter()
@@ -303,19 +321,30 @@ fn should_spawn_background_daemon(args: &[String], daemon_running: bool) -> bool
 fn spawn_background_daemon(args: &[String]) {
     let _ = load_or_create_profile(&default_profile_path());
     let Ok(exe) = std::env::current_exe() else {
-        eprintln!("Failed to locate musicrobo.exe to start background daemon");
+        log_error(
+            "studio",
+            "Failed to locate musicrobo.exe to start background daemon",
+        );
         return;
     };
     let mut daemon_args = vec!["--daemon", "--no-auto-onboarding"];
     if args.iter().any(|a| a == "--portable") {
         daemon_args.push("--portable");
     }
-    if let Err(e) = std::process::Command::new(exe).args(&daemon_args).spawn() {
-        eprintln!("Failed to spawn background daemon: {e}");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&daemon_args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if let Err(e) = cmd.spawn() {
+        log_error("studio", &format!("Failed to spawn background daemon: {e}"));
     }
 }
 
 fn run_studio() {
+    install_panic_hook("studio");
     tauri::Builder::default()
         .setup(|app| {
             let win_config = app
@@ -359,6 +388,9 @@ fn run_studio() {
             delete_user_preset_cmd,
             restore_default_presets_cmd,
             toggle_user_preset_favorite_cmd,
+            get_app_version,
+            check_for_update_cmd,
+            open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Musicrobo Studio")
@@ -379,6 +411,7 @@ fn main() {
         }
         run_studio();
     } else {
+        install_panic_hook("daemon");
         musicrobo_daemon::run_daemon();
     }
 }

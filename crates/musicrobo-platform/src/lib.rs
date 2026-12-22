@@ -25,3 +25,8 @@ pub fn set_run_on_startup(
 ) -> Result<(), String> {
     Err("Run on startup is only supported on Windows".to_string())
 }
+
+#[cfg(not(target_os = "windows"))]
+pub fn open_url_in_browser(_url: &str) -> Result<(), String> {
+    Err("Opening browser URLs is only supported on Windows".to_string())
+}

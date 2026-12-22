@@ -123,15 +123,21 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
       <div className="modal-card wizard-card">
         <div className="wizard-top">
-          <div className="wizard-progress" aria-label="Setup steps">
+          <div className="wizard-chevron-bar" aria-label="Setup steps">
             {STEPS.map((label, idx) => {
               const statusClass =
                 idx === step ? 'active' : idx < step ? 'done' : '';
+              const edgeClass =
+                idx === 0
+                  ? 'is-first'
+                  : idx === STEPS.length - 1
+                    ? 'is-last'
+                    : '';
+              const classes = ['wizard-chevron-step', statusClass, edgeClass]
+                .filter(Boolean)
+                .join(' ');
               return (
-                <div
-                  key={label}
-                  className={statusClass ? `wizard-step-pill ${statusClass}` : 'wizard-step-pill'}
-                >
+                <div key={label} className={classes}>
                   <span className="wizard-step-dot">
                     {idx < step ? <CheckIcon /> : idx + 1}
                   </span>
@@ -139,11 +145,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                 </div>
               );
             })}
-          </div>
-
-          <div className="wizard-live-pill">
-            <span className="wizard-live-dot" aria-hidden="true" />
-            <span>Live preview active on desktop</span>
           </div>
         </div>
 
@@ -155,18 +156,13 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
               </div>
               <h2 id="wizard-title">Welcome to Musicrobo Studio</h2>
               <p>
-                Your desktop visualizer is already running live behind your icons. Every choice in
-                this quick setup updates your desktop instantly so you can preview it before moving
-                on.
+                Your desktop visualizer is already running behind your icons. Walk through a few
+                quick choices to tailor Musicrobo to your setup.
               </p>
               <div className="wizard-highlights">
                 <div className="wizard-highlight-item">
                   <strong>Behind-icons overlay</strong>
                   <span>Sits cleanly above static or live wallpapers without stealing focus.</span>
-                </div>
-                <div className="wizard-highlight-item">
-                  <strong>Instant live preview</strong>
-                  <span>Monitor, FPS, resolution, and presets apply immediately as you pick them.</span>
                 </div>
                 <div className="wizard-highlight-item">
                   <strong>Edit anytime</strong>
@@ -285,7 +281,6 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
                         <PresetSpecimen name={up.name} />
                         <div className="wizard-preset-meta">
                           <strong>{up.name}</strong>
-                          <span>{active ? 'Active on desktop' : 'Click to preview'}</span>
                         </div>
                         {active && <span className="active-dot" aria-label="Active" />}
                       </button>

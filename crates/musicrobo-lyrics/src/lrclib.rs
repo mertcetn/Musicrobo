@@ -64,24 +64,36 @@ impl ForcedAlignerHook for SidecarForcedAligner {
         duration_ms: i64,
     ) -> Option<Vec<SyncedLine>> {
         let bin = Self::binary_path()?;
-        let output = Command::new(bin)
-            .arg("--artist")
+        let mut cmd = Command::new(bin);
+        cmd.arg("--artist")
             .arg(artist)
             .arg("--title")
             .arg(title)
             .arg("--duration-ms")
             .arg(duration_ms.to_string())
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(plain_lyrics.as_bytes());
-                }
-                child.wait_with_output()
-            })
-            .ok()?;
+            .stdout(std::process::Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let output = match cmd.spawn().and_then(|mut child| {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(plain_lyrics.as_bytes());
+            }
+            child.wait_with_output()
+        }) {
+            Ok(out) => out,
+            Err(e) => {
+                musicrobo_core::log_warn(
+                    "lyrics.aligner",
+                    &format!("aligner execution failed: {e}"),
+                );
+                return None;
+            }
+        };
 
         if !output.status.success() {
             return None;
@@ -161,14 +173,19 @@ impl LrcLibClient {
 
         match req.call() {
             Ok(mut resp) => {
-                let rec: LrcLibRecord = resp
-                    .body_mut()
-                    .read_json()
-                    .map_err(|e| format!("LRCLIB /api/get JSON parse error: {e}"))?;
+                let rec: LrcLibRecord = resp.body_mut().read_json().map_err(|e| {
+                    let msg = format!("LRCLIB /api/get JSON parse error: {e}");
+                    musicrobo_core::log_warn("lyrics.lrclib", &msg);
+                    msg
+                })?;
                 Ok(Some(rec))
             }
             Err(ureq::Error::StatusCode(404)) => Ok(None),
-            Err(e) => Err(format!("LRCLIB /api/get request error: {e}")),
+            Err(e) => {
+                let msg = format!("LRCLIB /api/get request error: {e}");
+                musicrobo_core::log_warn("lyrics.lrclib", &msg);
+                Err(msg)
+            }
         }
     }
 
@@ -187,12 +204,16 @@ impl LrcLibClient {
         if !artist.trim().is_empty() {
             req = req.query("artist_name", artist);
         }
-        let mut resp = req
-            .call()
-            .map_err(|e| format!("LRCLIB /api/search request error: {e}"))?;
-        resp.body_mut()
-            .read_json()
-            .map_err(|e| format!("LRCLIB /api/search JSON parse error: {e}"))
+        let mut resp = req.call().map_err(|e| {
+            let msg = format!("LRCLIB /api/search request error: {e}");
+            musicrobo_core::log_warn("lyrics.lrclib", &msg);
+            msg
+        })?;
+        resp.body_mut().read_json().map_err(|e| {
+            let msg = format!("LRCLIB /api/search JSON parse error: {e}");
+            musicrobo_core::log_warn("lyrics.lrclib", &msg);
+            msg
+        })
     }
 
     fn search_q(&self, query: &str) -> Result<Vec<LrcLibRecord>, String> {
@@ -204,10 +225,16 @@ impl LrcLibClient {
             .get("https://lrclib.net/api/search")
             .query("q", query)
             .call()
-            .map_err(|e| format!("LRCLIB /api/search request error: {e}"))?;
-        resp.body_mut()
-            .read_json()
-            .map_err(|e| format!("LRCLIB /api/search JSON parse error: {e}"))
+            .map_err(|e| {
+                let msg = format!("LRCLIB /api/search request error: {e}");
+                musicrobo_core::log_warn("lyrics.lrclib", &msg);
+                msg
+            })?;
+        resp.body_mut().read_json().map_err(|e| {
+            let msg = format!("LRCLIB /api/search JSON parse error: {e}");
+            musicrobo_core::log_warn("lyrics.lrclib", &msg);
+            msg
+        })
     }
 
     fn lookup_candidate_pair(

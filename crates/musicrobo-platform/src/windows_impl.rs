@@ -1714,6 +1714,30 @@ pub fn set_run_on_startup(enabled: bool, daemon_exe: Option<&std::path::Path>) -
     result
 }
 
+/// Opens an `http://` or `https://` URL in the user's default browser without spawning a console.
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Refusing to open non-HTTP(S) URL".to_string());
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            w!("open"),
+            windows::core::PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed (code {})", res.0 as isize))
+    }
+}
+
 /// Hardware media key fallback when SMTC `Try*Async` rejects a browser or desktop player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKeyFallback {

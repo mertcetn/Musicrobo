@@ -2736,6 +2736,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "ureq",
  "usvg",
 ]
 
@@ -2756,6 +2757,7 @@ dependencies = [
 name = "musicrobo-lyrics"
 version = "0.1.0"
 dependencies = [
+ "musicrobo-core",
  "roxmltree",
  "serde",
  "serde_json",

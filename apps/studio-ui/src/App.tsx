@@ -16,6 +16,7 @@ import {
   ShapeAspectMode,
   ShapeMode,
   SvgComplexityReport,
+  UpdateInfo,
   UserPresetMeta,
   WidgetConfig,
   WidgetKind,
@@ -85,6 +86,8 @@ export const App: React.FC = () => {
   const [showMonitorModal, setShowMonitorModal] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [runOnStartup, setRunOnStartup] = useState(false);
+  const [appVersion, setAppVersion] = useState('');
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [audioSources, setAudioSources] = useState<AudioSourcesPayload>({
     smtc_sessions: [],
     running_processes: [],
@@ -110,6 +113,7 @@ export const App: React.FC = () => {
         isPickerLaunch,
         isOnboardingLaunch,
         startupEnabled,
+        versionStr,
         savedPresets,
         syncState,
       ] = await Promise.all([
@@ -119,6 +123,7 @@ export const App: React.FC = () => {
         invoke<boolean>('is_monitor_picker_launch'),
         invoke<boolean>('is_onboarding_launch').catch(() => false),
         invoke<boolean>('get_run_on_startup').catch(() => false),
+        invoke<string>('get_app_version').catch(() => ''),
         invoke<UserPresetMeta[]>('list_user_presets_cmd').catch(() => [] as UserPresetMeta[]),
         invoke<RuntimeSyncState>('get_runtime_sync_state').catch(
           (): RuntimeSyncState => ({ edit_mode: false, profile_mtime_ms: 0 }),
@@ -128,6 +133,7 @@ export const App: React.FC = () => {
       setAudioSources(sources);
       setMonitors(detectedMonitors);
       setRunOnStartup(startupEnabled);
+      setAppVersion(versionStr);
       setUserPresets(savedPresets);
       setEditModeActive(syncState.edit_mode);
       lastProfileMtimeRef.current = syncState.profile_mtime_ms;
@@ -147,6 +153,22 @@ export const App: React.FC = () => {
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<UpdateInfo>('check_for_update_cmd')
+      .then((info) => {
+        if (!cancelled && info.update_available) {
+          setUpdateInfo(info);
+        }
+      })
+      .catch(() => {
+        // Silently ignore offline or rate-limited update checks in UI.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -496,6 +518,28 @@ export const App: React.FC = () => {
             <span>Audio sources</span>
           </button>
         </nav>
+
+        <div className="sidebar-version-footer">
+          {updateInfo?.update_available && (
+            <div className="sidebar-update-box">
+              <span className="sidebar-update-text">
+                Update found {updateInfo.current_version} &rarr; {updateInfo.latest_version}
+              </span>
+              <button
+                type="button"
+                className="sidebar-update-btn"
+                onClick={() => {
+                  void invoke('open_external_url', { url: updateInfo.release_url }).catch((err) =>
+                    setErrorText(String(err)),
+                  );
+                }}
+              >
+                Update
+              </button>
+            </div>
+          )}
+          {appVersion && <span className="sidebar-version-text">v{appVersion}</span>}
+        </div>
       </aside>
 
       <div className="studio-workspace">

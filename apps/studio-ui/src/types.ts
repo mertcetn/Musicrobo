@@ -115,6 +115,14 @@ export interface UserPresetMeta {
   favorite: boolean;
 }
 
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  release_url: string;
+  update_available: boolean;
+}
+
 export interface RuntimeSyncState {
   edit_mode: boolean;
   profile_mtime_ms: number;

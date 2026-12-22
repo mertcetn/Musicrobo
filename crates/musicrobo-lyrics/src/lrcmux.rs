@@ -126,16 +126,19 @@ impl LrcMuxClient {
             req = req.query("duration", dur.to_string());
         }
 
-        let mut resp = req
-            .call()
-            .map_err(|e| format!("lrcmux request error: {e}"))?;
+        let mut resp = req.call().map_err(|e| {
+            let msg = format!("lrcmux request error: {e}");
+            musicrobo_core::log_warn("lyrics.lrcmux", &msg);
+            msg
+        })?;
         let status = resp.status().as_u16();
         match status {
             200 => {
-                let parsed: LrcMuxResponse = resp
-                    .body_mut()
-                    .read_json()
-                    .map_err(|e| format!("lrcmux JSON parse error: {e}"))?;
+                let parsed: LrcMuxResponse = resp.body_mut().read_json().map_err(|e| {
+                    let msg = format!("lrcmux JSON parse error: {e}");
+                    musicrobo_core::log_warn("lyrics.lrcmux", &msg);
+                    msg
+                })?;
                 Ok(Some(parsed))
             }
             429 => {
@@ -146,10 +149,16 @@ impl LrcMuxClient {
                     .and_then(|s| s.trim().parse::<u64>().ok())
                     .unwrap_or(60);
                 set_cooldown_secs(retry_after);
-                Err(format!("lrcmux rate limited (429, cooldown {retry_after}s)"))
+                let msg = format!("lrcmux rate limited (429, cooldown {retry_after}s)");
+                musicrobo_core::log_warn("lyrics.lrcmux", &msg);
+                Err(msg)
             }
             400 | 404 => Ok(None),
-            _ => Err(format!("lrcmux HTTP {status}")),
+            _ => {
+                let msg = format!("lrcmux HTTP {status}");
+                musicrobo_core::log_warn("lyrics.lrcmux", &msg);
+                Err(msg)
+            }
         }
     }
 

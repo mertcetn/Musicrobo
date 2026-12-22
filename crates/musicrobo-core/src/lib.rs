@@ -1,8 +1,11 @@
+pub mod logging;
 pub mod profile;
 pub mod scene;
 pub mod style_script;
 pub mod svg_analyze;
+pub mod update;
 
+pub use logging::{default_log_path, install_panic_hook, log_error, log_info, log_warn};
 pub use profile::{
     AudioSourcePreference, BarDirection, BarShape, ControlsAccentMode, ControlsThemeMode,
     CustomShapeDef, DaemonRuntimeState, LyricsProviderMode, LyricsRevealMode, NormalizedRect,
@@ -23,3 +26,6 @@ pub use style_script::{
     StyleValue, evaluate_script, parse_style_script, validate_style_script,
 };
 pub use svg_analyze::{SvgComplexityReport, SvgComplexityTier, analyze_svg_complexity};
+pub use update::{
+    CURRENT_VERSION, RELEASES_PAGE_URL, UpdateInfo, check_for_update, is_newer_version,
+};

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -38,6 +39,7 @@ fn load_tray_icon() -> (HICON, bool) {
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
 const WM_TRAY_SET_EDIT_HOTKEY: u32 = WM_APP + 3;
+const WM_TRAY_SET_UPDATE: u32 = WM_APP + 4;
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_EDIT_MODE_ID: i32 = 1001;
 const HOTKEY_EXIT_EDIT_ID: i32 = 1002;
@@ -49,11 +51,13 @@ const CMD_PREV_TRACK: usize = 2004;
 const CMD_RESET_LAYOUT: usize = 2005;
 const CMD_EXIT: usize = 2006;
 const CMD_OPEN_STUDIO: usize = 2007;
+const CMD_UPDATE: usize = 2008;
 
 /// User commands emitted by the Win32 system tray icon or global hotkey (`Ctrl+Shift+E`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenStudio,
+    OpenUpdate,
     ToggleEditMode,
     ExitEditMode,
     PlayPause,
@@ -72,6 +76,7 @@ pub struct TrayHandle {
 
 struct TrayThreadState {
     on_command: Box<dyn Fn(TrayCommand) + Send>,
+    update_available: AtomicBool,
 }
 
 impl TrayHandle {
@@ -94,6 +99,21 @@ impl TrayHandle {
             hwnd_raw,
             join_handle: Some(join_handle),
         })
+    }
+
+    /// Shows or hides the `Update Musicrobo` entry in the tray context menu.
+    pub fn set_update_available(&self, available: bool) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let hwnd = HWND(self.hwnd_raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_TRAY_SET_UPDATE,
+                    WPARAM(usize::from(available)),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 
     /// Registers a temporary global `Esc` hotkey while Edit Mode is active so exiting always works
@@ -150,7 +170,10 @@ fn tray_thread_main(
         };
         RegisterClassExW(&wc);
 
-        let state_ptr = Box::into_raw(Box::new(TrayThreadState { on_command }));
+        let state_ptr = Box::into_raw(Box::new(TrayThreadState {
+            on_command,
+            update_available: AtomicBool::new(false),
+        }));
 
         let hwnd = match CreateWindowExW(
             Default::default(),
@@ -256,10 +279,23 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TRAY_SET_UPDATE => {
+            if !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                state
+                    .update_available
+                    .store(wparam.0 != 0, Ordering::Relaxed);
+            }
+            LRESULT(0)
+        }
         WM_TRAY_CALLBACK => {
             let mouse_msg = (lparam.0 as u32) & 0xFFFF;
             if mouse_msg == WM_RBUTTONUP {
-                unsafe { show_context_menu(hwnd) };
+                let update_avail = !state_ptr.is_null()
+                    && unsafe { &*state_ptr }
+                        .update_available
+                        .load(Ordering::Relaxed);
+                unsafe { show_context_menu(hwnd, update_avail) };
             } else if mouse_msg == WM_LBUTTONDBLCLK && !state_ptr.is_null() {
                 let _ = unsafe { SetForegroundWindow(hwnd) };
                 let state = unsafe { &*state_ptr };
@@ -273,6 +309,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 let state = unsafe { &*state_ptr };
                 let mapped = match cmd_id {
                     CMD_OPEN_STUDIO => Some(TrayCommand::OpenStudio),
+                    CMD_UPDATE => Some(TrayCommand::OpenUpdate),
                     CMD_TOGGLE_EDIT => Some(TrayCommand::ToggleEditMode),
                     CMD_PLAY_PAUSE => Some(TrayCommand::PlayPause),
                     CMD_NEXT_TRACK => Some(TrayCommand::NextTrack),
@@ -306,7 +343,7 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-unsafe fn show_context_menu(hwnd: HWND) {
+unsafe fn show_context_menu(hwnd: HWND, update_available: bool) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
@@ -317,6 +354,14 @@ unsafe fn show_context_menu(hwnd: HWND) {
             CMD_OPEN_STUDIO,
             w!("Open Musicrobo Studio..."),
         );
+        if update_available {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_UPDATE,
+                w!("Update Musicrobo"),
+            );
+        }
         let _ = AppendMenuW(
             menu,
             MF_STRING,
