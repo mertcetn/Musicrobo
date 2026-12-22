@@ -2,10 +2,10 @@
 
 use musicrobo_core::{
     StyleDiagnostic, SvgComplexityReport, UserPresetMeta, WidgetProfile, analyze_svg_complexity,
-    default_daemon_state_path, default_presets_dir, default_profile_path, delete_user_preset,
-    list_user_presets, load_daemon_state, load_or_create_profile, load_user_preset,
-    rename_user_preset, restore_default_presets, save_profile, save_user_preset,
-    toggle_user_preset_favorite, validate_style_script,
+    default_daemon_state_path, default_presets_dir, default_profile_path,
+    default_webview_data_dir, delete_user_preset, list_user_presets, load_daemon_state,
+    load_or_create_profile, load_user_preset, rename_user_preset, restore_default_presets,
+    save_profile, save_user_preset, toggle_user_preset_favorite, validate_style_script,
 };
 use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
@@ -296,8 +296,43 @@ fn should_launch_studio(args: &[String], daemon_running: bool) -> bool {
     daemon_running
 }
 
+fn should_spawn_background_daemon(args: &[String], daemon_running: bool) -> bool {
+    !daemon_running && should_launch_studio(args, daemon_running)
+}
+
+fn spawn_background_daemon(args: &[String]) {
+    let _ = load_or_create_profile(&default_profile_path());
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("Failed to locate musicrobo.exe to start background daemon");
+        return;
+    };
+    let mut daemon_args = vec!["--daemon", "--no-auto-onboarding"];
+    if args.iter().any(|a| a == "--portable") {
+        daemon_args.push("--portable");
+    }
+    if let Err(e) = std::process::Command::new(exe).args(&daemon_args).spawn() {
+        eprintln!("Failed to spawn background daemon: {e}");
+    }
+}
+
 fn run_studio() {
     tauri::Builder::default()
+        .setup(|app| {
+            let win_config = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .ok_or("Missing main window configuration in tauri.conf.json")?;
+            let mut builder = tauri::WebviewWindowBuilder::from_config(app, &win_config)?;
+            if let Some(webview_dir) = default_webview_data_dir() {
+                std::fs::create_dir_all(&webview_dir)?;
+                builder = builder.data_directory(webview_dir);
+            }
+            builder.build()?;
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 window.app_handle().exit(0);
@@ -339,6 +374,9 @@ fn main() {
     let state = load_daemon_state(&default_daemon_state_path());
     let daemon_running = state.daemon_pid != 0 && is_process_running(state.daemon_pid);
     if should_launch_studio(&args, daemon_running) {
+        if should_spawn_background_daemon(&args, daemon_running) {
+            spawn_background_daemon(&args);
+        }
         run_studio();
     } else {
         musicrobo_daemon::run_daemon();
@@ -347,18 +385,55 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::should_launch_studio;
+    use super::{should_launch_studio, should_spawn_background_daemon};
 
     #[test]
     fn launch_mode_dispatches_daemon_and_studio_cleanly() {
         assert!(!should_launch_studio(&[], false));
+        assert!(!should_spawn_background_daemon(&[], false));
+
         assert!(should_launch_studio(&[], true));
+        assert!(!should_spawn_background_daemon(&[], true));
+
         assert!(should_launch_studio(&["--studio".to_string()], false));
+        assert!(should_spawn_background_daemon(
+            &["--studio".to_string()],
+            false
+        ));
+        assert!(!should_spawn_background_daemon(
+            &["--studio".to_string()],
+            true
+        ));
+
+        assert!(should_launch_studio(&["--onboarding".to_string()], false));
+        assert!(should_spawn_background_daemon(
+            &["--onboarding".to_string()],
+            false
+        ));
+
         assert!(should_launch_studio(
             &["--studio".to_string(), "--onboarding".to_string()],
             false
         ));
+        assert!(should_spawn_background_daemon(
+            &["--studio".to_string(), "--onboarding".to_string()],
+            false
+        ));
+
         assert!(!should_launch_studio(
+            &["--daemon".to_string(), "--no-auto-onboarding".to_string()],
+            false
+        ));
+        assert!(!should_spawn_background_daemon(
+            &["--daemon".to_string(), "--no-auto-onboarding".to_string()],
+            false
+        ));
+
+        assert!(!should_launch_studio(
+            &["--duration".to_string(), "3".to_string()],
+            true
+        ));
+        assert!(!should_spawn_background_daemon(
             &["--duration".to_string(), "3".to_string()],
             true
         ));

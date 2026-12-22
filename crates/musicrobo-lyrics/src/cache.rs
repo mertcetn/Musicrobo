@@ -2,8 +2,25 @@ use crate::types::LyricsTrack;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Returns the default on-disk cache directory (`%APPDATA%\Musicrobo\lyrics_cache` on Windows).
+/// Returns `exe_dir/data` when running in portable mode (`portable` / `.portable` marker file
+/// next to the executable, or CLI flag `--portable`).
+pub(crate) fn portable_data_dir() -> Option<PathBuf> {
+    let cli_portable = std::env::args().any(|a| a == "--portable");
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    if cli_portable || dir.join("portable").exists() || dir.join(".portable").exists() {
+        Some(dir.join("data"))
+    } else {
+        None
+    }
+}
+
+/// Returns the default on-disk cache directory (`<exe_dir>\data\lyrics_cache` in portable mode,
+/// otherwise `%APPDATA%\Musicrobo\lyrics_cache` on Windows).
 pub fn default_lyrics_cache_dir() -> PathBuf {
+    if let Some(portable_dir) = portable_data_dir() {
+        return portable_dir.join("lyrics_cache");
+    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         PathBuf::from(appdata).join("Musicrobo").join("lyrics_cache")
     } else if let Some(home) = std::env::var_os("HOME") {

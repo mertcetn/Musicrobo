@@ -43,11 +43,14 @@ pub struct SidecarForcedAligner;
 
 impl SidecarForcedAligner {
     pub fn binary_path() -> Option<PathBuf> {
-        let base = std::env::var_os("APPDATA").map(PathBuf::from)?;
-        let candidate = base
-            .join("Musicrobo")
-            .join("aligner")
-            .join("musicrobo-aligner.exe");
+        let base_dir = if let Some(portable_dir) = crate::cache::portable_data_dir() {
+            portable_dir
+        } else {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)?
+                .join("Musicrobo")
+        };
+        let candidate = base_dir.join("aligner").join("musicrobo-aligner.exe");
         candidate.exists().then_some(candidate)
     }
 }

@@ -73,30 +73,63 @@ jobs:
           } else {
             $tag = "$baseTag-$shortSha"
           }
-          $archiveName = "musicrobo-$tag-windows-x64.zip"
+          $portableName = "musicrobo-$tag-windows-x64-portable.zip"
+          $installerBase = "musicrobo-$tag-windows-x64-setup"
+          $installerName = "$installerBase.exe"
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "archive_name=$archiveName" >> $env:GITHUB_OUTPUT
+          "portable_name=$portableName" >> $env:GITHUB_OUTPUT
+          "installer_base=$installerBase" >> $env:GITHUB_OUTPUT
+          "installer_name=$installerName" >> $env:GITHUB_OUTPUT
 
-      - name: Package portable bundle and checksums
+      - name: Package portable bundle
         run: |
-          $bundleDir = "dist/musicrobo-windows-x64"
-          $archiveName = "${{ steps.meta.outputs.archive_name }}"
+          $bundleDir = "dist/musicrobo-portable"
+          $portableName = "${{ steps.meta.outputs.portable_name }}"
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
           Copy-Item "target/release/musicrobo.exe" -Destination $bundleDir
           Copy-Item "README.md" -Destination $bundleDir
           Copy-Item "LICENSE-MIT" -Destination $bundleDir
           Copy-Item "LICENSE-APACHE" -Destination $bundleDir
-          Compress-Archive -Path "$bundleDir/*" -DestinationPath "dist/$archiveName" -Force
-          $hash = (Get-FileHash -Path "dist/$archiveName" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $archiveName" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding utf8
+          "Portable mode marker: Musicrobo stores all settings, presets, lyrics cache, and WebView2 data in .\data\" | Set-Content -Path "$bundleDir/portable" -Encoding utf8
+          Compress-Archive -Path "$bundleDir/*" -DestinationPath "dist/$portableName" -Force
+
+      - name: Build Windows installer (Inno Setup)
+        run: |
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($isccCmd) {
+            $iscc = $isccCmd.Source
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } else {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup" }
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=${{ steps.meta.outputs.version }}" "/DMyOutputName=${{ steps.meta.outputs.installer_base }}" "installer/musicrobo.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
+          if (-not (Test-Path "dist/${{ steps.meta.outputs.installer_name }}")) {
+            throw "Expected installer dist/${{ steps.meta.outputs.installer_name }} was not created"
+          }
+
+      - name: Generate SHA-256 checksums
+        run: |
+          $installerName = "${{ steps.meta.outputs.installer_name }}"
+          $portableName = "${{ steps.meta.outputs.portable_name }}"
+          $installerHash = (Get-FileHash -Path "dist/$installerName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portableHash = (Get-FileHash -Path "dist/$portableName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$installerHash  $installerName"
+            "$portableHash  $portableName"
+          ) | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding utf8
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ steps.meta.outputs.tag }}" `
-            "dist/${{ steps.meta.outputs.archive_name }}" `
+            "dist/${{ steps.meta.outputs.installer_name }}" `
+            "dist/${{ steps.meta.outputs.portable_name }}" `
             "dist/SHA256SUMS.txt" `
             --target "${{ github.sha }}" `
             --title "Musicrobo ${{ steps.meta.outputs.tag }}" `

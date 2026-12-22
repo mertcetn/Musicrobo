@@ -79,6 +79,13 @@ Musicrobo renders **behind your desktop icons and above your wallpaper**, so you
 
 ## Quick Start
 
+### Download & Install (Windows)
+
+Each GitHub Release ships two builds of the single `musicrobo.exe` binary:
+
+- **Installer (`musicrobo-*-windows-x64-setup.exe`):** Standard Windows setup with Start Menu shortcuts, optional desktop shortcut, and clean uninstall. User data is stored under `%APPDATA%\Musicrobo`.
+- **Portable (`musicrobo-*-windows-x64-portable.zip`):** Extract anywhere and run `musicrobo.exe`. A `portable` marker file is included so **all** settings, presets, lyrics cache, daemon state, optional aligner sidecar, and WebView2 data stay inside `.\data\` next to `musicrobo.exe`.
+
 ### Prerequisites
 
 - **Rust** toolchain with the **MSVC** target and Visual Studio Build Tools (C++)

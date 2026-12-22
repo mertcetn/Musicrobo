@@ -639,32 +639,57 @@ impl WidgetProfile {
     }
 }
 
-/// Resolves the per-user profile file path (`%APPDATA%\Musicrobo\profile.json` on Windows).
-pub fn default_profile_path() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        PathBuf::from(appdata).join("Musicrobo").join("profile.json")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join(".config")
-            .join("musicrobo")
-            .join("profile.json")
+/// Returns `exe_dir/data` when running in portable mode (`cli_portable == true`,
+/// or a `portable` / `.portable` marker file sits next to the executable).
+pub fn portable_data_dir_for_exe(exe_path: &Path, cli_portable: bool) -> Option<PathBuf> {
+    let dir = exe_path.parent()?;
+    if cli_portable || dir.join("portable").exists() || dir.join(".portable").exists() {
+        Some(dir.join("data"))
     } else {
-        PathBuf::from("musicrobo-profile.json")
+        None
     }
 }
 
-/// Resolves the per-user custom presets directory (`%APPDATA%\Musicrobo\presets` on Windows).
-pub fn default_presets_dir() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        PathBuf::from(appdata).join("Musicrobo").join("presets")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join(".config")
-            .join("musicrobo")
-            .join("presets")
-    } else {
-        PathBuf::from("musicrobo-presets")
+/// Returns `true` when the current process runs in portable mode.
+pub fn is_portable_mode() -> bool {
+    let cli_portable = std::env::args().any(|a| a == "--portable");
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| portable_data_dir_for_exe(&exe, cli_portable))
+        .is_some()
+}
+
+/// Resolves the root data directory (`<exe_dir>\data` in portable mode,
+/// `%APPDATA%\Musicrobo` on Windows, or `$HOME/.config/musicrobo`).
+pub fn default_data_dir() -> PathBuf {
+    let cli_portable = std::env::args().any(|a| a == "--portable");
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(portable_dir) = portable_data_dir_for_exe(&exe, cli_portable)
+    {
+        return portable_dir;
     }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("Musicrobo")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home).join(".config").join("musicrobo")
+    } else {
+        PathBuf::from(".")
+    }
+}
+
+/// Returns the WebView2 user data directory override when running in portable mode.
+pub fn default_webview_data_dir() -> Option<PathBuf> {
+    is_portable_mode().then(|| default_data_dir().join("webview"))
+}
+
+/// Resolves the per-user profile file path (`<data_dir>\profile.json`).
+pub fn default_profile_path() -> PathBuf {
+    default_data_dir().join("profile.json")
+}
+
+/// Resolves the per-user custom presets directory (`<data_dir>\presets`).
+pub fn default_presets_dir() -> PathBuf {
+    default_data_dir().join("presets")
 }
 
 /// Live runtime state published by `musicrobo-daemon` so Studio can lock style edits during Edit Mode.
@@ -674,18 +699,9 @@ pub struct DaemonRuntimeState {
     pub daemon_pid: u32,
 }
 
-/// Resolves the daemon runtime state path (`%APPDATA%\Musicrobo\daemon_state.json` on Windows).
+/// Resolves the daemon runtime state path (`<data_dir>\daemon_state.json`).
 pub fn default_daemon_state_path() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        PathBuf::from(appdata).join("Musicrobo").join("daemon_state.json")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join(".config")
-            .join("musicrobo")
-            .join("daemon_state.json")
-    } else {
-        PathBuf::from("musicrobo-daemon-state.json")
-    }
+    default_data_dir().join("daemon_state.json")
 }
 
 pub fn save_daemon_state(path: &Path, state: &DaemonRuntimeState) -> Result<(), String> {
@@ -1547,5 +1563,39 @@ mod tests {
         let json = serde_json::to_string(&completed).unwrap();
         let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
         assert!(decoded.onboarding_completed);
+    }
+
+    #[test]
+    fn portable_mode_resolves_into_exe_data_dir() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "musicrobo-portable-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let fake_exe = temp_dir.join("musicrobo.exe");
+
+        assert_eq!(portable_data_dir_for_exe(&fake_exe, false), None);
+        assert_eq!(
+            portable_data_dir_for_exe(&fake_exe, true),
+            Some(temp_dir.join("data"))
+        );
+
+        let marker = temp_dir.join("portable");
+        fs::write(&marker, "portable").unwrap();
+        assert_eq!(
+            portable_data_dir_for_exe(&fake_exe, false),
+            Some(temp_dir.join("data"))
+        );
+        let _ = fs::remove_file(&marker);
+
+        let dot_marker = temp_dir.join(".portable");
+        fs::write(&dot_marker, "portable").unwrap();
+        assert_eq!(
+            portable_data_dir_for_exe(&fake_exe, false),
+            Some(temp_dir.join("data"))
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

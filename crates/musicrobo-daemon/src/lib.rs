@@ -218,8 +218,13 @@ fn parse_duration_arg() -> u64 {
     0
 }
 
+fn has_no_auto_onboarding_arg() -> bool {
+    std::env::args().any(|a| a == "--no-auto-onboarding")
+}
+
 pub fn run_daemon() {
     let duration_secs = parse_duration_arg();
+    let no_auto_onboarding = has_no_auto_onboarding_arg();
 
     let event_loop = EventLoop::<DaemonEvent>::with_user_event()
         .build()
@@ -316,6 +321,7 @@ pub fn run_daemon() {
         self_pid,
         start_time: Instant::now(),
         duration_secs,
+        no_auto_onboarding,
         playback_clock: PlaybackClock::default(),
         last_prewarmed_lyrics_key: String::new(),
         wallpaper_cache: StaticWallpaperCache::new(),
@@ -665,6 +671,7 @@ struct DaemonApp {
     self_pid: u32,
     start_time: Instant,
     duration_secs: u64,
+    no_auto_onboarding: bool,
     playback_clock: PlaybackClock,
     last_prewarmed_lyrics_key: String,
     wallpaper_cache: StaticWallpaperCache,
@@ -1251,7 +1258,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         self.sync_overlay_viewport(false);
         self.sync_interact_target();
 
-        if needs_onboarding && self.duration_secs == 0 {
+        if needs_onboarding && !self.no_auto_onboarding && self.duration_secs == 0 {
             launch_studio_app(Some("--onboarding"));
         }
     }
@@ -1840,6 +1847,9 @@ fn launch_studio_app(extra_arg: Option<&str>) {
     let mut studio_args = vec!["--studio"];
     if let Some(arg) = extra_arg {
         studio_args.push(arg);
+    }
+    if std::env::args().any(|a| a == "--portable") {
+        studio_args.push("--portable");
     }
 
     if let Ok(exe) = std::env::current_exe() {
