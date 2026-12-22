@@ -506,7 +506,7 @@ impl WidgetProfile {
             vis.style.bar_spacing = 0.55;
             vis.style.bar_shape = BarShape::Sharp;
             vis.style.bar_direction = BarDirection::Outward;
-            vis.style.bar_style_script = "color=wallpaper-primary\n".to_string();
+            vis.style.bar_style_script = "color=wallpaper-primary\nglow=1\n".to_string();
         }
 
         if let Some(ctrl) = profile
