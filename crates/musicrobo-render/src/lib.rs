@@ -738,6 +738,10 @@ impl DCompVisualState {
         true
     }
 
+    fn invalidate_tree(&mut self) {
+        self.attached_widget_ids.clear();
+    }
+
     fn commit(&self) {
         unsafe {
             let _ = self.device.Commit();
@@ -4898,14 +4902,49 @@ impl VisualizerSceneRenderer {
                 }
             };
 
-            if slot.physical_rect != phys_vp
-                || slot.config.width != sw
-                || slot.config.height != sh
-                || slot.render_scale_bits != widget_scale_bits
-            {
-                slot.config.width = sw;
-                slot.config.height = sh;
-                slot.surface.configure(&self.device, &slot.config);
+            if slot.config.width != sw || slot.config.height != sh {
+                // Recreate the DComp visual + DXGI swapchain cleanly on resize so resizing
+                // during Reset Default Layout never leaves a stale/blank DX12 surface.
+                drop(slot);
+                let (visual, scale_transform) = self.dcomp.create_child_visual()?;
+                let slot_surface = unsafe {
+                    self.instance.create_surface_unsafe(
+                        wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                            windows_core::Interface::as_raw(&visual),
+                        ),
+                    )
+                }
+                .map_err(|e| {
+                    format!(
+                        "create_surface_unsafe (resize widget '{}') failed: {e}",
+                        widget.id
+                    )
+                })?;
+                let slot_config = wgpu::SurfaceConfiguration {
+                    width: sw,
+                    height: sh,
+                    view_formats: vec![],
+                    ..self.config
+                };
+                slot_surface.configure(&self.device, &slot_config);
+                unsafe {
+                    let _ = visual.SetOffsetX2(wx as f32);
+                    let _ = visual.SetOffsetY2(wy as f32);
+                    let _ = scale_transform.SetScaleX2((ww as f32) / (sw as f32));
+                    let _ = scale_transform.SetScaleY2((wh as f32) / (sh as f32));
+                }
+                slot = WidgetSurfaceSlot {
+                    surface: slot_surface,
+                    config: slot_config,
+                    visual,
+                    scale_transform,
+                    physical_rect: phys_vp,
+                    render_scale_bits: widget_scale_bits,
+                    last_dirty: None,
+                };
+                self.dcomp.invalidate_tree();
+                needs_commit = true;
+            } else if slot.physical_rect != phys_vp || slot.render_scale_bits != widget_scale_bits {
                 unsafe {
                     let _ = slot.visual.SetOffsetX2(wx as f32);
                     let _ = slot.visual.SetOffsetY2(wy as f32);

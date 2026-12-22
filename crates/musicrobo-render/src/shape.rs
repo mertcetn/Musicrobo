@@ -213,13 +213,20 @@ fn parse_custom_bezpath(custom: &CustomShapeDef) -> Result<(BezPath, bool), Stri
     }
 
     let raw = BezPath::from_svg(trimmed).map_err(|e| format!("Invalid SVG path data: {e}"))?;
+    if raw.elements().is_empty() {
+        return Err("SVG path data is empty".to_string());
+    }
     let has_close = raw
         .elements()
         .iter()
         .any(|el| matches!(el, PathEl::ClosePath));
 
     let mut path = raw;
-    if custom.closed && !has_close {
+    if custom.closed
+        && !has_close
+        && matches!(path.elements().first(), Some(PathEl::MoveTo(_)))
+        && !matches!(path.elements().last(), Some(PathEl::ClosePath))
+    {
         path.close_path();
     }
     let norm = normalize_bezpath(&path, target_extent, custom.aspect_mode)?;
@@ -271,7 +278,12 @@ fn sample_svg_doc(
     let normalized: Vec<(BezPath, bool, Option<[f32; 3]>)> = raw_paths
         .into_iter()
         .map(|(mut p, closed, col)| {
-            if custom.closed && !closed {
+            if custom.closed
+                && !closed
+                && !p.elements().is_empty()
+                && matches!(p.elements().first(), Some(PathEl::MoveTo(_)))
+                && !matches!(p.elements().last(), Some(PathEl::ClosePath))
+            {
                 p.close_path();
             }
             any_close |= closed;
@@ -370,24 +382,51 @@ fn collect_usvg_group(
                 let data = transformed.as_ref().unwrap_or_else(|| path.data());
                 let mut bez = BezPath::new();
                 let mut closed = false;
+                let mut has_open_subpath = false;
 
                 for seg in data.segments() {
                     match seg {
-                        PathSegment::MoveTo(p) => bez.move_to((p.x as f64, p.y as f64)),
-                        PathSegment::LineTo(p) => bez.line_to((p.x as f64, p.y as f64)),
+                        PathSegment::MoveTo(p) => {
+                            bez.move_to((p.x as f64, p.y as f64));
+                            has_open_subpath = true;
+                        }
+                        PathSegment::LineTo(p) => {
+                            if has_open_subpath {
+                                bez.line_to((p.x as f64, p.y as f64));
+                            } else {
+                                bez.move_to((p.x as f64, p.y as f64));
+                                has_open_subpath = true;
+                            }
+                        }
                         PathSegment::QuadTo(p1, p2) => {
-                            bez.quad_to((p1.x as f64, p1.y as f64), (p2.x as f64, p2.y as f64));
+                            if has_open_subpath {
+                                bez.quad_to(
+                                    (p1.x as f64, p1.y as f64),
+                                    (p2.x as f64, p2.y as f64),
+                                );
+                            } else {
+                                bez.move_to((p2.x as f64, p2.y as f64));
+                                has_open_subpath = true;
+                            }
                         }
                         PathSegment::CubicTo(p1, p2, p3) => {
-                            bez.curve_to(
-                                (p1.x as f64, p1.y as f64),
-                                (p2.x as f64, p2.y as f64),
-                                (p3.x as f64, p3.y as f64),
-                            );
+                            if has_open_subpath {
+                                bez.curve_to(
+                                    (p1.x as f64, p1.y as f64),
+                                    (p2.x as f64, p2.y as f64),
+                                    (p3.x as f64, p3.y as f64),
+                                );
+                            } else {
+                                bez.move_to((p3.x as f64, p3.y as f64));
+                                has_open_subpath = true;
+                            }
                         }
                         PathSegment::Close => {
-                            bez.close_path();
-                            closed = true;
+                            if has_open_subpath {
+                                bez.close_path();
+                                has_open_subpath = false;
+                                closed = true;
+                            }
                         }
                     }
                 }
@@ -1036,6 +1075,27 @@ mod tests {
                     assert!((s[3] + 1.0).abs() < 0.02, "expected upward normal ny=-1, got {}", s[3]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn malformed_or_closed_empty_svg_paths_never_panic() {
+        let cases = [
+            ("", true),
+            ("Z", true),
+            ("M 0 0", true),
+            ("M 0 0 L 1 1 Z Z", true),
+            ("L 10 10", true),
+            ("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><path d=\"Z\"/></svg>", true),
+        ];
+        for (input, closed) in cases {
+            let def = CustomShapeDef {
+                svg_path_or_doc: input.to_string(),
+                control_points: Vec::new(),
+                closed,
+                ..Default::default()
+            };
+            let _ = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &def, 32, 0.42);
         }
     }
 }

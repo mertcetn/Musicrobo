@@ -583,9 +583,10 @@ impl WidgetProfile {
                     z_index: 1,
                     visible: true,
                     style: WidgetStyle {
+                        glow_intensity: 0.25,
                         shape_mode: ShapeMode::CustomSvg,
                         custom_shape: CustomShapeDef::svg_template(ShapeMode::RadialCircle),
-                        bar_style_script: "color = album_primary\ntip-color = album_secondary\nglow = 0.75\nglow-color = album_secondary".to_string(),
+                        bar_style_script: "color = album_primary\ntip-color = album_secondary\nglow = 0.25\nglow-color = album_secondary".to_string(),
                         ..WidgetStyle::default()
                     },
                 },
@@ -614,7 +615,7 @@ impl WidgetProfile {
                     z_index: 3,
                     visible: true,
                     style: WidgetStyle {
-                        clock_style_script: "color = #f8fafc\nglow = 0.35\nglow-color = album_primary\nshadow = 0.6\nshadow-blur = 6".to_string(),
+                        clock_style_script: "color = #f8fafc\nglow = 0.2\nglow-color = album_primary\nshadow = 0.6\nshadow-blur = 6".to_string(),
                         ..WidgetStyle::default()
                     },
                 },
@@ -630,7 +631,7 @@ impl WidgetProfile {
                     z_index: 4,
                     visible: true,
                     style: WidgetStyle {
-                        lyrics_style_script: "direction = auto\ncolor = album_secondary if emphasis; #f8fafc else\nglow = 0.9 if emphasis; 0.35 else\nglow-color = album_primary\nanim = spring".to_string(),
+                        lyrics_style_script: "direction = auto\ncolor = album_secondary if emphasis; #f8fafc else\nglow = 0.45 if emphasis; 0.18 else\nglow-color = album_primary\nanim = spring".to_string(),
                         ..WidgetStyle::default()
                     },
                 },
