@@ -94,8 +94,6 @@ export const App: React.FC = () => {
   const [renameValue, setRenameValue] = useState('');
   const [svgReport, setSvgReport] = useState<SvgComplexityReport | null>(null);
   const [editModeActive, setEditModeActive] = useState(false);
-  const [statusText, setStatusText] = useState('Loading profile');
-  const [syncTone, setSyncTone] = useState<'ok' | 'warn' | 'err'>('warn');
   const [errorText, setErrorText] = useState<string | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const lastProfileMtimeRef = useRef<number>(0);
@@ -128,13 +126,9 @@ export const App: React.FC = () => {
       if (isPickerLaunch || (!loadedProfile.target_monitor && detectedMonitors.length > 1)) {
         setShowMonitorModal(true);
       }
-      setStatusText('Synced with daemon');
-      setSyncTone('ok');
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
-      setStatusText('Offline preview');
-      setSyncTone('warn');
     }
   }, []);
 
@@ -184,20 +178,14 @@ export const App: React.FC = () => {
   }, []);
 
   const persistProfile = useCallback(async (next: WidgetProfile) => {
-    setStatusText('Syncing');
-    setSyncTone('warn');
     try {
       const mtimeMs = await invoke<number>('save_profile_cmd', { profile: next });
       if (typeof mtimeMs === 'number' && mtimeMs > 0) {
         lastProfileMtimeRef.current = mtimeMs;
       }
-      setStatusText('Synced with daemon');
-      setSyncTone('ok');
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
-      setStatusText('Save failed');
-      setSyncTone('err');
     }
   }, []);
 
@@ -231,7 +219,6 @@ export const App: React.FC = () => {
     try {
       const sources = await invoke<AudioSourcesPayload>('list_audio_sources');
       setAudioSources(sources);
-      setStatusText('Refreshed audio sessions');
     } catch (err) {
       setErrorText(String(err));
     }
@@ -308,7 +295,6 @@ export const App: React.FC = () => {
       await invoke<UserPresetMeta>('save_user_preset_cmd', { name, profile });
       setNewPresetName('');
       await refreshUserPresets();
-      setStatusText(`Saved preset "${name}"`);
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
@@ -328,7 +314,6 @@ export const App: React.FC = () => {
         lastProfileMtimeRef.current = sync.profile_mtime_ms;
       }
       setProfile(loaded);
-      setStatusText(`Preset "${name}" applied`);
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
@@ -344,7 +329,6 @@ export const App: React.FC = () => {
       setRenamingPreset(null);
       setRenameValue('');
       await refreshUserPresets();
-      setStatusText(`Renamed preset to "${nextName}"`);
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
@@ -356,7 +340,6 @@ export const App: React.FC = () => {
     try {
       await invoke('delete_user_preset_cmd', { name });
       await refreshUserPresets();
-      setStatusText(`Deleted preset "${name}"`);
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
@@ -368,7 +351,6 @@ export const App: React.FC = () => {
     try {
       const list = await invoke<UserPresetMeta[]>('restore_default_presets_cmd');
       setUserPresets(list);
-      setStatusText('Restored default presets');
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));
@@ -466,16 +448,6 @@ export const App: React.FC = () => {
             <span>Audio sources</span>
           </button>
         </nav>
-
-        <div className="sidebar-footer">
-          <div className="sync-pill">
-            <span className={`sync-dot ${editModeActive ? 'warn' : syncTone === 'ok' ? '' : syncTone}`} />
-            <span>{editModeActive ? 'Edit mode active' : statusText}</span>
-          </div>
-          <p className="memory-note">
-            Closing Studio frees all window memory with zero background overhead.
-          </p>
-        </div>
       </aside>
 
       <div className="studio-workspace">
@@ -1224,8 +1196,7 @@ export const App: React.FC = () => {
                             className="btn-subtle"
                             onClick={() => {
                               void invoke<number>('clear_lyrics_cache')
-                                .then((count) => {
-                                  setStatusText(`Cleared ${count} cached lyrics`);
+                                .then(() => {
                                   setErrorText(null);
                                 })
                                 .catch((err) => setErrorText(String(err)));

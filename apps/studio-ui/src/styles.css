@@ -198,24 +198,6 @@ textarea {
   transform: scale(0.98);
 }
 
-.sidebar-footer {
-  margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 16px 8px 0;
-  border-top: 1px solid var(--hairline);
-}
-
-.sync-pill {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--text-secondary);
-}
-
 .sync-dot {
   width: 6px;
   height: 6px;
@@ -230,13 +212,6 @@ textarea {
 
 .sync-dot.err {
   background: var(--sem-err);
-}
-
-.memory-note {
-  margin: 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--text-muted);
 }
 
 /* Main Workspace */
