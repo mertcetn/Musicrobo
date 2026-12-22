@@ -331,11 +331,34 @@ impl WidgetProfile {
                         height: 0.24,
                     };
                     vis.style.shape_mode = ShapeMode::LinearWave;
+                    vis.style.bar_direction = BarDirection::Mirror;
+                    vis.style.bar_width = 1.05;
                     vis.style.palette_mode = PaletteMode::Custom;
                     vis.style.primary_color = [0.22, 0.86, 0.96];
                     vis.style.secondary_color = [0.92, 0.97, 1.0];
                     vis.style.show_album_art = false;
-                    vis.style.glow_intensity = 0.65;
+                    vis.style.glow_intensity = 0.45;
+                    vis.style.bar_style_script =
+                        "color = #38dbf5\ntip-color = #ebf7ff\nglow = 0.45\nglow-color = #38dbf5"
+                            .to_string();
+                }
+                if let Some(clock) = profile
+                    .widgets
+                    .iter_mut()
+                    .find(|w| w.kind == WidgetKind::ClockInfo)
+                {
+                    clock.style.clock_style_script =
+                        "color = #ebf7ff\nshadow = 0.45\nshadow-blur = 4".to_string();
+                }
+                if let Some(lyrics) = profile
+                    .widgets
+                    .iter_mut()
+                    .find(|w| w.kind == WidgetKind::KineticLyrics)
+                {
+                    lyrics.style.lyrics_emphasis_scale = 1.65;
+                    lyrics.style.lyrics_style_script =
+                        "direction = auto\ncolor = #38dbf5 if emphasis; #ebf7ff else\nglow = 0.45 if emphasis; 0.0 else\nglow-color = #38dbf5\nanim = slide-up"
+                            .to_string();
                 }
                 Some(profile)
             }
@@ -457,7 +480,10 @@ impl WidgetProfile {
                     },
                     z_index: 1,
                     visible: true,
-                    style: WidgetStyle::default(),
+                    style: WidgetStyle {
+                        bar_style_script: "color = album_primary\ntip-color = album_secondary\nglow = 0.75\nglow-color = album_secondary".to_string(),
+                        ..WidgetStyle::default()
+                    },
                 },
                 WidgetConfig {
                     id: "controls-main".to_string(),
@@ -483,7 +509,10 @@ impl WidgetProfile {
                     },
                     z_index: 3,
                     visible: true,
-                    style: WidgetStyle::default(),
+                    style: WidgetStyle {
+                        clock_style_script: "color = #f8fafc\nglow = 0.35\nglow-color = album_primary\nshadow = 0.6\nshadow-blur = 6".to_string(),
+                        ..WidgetStyle::default()
+                    },
                 },
                 WidgetConfig {
                     id: "lyrics-kinetic".to_string(),
@@ -496,7 +525,10 @@ impl WidgetProfile {
                     },
                     z_index: 4,
                     visible: true,
-                    style: WidgetStyle::default(),
+                    style: WidgetStyle {
+                        lyrics_style_script: "direction = auto\ncolor = album_secondary if emphasis; #f8fafc else\nglow = 0.9 if emphasis; 0.35 else\nglow-color = album_primary\nanim = spring".to_string(),
+                        ..WidgetStyle::default()
+                    },
                 },
             ],
         }
@@ -1155,6 +1187,10 @@ mod tests {
 
     #[test]
     fn clock_style_script_and_font_size_roundtrip_with_defaults() {
+        let default_style = WidgetStyle::default();
+        assert!((default_style.clock_font_size - 36.0).abs() < 1e-5);
+        assert!(default_style.clock_style_script.is_empty());
+
         let mut prof = WidgetProfile::default_cosmic_clarity();
         let clock = prof
             .widgets
@@ -1162,7 +1198,6 @@ mod tests {
             .find(|w| w.kind == WidgetKind::ClockInfo)
             .unwrap();
         assert!((clock.style.clock_font_size - 36.0).abs() < 1e-5);
-        assert!(clock.style.clock_style_script.is_empty());
 
         let expected_script = "color = rainbow(char_t)\nborder = 1.5";
         clock.style.clock_font_size = 54.0;
@@ -1177,6 +1212,59 @@ mod tests {
             .unwrap();
         assert!((dec_clock.style.clock_font_size - 54.0).abs() < 1e-5);
         assert_eq!(dec_clock.style.clock_style_script, expected_script);
+    }
+
+    #[test]
+    fn curated_presets_have_valid_style_scripts_and_explicit_directions() {
+        for &name in WidgetProfile::preset_names() {
+            let preset = WidgetProfile::preset_by_name(name).expect("preset should exist");
+
+            let vis = preset
+                .widgets
+                .iter()
+                .find(|w| w.kind == WidgetKind::Visualizer)
+                .expect("visualizer widget missing");
+            let clock = preset
+                .widgets
+                .iter()
+                .find(|w| w.kind == WidgetKind::ClockInfo)
+                .expect("clock widget missing");
+            let lyrics = preset
+                .widgets
+                .iter()
+                .find(|w| w.kind == WidgetKind::KineticLyrics)
+                .expect("lyrics widget missing");
+
+            assert!(
+                !vis.style.bar_style_script.trim().is_empty(),
+                "{name} bar_style_script should not be empty"
+            );
+            assert!(
+                !clock.style.clock_style_script.trim().is_empty(),
+                "{name} clock_style_script should not be empty"
+            );
+            assert!(
+                !lyrics.style.lyrics_style_script.trim().is_empty(),
+                "{name} lyrics_style_script should not be empty"
+            );
+
+            for (label, script) in [
+                ("bar", vis.style.bar_style_script.as_str()),
+                ("clock", clock.style.clock_style_script.as_str()),
+                ("lyrics", lyrics.style.lyrics_style_script.as_str()),
+            ] {
+                let diags = crate::style_script::validate_style_script(script);
+                assert!(
+                    diags.is_empty(),
+                    "{name} {label} script returned diagnostics: {diags:?}"
+                );
+            }
+
+            if name == "Minimal Wave" {
+                assert_eq!(vis.style.shape_mode, ShapeMode::LinearWave);
+                assert_eq!(vis.style.bar_direction, BarDirection::Mirror);
+            }
+        }
     }
 
     #[test]

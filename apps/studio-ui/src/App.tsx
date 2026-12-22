@@ -314,6 +314,10 @@ export const App: React.FC = () => {
 
   const handleLoadUserPreset = async (name: string) => {
     if (editModeActive) return;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     try {
       const loaded = await invoke<WidgetProfile>('load_user_preset_cmd', { name });
       const sync = await invoke<RuntimeSyncState>('get_runtime_sync_state').catch(() => null);
@@ -403,6 +407,11 @@ export const App: React.FC = () => {
 
   const primaryHex = visWidget ? rgbToHex(visWidget.style.primary_color) : '#3dd6f5';
   const secondaryHex = visWidget ? rgbToHex(visWidget.style.secondary_color) : '#c7faeb';
+  const isCustomSvgActive = visWidget?.style.shape_mode === 'custom_svg';
+  const activeShapeLabel =
+    BUILTIN_SHAPES.find((s) => s.mode === visWidget?.style.shape_mode)?.label ??
+    visWidget?.style.shape_mode ??
+    '';
   const controlsAccent = controlsWidget?.style.controls_accent_color ?? [
     22 / 255,
     66 / 255,
@@ -1423,41 +1432,60 @@ export const App: React.FC = () => {
                         <h2>Bezier &amp; SVG bench</h2>
                         <p>Drag spline handles or drop an .svg vector file onto the grid</p>
                       </div>
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() =>
-                          updateWidget(
-                            'visualizer',
-                            (w) => ({
-                              ...w,
-                              style: { ...w.style, shape_mode: 'custom_svg' },
-                            }),
-                            true,
-                          )
-                        }
-                      >
-                        <CheckIcon />
-                        <span>Use custom shape</span>
-                      </button>
+                      {isCustomSvgActive ? (
+                        <span className="bench-active-pill">
+                          <CheckIcon />
+                          <span>Active</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={() =>
+                            updateWidget(
+                              'visualizer',
+                              (w) => ({
+                                ...w,
+                                style: { ...w.style, shape_mode: 'custom_svg' },
+                              }),
+                              true,
+                            )
+                          }
+                        >
+                          <CheckIcon />
+                          <span>Switch to custom shape</span>
+                        </button>
+                      )}
                     </div>
 
-                    <ShapeStudioCanvas
-                      customShape={visWidget.style.custom_shape}
-                      primaryHex={primaryHex}
-                      secondaryHex={secondaryHex}
-                      onError={(msg) => setErrorText(msg)}
-                      onChange={(nextCustom) =>
-                        updateWidget('visualizer', (w) => ({
-                          ...w,
-                          style: {
-                            ...w.style,
-                            shape_mode: 'custom_svg',
-                            custom_shape: nextCustom,
-                          },
-                        }))
-                      }
-                    />
+                    {!isCustomSvgActive && (
+                      <div className="bench-inactive-banner" role="note">
+                        Bezier &amp; SVG bench is inactive while <strong>{activeShapeLabel}</strong> is
+                        selected. Changes here only apply in <strong>Custom SVG</strong> mode.
+                      </div>
+                    )}
+
+                    <div
+                      className={isCustomSvgActive ? undefined : 'bench-inactive-wrap'}
+                      aria-disabled={!isCustomSvgActive}
+                    >
+                      <ShapeStudioCanvas
+                        customShape={visWidget.style.custom_shape}
+                        primaryHex={primaryHex}
+                        secondaryHex={secondaryHex}
+                        onError={(msg) => setErrorText(msg)}
+                        onChange={(nextCustom) =>
+                          updateWidget('visualizer', (w) => ({
+                            ...w,
+                            style: {
+                              ...w.style,
+                              shape_mode: 'custom_svg',
+                              custom_shape: nextCustom,
+                            },
+                          }))
+                        }
+                      />
+                    </div>
 
                     {visWidget.style.shape_mode === 'custom_svg' && svgReport && (
                       <div className={`svg-impact-banner ${svgReport.tier}`}>

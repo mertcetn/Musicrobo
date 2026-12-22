@@ -1196,6 +1196,47 @@ input[type='range']:active::-webkit-slider-thumb {
   gap: 20px;
 }
 
+.bench-active-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.bench-active-pill svg {
+  width: 14px;
+  height: 14px;
+}
+
+.bench-inactive-banner {
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.bench-inactive-banner strong {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.bench-inactive-wrap {
+  opacity: 0.42;
+  pointer-events: none;
+  user-select: none;
+  transition: opacity 0.16s ease;
+}
+
 .canvas-stage {
   border: 1px solid var(--hairline);
   border-radius: 8px;
