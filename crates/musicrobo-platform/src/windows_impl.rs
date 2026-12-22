@@ -18,7 +18,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -977,6 +978,40 @@ fn normalize_app_id(app_id: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Transfers keyboard focus to the desktop edit overlay using `AttachThreadInput` so `Esc`
+/// and `Ctrl+Z` reach the overlay even when activated from the system tray icon.
+pub fn focus_edit_overlay(attachment: &DesktopAttachment) {
+    let overlay = isize_to_hwnd(attachment.overlay_hwnd);
+    let progman = isize_to_hwnd(attachment.progman_hwnd);
+    unsafe {
+        let cur_tid = GetCurrentThreadId();
+        let fg_hwnd = GetForegroundWindow();
+        let fg_tid = if !fg_hwnd.0.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, None)
+        } else {
+            0
+        };
+        let progman_tid = GetWindowThreadProcessId(progman, None);
+
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_progman = progman_tid != 0
+            && progman_tid != cur_tid
+            && progman_tid != fg_tid
+            && AttachThreadInput(cur_tid, progman_tid, true).as_bool();
+
+        let _ = SetForegroundWindow(progman);
+        let _ = SetFocus(Some(overlay));
+
+        if attached_progman {
+            let _ = AttachThreadInput(cur_tid, progman_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
 /// Toggles Edit Mode on an attached desktop overlay.
 ///
 /// When enabled, removes `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` and temporarily lifts the
@@ -1008,8 +1043,7 @@ pub fn set_edit_mode(attachment: &DesktopAttachment, enabled: bool) -> Result<()
             SetWindowPos(overlay, insert_after, 0, 0, 0, 0, flags)
                 .map_err(|e| format!("SetWindowPos(edit_mode={enabled}) failed: {e}"))?;
             if enabled {
-                let _ = SetForegroundWindow(isize_to_hwnd(attachment.progman_hwnd));
-                let _ = SetFocus(Some(overlay));
+                focus_edit_overlay(attachment);
             }
         } else {
             SetWindowPos(

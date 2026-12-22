@@ -19,9 +19,10 @@ use musicrobo_platform::{
     attach_behind_desktop_icons_on_monitor, capture_wallpaper_backdrop_for_rect,
     close_windows_for_process_name, current_desktop_wallpaper_path, cursor_screen_pos,
     ensure_z_order_above_wallpaper, enumerate_display_monitors, find_pids_by_name,
-    has_live_wallpaper_behind, is_desktop_clickable_at, is_desktop_monitor_occluded,
-    is_left_mouse_down, local_clock_hhmm, reposition_desktop_overlay_rect,
-    send_media_key_fallback, set_edit_mode, system_uses_dark_theme, windows_dwm_accent_color_rgb,
+    has_live_wallpaper_behind, focus_edit_overlay, is_desktop_clickable_at,
+    is_desktop_monitor_occluded, is_left_mouse_down, local_clock_hhmm,
+    reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
+    system_uses_dark_theme, windows_dwm_accent_color_rgb,
 };
 use musicrobo_render::backdrop::{StaticWallpaperCache, blur_and_saturate_backdrop};
 use musicrobo_render::palette::extract_palette;
@@ -40,7 +41,7 @@ use std::time::{Duration, Instant, SystemTime};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 #[cfg(target_os = "windows")]
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -164,11 +165,44 @@ enum WorkerRequest {
     SetLyricsProvider(LyricsProviderMode),
 }
 
+const MAX_EDIT_UNDO_STEPS: usize = 50;
+
+#[derive(Default)]
+struct EditUndoStack {
+    entries: Vec<WidgetProfile>,
+}
+
+impl EditUndoStack {
+    fn push(&mut self, snapshot: WidgetProfile) {
+        if self.entries.last().is_some_and(|prev| prev == &snapshot) {
+            return;
+        }
+        if self.entries.len() >= MAX_EDIT_UNDO_STEPS {
+            self.entries.remove(0);
+        }
+        self.entries.push(snapshot);
+    }
+
+    fn pop(&mut self) -> Option<WidgetProfile> {
+        self.entries.pop()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct ActiveDrag {
     widget_index: usize,
     handle: DragHandle,
     start_cursor: (f32, f32),
     initial_rect: PixelRect,
+    before_profile: WidgetProfile,
 }
 
 fn parse_duration_arg() -> u64 {
@@ -261,10 +295,13 @@ fn main() {
         interact,
         stop_flag: Arc::clone(&stop_flag),
         cmd_tx,
+        tray,
         window: None,
         attachment: None,
         renderer: None,
         edit_mode: false,
+        edit_undo: EditUndoStack::default(),
+        modifiers: ModifiersState::default(),
         selected_widget: None,
         hovered_control: None,
         active_drag: None,
@@ -312,7 +349,6 @@ fn main() {
         },
     );
     drop(app);
-    drop(tray);
 
     let deadline = Instant::now() + Duration::from_millis(600);
     let mut worker_opt = Some(worker_handle);
@@ -608,10 +644,13 @@ struct DaemonApp {
     interact: Arc<Mutex<DesktopInteractTarget>>,
     stop_flag: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<WorkerRequest>,
+    tray: TrayHandle,
     window: Option<Arc<Window>>,
     attachment: Option<DesktopAttachment>,
     renderer: Option<VisualizerSceneRenderer>,
     edit_mode: bool,
+    edit_undo: EditUndoStack,
+    modifiers: ModifiersState,
     selected_widget: Option<usize>,
     hovered_control: Option<ControlButton>,
     active_drag: Option<ActiveDrag>,
@@ -892,15 +931,40 @@ impl DaemonApp {
         }
     }
 
+    fn undo_edit_step(&mut self) {
+        let restored = if let Some(drag) = self.active_drag.take() {
+            self.snap_guides = SnapGuides::default();
+            Some(drag.before_profile)
+        } else {
+            self.edit_undo.pop()
+        };
+        let Some(prev_profile) = restored else {
+            return;
+        };
+        self.profile = prev_profile;
+        self.backdrop_dirty = true;
+        self.persist_profile();
+        self.sync_overlay_viewport(false);
+        self.sync_interact_target();
+        if let Some(ref window) = self.window {
+            window.request_redraw();
+        }
+    }
+
     fn toggle_edit_mode(&mut self, enable: Option<bool>) {
         let next = enable.unwrap_or(!self.edit_mode);
         if next == self.edit_mode {
             return;
         }
+        if !next && let Some(drag) = self.active_drag.take() {
+            self.profile = drag.before_profile;
+        }
         self.edit_mode = next;
         self.active_drag = None;
         self.snap_guides = SnapGuides::default();
+        self.tray.set_edit_mode_active(next);
         if !next {
+            self.edit_undo.clear();
             self.selected_widget = None;
             self.hovered_control = None;
             self.persist_profile();
@@ -1014,6 +1078,9 @@ impl DaemonApp {
     }
 
     fn handle_mouse_press(&mut self) {
+        if let Some(ref att) = self.attachment {
+            focus_edit_overlay(att);
+        }
         let Some(ref renderer) = self.renderer else {
             return;
         };
@@ -1068,6 +1135,7 @@ impl DaemonApp {
             handle: hit.handle,
             start_cursor: (px, py),
             initial_rect,
+            before_profile: self.profile.clone(),
         });
     }
 
@@ -1193,6 +1261,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             DaemonEvent::Tray(cmd) => match cmd {
                 TrayCommand::OpenStudio => launch_studio_app(false),
                 TrayCommand::ToggleEditMode => self.toggle_edit_mode(None),
+                TrayCommand::ExitEditMode => self.toggle_edit_mode(Some(false)),
                 TrayCommand::PlayPause => {
                     let _ = self
                         .cmd_tx
@@ -1207,6 +1276,9 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                         .send(WorkerRequest::Command(MediaCommand::Previous));
                 }
                 TrayCommand::ResetLayout => {
+                    if self.edit_mode {
+                        self.edit_undo.push(self.profile.clone());
+                    }
                     let prev_source = self.profile.audio_source.clone();
                     let prev_monitor = self.profile.target_monitor.clone();
                     self.profile = WidgetProfile::default_cosmic_clarity();
@@ -1313,12 +1385,19 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             } if self.edit_mode => {
                 self.handle_mouse_press();
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
             } if self.edit_mode => {
-                if self.active_drag.take().is_some() {
+                if let Some(drag) = self.active_drag.take() {
+                    if self.profile != drag.before_profile {
+                        self.edit_undo.push(drag.before_profile);
+                    }
+                    self.backdrop_dirty = true;
                     self.snap_guides = SnapGuides::default();
                     self.persist_profile();
                     if let Some(ref window) = self.window {
@@ -1331,22 +1410,33 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 30.0) as f32,
                 };
+                let before = self.profile.clone();
                 if let Some(vis) = self
                     .profile
                     .widgets
                     .iter_mut()
                     .find(|w| w.kind == WidgetKind::Visualizer)
                 {
-                    vis.style.sensitivity =
-                        (vis.style.sensitivity + scroll_y * 0.1).clamp(0.4, 3.0);
-                    self.persist_profile();
+                    let next_sens = (vis.style.sensitivity + scroll_y * 0.1).clamp(0.4, 3.0);
+                    if (next_sens - vis.style.sensitivity).abs() > 1e-6 {
+                        vis.style.sensitivity = next_sens;
+                        self.edit_undo.push(before);
+                        self.persist_profile();
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
                 if self.edit_mode && event.state == ElementState::Pressed =>
             {
+                let is_undo = self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.super_key()
+                    && (event.physical_key == PhysicalKey::Code(KeyCode::KeyZ)
+                        || matches!(event.logical_key, Key::Character(ref s) if s.eq_ignore_ascii_case("z") || s == "\u{1a}"));
                 if event.logical_key == Key::Named(NamedKey::Escape) {
                     self.toggle_edit_mode(Some(false));
+                } else if is_undo {
+                    self.undo_edit_step();
                 } else {
                     let delta_ms = if matches!(event.logical_key, Key::Character(ref s) if s == "[" || s == "-")
                         || event.logical_key == Key::Named(NamedKey::ArrowLeft)
@@ -1359,16 +1449,22 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     } else {
                         None
                     };
-                    if let Some(delta) = delta_ms
-                        && let Some(lw) = self
+                    if let Some(delta) = delta_ms {
+                        let before = self.profile.clone();
+                        if let Some(lw) = self
                             .profile
                             .widgets
                             .iter_mut()
                             .find(|w| w.kind == WidgetKind::KineticLyrics)
-                    {
-                        lw.style.lyrics_offset_ms =
-                            (lw.style.lyrics_offset_ms + delta).clamp(-5_000, 5_000);
-                        self.persist_profile();
+                        {
+                            let next_off =
+                                (lw.style.lyrics_offset_ms + delta).clamp(-5_000, 5_000);
+                            if next_off != lw.style.lyrics_offset_ms {
+                                lw.style.lyrics_offset_ms = next_off;
+                                self.edit_undo.push(before);
+                                self.persist_profile();
+                            }
+                        }
                     }
                 }
             }
@@ -1902,5 +1998,44 @@ mod tests {
             compute_frame_interval(false, 30, false, true, false, false, false),
             Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn edit_undo_stack_pushes_deduplicates_pops_and_caps() {
+        use super::{EditUndoStack, MAX_EDIT_UNDO_STEPS, WidgetProfile};
+        let mut stack = EditUndoStack::default();
+        assert_eq!(stack.pop(), None);
+
+        let mut p1 = WidgetProfile::default_cosmic_clarity();
+        p1.widgets[0].bounds.x = 0.20;
+        let mut p2 = p1.clone();
+        p2.widgets[0].bounds.x = 0.40;
+
+        // Deduplicates consecutive identical snapshots.
+        stack.push(p1.clone());
+        stack.push(p1.clone());
+        assert_eq!(stack.len(), 1);
+
+        stack.push(p2.clone());
+        assert_eq!(stack.len(), 2);
+
+        // Pops in LIFO order.
+        assert_eq!(stack.pop(), Some(p2));
+        assert_eq!(stack.pop(), Some(p1));
+        assert_eq!(stack.pop(), None);
+
+        // Caps cleanly at MAX_EDIT_UNDO_STEPS.
+        for i in 0..(MAX_EDIT_UNDO_STEPS + 15) {
+            let mut p = WidgetProfile::default_cosmic_clarity();
+            p.widgets[0].bounds.x = i as f32 * 0.01;
+            stack.push(p);
+        }
+        assert_eq!(stack.len(), MAX_EDIT_UNDO_STEPS);
+        let newest = stack.pop().unwrap();
+        assert!((newest.widgets[0].bounds.x - (MAX_EDIT_UNDO_STEPS + 14) as f32 * 0.01).abs() < 1e-5);
+
+        stack.clear();
+        assert_eq!(stack.len(), 0);
+        assert_eq!(stack.pop(), None);
     }
 }

@@ -37,8 +37,10 @@ fn load_tray_icon() -> (HICON, bool) {
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
+const WM_TRAY_SET_EDIT_HOTKEY: u32 = WM_APP + 3;
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_EDIT_MODE_ID: i32 = 1001;
+const HOTKEY_EXIT_EDIT_ID: i32 = 1002;
 
 const CMD_TOGGLE_EDIT: usize = 2001;
 const CMD_PLAY_PAUSE: usize = 2002;
@@ -53,6 +55,7 @@ const CMD_OPEN_STUDIO: usize = 2007;
 pub enum TrayCommand {
     OpenStudio,
     ToggleEditMode,
+    ExitEditMode,
     PlayPause,
     NextTrack,
     PreviousTrack,
@@ -91,6 +94,22 @@ impl TrayHandle {
             hwnd_raw,
             join_handle: Some(join_handle),
         })
+    }
+
+    /// Registers a temporary global `Esc` hotkey while Edit Mode is active so exiting always works
+    /// regardless of which window (e.g. taskbar after tray double-click) held foreground focus.
+    pub fn set_edit_mode_active(&self, enabled: bool) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let hwnd = HWND(self.hwnd_raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_TRAY_SET_EDIT_HOTKEY,
+                    WPARAM(usize::from(enabled)),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 }
 
@@ -195,6 +214,7 @@ fn tray_thread_main(
         }
 
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EDIT_MODE_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EXIT_EDIT_ID);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         if owns_icon {
             let _ = DestroyIcon(icon);
@@ -218,9 +238,21 @@ unsafe extern "system" fn tray_wnd_proc(
 
     match msg {
         WM_HOTKEY => {
-            if wparam.0 as i32 == HOTKEY_EDIT_MODE_ID && !state_ptr.is_null() {
+            if !state_ptr.is_null() {
                 let state = unsafe { &*state_ptr };
-                (state.on_command)(TrayCommand::ToggleEditMode);
+                match wparam.0 as i32 {
+                    HOTKEY_EDIT_MODE_ID => (state.on_command)(TrayCommand::ToggleEditMode),
+                    HOTKEY_EXIT_EDIT_ID => (state.on_command)(TrayCommand::ExitEditMode),
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_SET_EDIT_HOTKEY => {
+            if wparam.0 != 0 {
+                let _ = unsafe { RegisterHotKey(Some(hwnd), HOTKEY_EXIT_EDIT_ID, MOD_NOREPEAT, 0x1B) };
+            } else {
+                let _ = unsafe { UnregisterHotKey(Some(hwnd), HOTKEY_EXIT_EDIT_ID) };
             }
             LRESULT(0)
         }
@@ -229,6 +261,7 @@ unsafe extern "system" fn tray_wnd_proc(
             if mouse_msg == WM_RBUTTONUP {
                 unsafe { show_context_menu(hwnd) };
             } else if mouse_msg == WM_LBUTTONDBLCLK && !state_ptr.is_null() {
+                let _ = unsafe { SetForegroundWindow(hwnd) };
                 let state = unsafe { &*state_ptr };
                 (state.on_command)(TrayCommand::ToggleEditMode);
             }
