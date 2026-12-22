@@ -760,7 +760,6 @@ struct VisualizerStaticKey {
     inner_radius_bits: u32,
     sensitivity_bits: u32,
     glow_bits: u32,
-    spin_bits: u32,
     custom_shape: CustomShapeDef,
     bar_count: u32,
     bar_width_bits: u32,
@@ -771,10 +770,54 @@ struct VisualizerStaticKey {
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VisualizerDynamicQuant {
+    bands_q: [u8; 64],
+    rms_q: u8,
+    spin_q: u16,
+    script_time_tick: u32,
+}
+
+#[cfg(target_os = "windows")]
+fn quantize_visualizer_dynamic(
+    bands: &[f32; 64],
+    rms: f32,
+    sensitivity: f32,
+    spin_angle: f32,
+    show_spinning_art: bool,
+    position_ms: i64,
+    script_uses_time: bool,
+) -> VisualizerDynamicQuant {
+    let mut bands_q = [0u8; 64];
+    for (dst, &b) in bands_q.iter_mut().zip(bands.iter()) {
+        let scaled = (b * sensitivity).clamp(0.0, 1.25) / 1.25;
+        *dst = (scaled * 255.0).round() as u8;
+    }
+    let rms_q = (rms.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let spin_q = if show_spinning_art {
+        let tau = std::f32::consts::TAU;
+        ((spin_angle.rem_euclid(tau) / tau) * 720.0).round() as u16 % 720
+    } else {
+        0
+    };
+    let script_time_tick = if script_uses_time {
+        (position_ms.max(0) / 100) as u32
+    } else {
+        0
+    };
+    VisualizerDynamicQuant {
+        bands_q,
+        rms_q,
+        spin_q,
+        script_time_tick,
+    }
+}
+
+#[cfg(target_os = "windows")]
 #[derive(Clone, PartialEq)]
 enum WidgetDirtySignature {
     Visualizer {
-        idle_static: bool,
+        dynamic: VisualizerDynamicQuant,
         key: VisualizerStaticKey,
     },
     Clock {
@@ -829,20 +872,7 @@ impl WidgetDirtySignature {
         let Some(prev) = prev else {
             return false;
         };
-        match (prev, self) {
-            (
-                Self::Visualizer {
-                    idle_static: true,
-                    key: prev_key,
-                },
-                Self::Visualizer {
-                    idle_static: true,
-                    key: curr_key,
-                },
-            ) => prev_key == curr_key,
-            (Self::Visualizer { .. }, _) | (_, Self::Visualizer { .. }) => false,
-            _ => prev == self,
-        }
+        prev == self
     }
 }
 
@@ -4675,11 +4705,23 @@ impl VisualizerSceneRenderer {
                     has_radial = rad;
                     shape_instances = shapes;
 
-                    let is_quiet =
-                        state.rms < 0.0015 && state.bands.iter().all(|&b| b < 0.0015);
-                    let idle_static = !state.is_playing && is_quiet;
+                    let raw_script = widget.style.bar_style_script.as_str();
+                    let script_uses_time =
+                        !raw_script.trim().is_empty() && raw_script.contains("time");
+                    let show_spinning_art = self.has_album_art
+                        && widget.style.show_album_art
+                        && widget.style.spin_album_art;
+                    let dynamic = quantize_visualizer_dynamic(
+                        state.bands,
+                        state.rms,
+                        widget.style.sensitivity,
+                        state.spin_angle,
+                        show_spinning_art,
+                        state.position_ms,
+                        script_uses_time,
+                    );
                     WidgetDirtySignature::Visualizer {
-                        idle_static,
+                        dynamic,
                         key: VisualizerStaticKey {
                             rect: phys_vp,
                             scale_bits: widget_scale_bits,
@@ -4693,11 +4735,6 @@ impl VisualizerSceneRenderer {
                             inner_radius_bits: widget.style.inner_radius_ratio.to_bits(),
                             sensitivity_bits: widget.style.sensitivity.to_bits(),
                             glow_bits: widget.style.glow_intensity.to_bits(),
-                            spin_bits: if widget.style.spin_album_art {
-                                state.spin_angle.to_bits()
-                            } else {
-                                0
-                            },
                             custom_shape: widget.style.custom_shape.clone(),
                             bar_count: widget.style.bar_count,
                             bar_width_bits: widget.style.bar_width.to_bits(),
@@ -6495,5 +6532,68 @@ mod tests {
         let last = closed_out.last().unwrap();
         assert!((last.seg_b[0] - first.seg_a[0]).abs() < 1e-5);
         assert!((last.seg_b[1] - first.seg_a[1]).abs() < 1e-5);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn visualizer_dirty_signature_skips_visually_identical_quantized_frames() {
+        use super::{
+            BarDirection, BarShape, CustomShapeDef, PaletteMode, ShapeMode, VisualizerStaticKey,
+            WidgetDirtySignature, quantize_visualizer_dynamic,
+        };
+
+        let base_key = VisualizerStaticKey {
+            rect: (0, 0, 400, 400),
+            scale_bits: 1.0f32.to_bits(),
+            shape_mode: ShapeMode::RadialCircle,
+            palette_mode: PaletteMode::AlbumArt,
+            primary_bits: [0.2f32.to_bits(), 0.4f32.to_bits(), 0.8f32.to_bits()],
+            secondary_bits: [0.8f32.to_bits(), 0.9f32.to_bits(), 1.0f32.to_bits()],
+            wallpaper_bits: [0.1f32.to_bits(), 0.2f32.to_bits(), 0.3f32.to_bits()],
+            has_album_art: true,
+            show_album_art: false,
+            inner_radius_bits: 0.42f32.to_bits(),
+            sensitivity_bits: 1.0f32.to_bits(),
+            glow_bits: 0.5f32.to_bits(),
+            custom_shape: CustomShapeDef::default(),
+            bar_count: 64,
+            bar_width_bits: 1.0f32.to_bits(),
+            bar_spacing_bits: 1.0f32.to_bits(),
+            bar_shape: BarShape::Capsule,
+            bar_direction: BarDirection::Outward,
+            bar_script_hash: 0,
+        };
+
+        let mut bands_a = [0.25f32; 64];
+        let mut bands_b = [0.25f32; 64];
+        // Tiny sub-1/255 jitter should quantize identically and skip redraw.
+        bands_b[0] = 0.2505;
+        let q_a = quantize_visualizer_dynamic(&bands_a, 0.20, 1.0, 0.1, false, 1000, false);
+        let q_b = quantize_visualizer_dynamic(&bands_b, 0.2004, 1.0, 1.2, false, 1500, false);
+        assert_eq!(q_a, q_b);
+
+        let sig_a = WidgetDirtySignature::Visualizer {
+            dynamic: q_a,
+            key: base_key.clone(),
+        };
+        let sig_b = WidgetDirtySignature::Visualizer {
+            dynamic: q_b,
+            key: base_key.clone(),
+        };
+        assert!(sig_b.matches_cached(Some(&sig_a)));
+
+        // Visible band jump must trigger a redraw.
+        bands_a[4] = 0.60;
+        let q_c = quantize_visualizer_dynamic(&bands_a, 0.20, 1.0, 0.1, false, 1000, false);
+        let sig_c = WidgetDirtySignature::Visualizer {
+            dynamic: q_c,
+            key: base_key.clone(),
+        };
+        assert!(!sig_c.matches_cached(Some(&sig_a)));
+
+        // Spin change only triggers redraw when spinning album art is actually shown.
+        let q_spin_a = quantize_visualizer_dynamic(&bands_b, 0.20, 1.0, 0.0, true, 1000, false);
+        let q_spin_b = quantize_visualizer_dynamic(&bands_b, 0.20, 1.0, 0.05, true, 1000, false);
+        assert_ne!(q_spin_a, q_spin_b);
     }
 }

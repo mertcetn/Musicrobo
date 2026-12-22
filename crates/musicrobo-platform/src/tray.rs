@@ -11,9 +11,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_NULL, WM_RBUTTONUP, WM_LBUTTONDBLCLK, WNDCLASSEXW, WS_OVERLAPPED,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKWALLPAPER,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::w;
 
@@ -39,6 +40,7 @@ pub enum TrayCommand {
     NextTrack,
     PreviousTrack,
     ResetLayout,
+    WallpaperChanged,
     Exit,
 }
 
@@ -229,6 +231,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 if let Some(cmd) = mapped {
                     (state.on_command)(cmd);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize && !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                (state.on_command)(TrayCommand::WallpaperChanged);
             }
             LRESULT(0)
         }

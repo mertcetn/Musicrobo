@@ -1215,30 +1215,36 @@ fn rect_covers_half(cand: &RECT, target: (i32, i32, u32, u32)) -> bool {
     ov_area * 2 >= target_area
 }
 
-/// Captures pixels from the first visible wallpaper window strictly behind `overlay_hwnd`
-/// (including nested child windows inside `WorkerW` such as Wallpaper Engine / `frame-rust`)
-/// covering at least 50% of `screen_rect`, downsampled cleanly to `downsample`.
-pub fn capture_wallpaper_backdrop_for_rect(
+struct WallpaperCandidates {
+    live: Vec<(HWND, RECT)>,
+    workerw: Vec<(HWND, RECT)>,
+}
+
+/// Enumerates visible wallpaper windows strictly behind `overlay_hwnd` covering at least
+/// 50% of `screen_rect`. Returns live and `WorkerW` candidates without calling
+/// `PrintWindow` or touching any GDI device context.
+unsafe fn find_wallpaper_candidates(
     overlay_hwnd: isize,
     screen_rect: (i32, i32, u32, u32),
-    downsample: u32,
-) -> BackdropCaptureResult {
-    let (_rx, _ry, rw, rh) = screen_rect;
-    if overlay_hwnd == 0 || rw == 0 || rh == 0 {
-        return BackdropCaptureResult::NoLiveWallpaper;
+) -> WallpaperCandidates {
+    let mut live_candidates: Vec<(HWND, RECT)> = Vec::new();
+    let mut workerw_candidates: Vec<(HWND, RECT)> = Vec::new();
+
+    if overlay_hwnd == 0 {
+        return WallpaperCandidates {
+            live: live_candidates,
+            workerw: workerw_candidates,
+        };
     }
-    let scale = downsample.max(1);
-    let out_w = rw.div_ceil(scale).max(1);
-    let out_h = rh.div_ceil(scale).max(1);
 
     unsafe {
         let overlay = isize_to_hwnd(overlay_hwnd);
         if !IsWindow(Some(overlay)).as_bool() {
-            return BackdropCaptureResult::NoLiveWallpaper;
+            return WallpaperCandidates {
+                live: live_candidates,
+                workerw: workerw_candidates,
+            };
         }
-
-        let mut live_candidates: Vec<(HWND, RECT)> = Vec::new();
-        let mut workerw_candidates: Vec<(HWND, RECT)> = Vec::new();
 
         let mut candidate = GetWindow(overlay, GW_HWNDNEXT).ok();
         for _ in 0..16 {
@@ -1310,9 +1316,49 @@ pub fn capture_wallpaper_backdrop_for_rect(
 
             candidate = next;
         }
+    }
 
-        let saw_live_wallpaper = !live_candidates.is_empty();
-        for (hwnd, rc) in live_candidates.into_iter().chain(workerw_candidates) {
+    WallpaperCandidates {
+        live: live_candidates,
+        workerw: workerw_candidates,
+    }
+}
+
+/// Cheap window-tree probe returning whether a live wallpaper surface (e.g. Wallpaper Engine,
+/// Lively, or `frame-rust`) is currently covering `screen_rect` behind `overlay_hwnd`.
+/// Performs zero `PrintWindow` or GDI calls.
+pub fn has_live_wallpaper_behind(
+    overlay_hwnd: isize,
+    screen_rect: (i32, i32, u32, u32),
+) -> bool {
+    let (_rx, _ry, rw, rh) = screen_rect;
+    if overlay_hwnd == 0 || rw == 0 || rh == 0 {
+        return false;
+    }
+    let candidates = unsafe { find_wallpaper_candidates(overlay_hwnd, screen_rect) };
+    !candidates.live.is_empty()
+}
+
+/// Captures pixels from the first visible wallpaper window strictly behind `overlay_hwnd`
+/// (including nested child windows inside `WorkerW` such as Wallpaper Engine / `frame-rust`)
+/// covering at least 50% of `screen_rect`, downsampled cleanly to `downsample`.
+pub fn capture_wallpaper_backdrop_for_rect(
+    overlay_hwnd: isize,
+    screen_rect: (i32, i32, u32, u32),
+    downsample: u32,
+) -> BackdropCaptureResult {
+    let (_rx, _ry, rw, rh) = screen_rect;
+    if overlay_hwnd == 0 || rw == 0 || rh == 0 {
+        return BackdropCaptureResult::NoLiveWallpaper;
+    }
+    let scale = downsample.max(1);
+    let out_w = rw.div_ceil(scale).max(1);
+    let out_h = rh.div_ceil(scale).max(1);
+
+    unsafe {
+        let candidates = find_wallpaper_candidates(overlay_hwnd, screen_rect);
+        let saw_live_wallpaper = !candidates.live.is_empty();
+        for (hwnd, rc) in candidates.live.into_iter().chain(candidates.workerw) {
             if let Some(rgba) =
                 capture_hwnd_cropped_rgba(hwnd, &rc, screen_rect, (out_w, out_h), scale)
             {
@@ -1320,7 +1366,7 @@ pub fn capture_wallpaper_backdrop_for_rect(
                     width: out_w,
                     height: out_h,
                     rgba,
-                    is_live: true,
+                    is_live: saw_live_wallpaper,
                 });
             }
         }

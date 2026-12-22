@@ -16,9 +16,9 @@ use musicrobo_platform::{
     attach_behind_desktop_icons_on_monitor, capture_wallpaper_backdrop_for_rect,
     close_windows_for_process_name, current_desktop_wallpaper_path, cursor_screen_pos,
     ensure_z_order_above_wallpaper, enumerate_display_monitors, find_pids_by_name,
-    is_desktop_clickable_at, is_desktop_monitor_occluded, is_left_mouse_down, local_clock_hhmm,
-    reposition_desktop_overlay_rect, send_media_key_fallback, set_edit_mode,
-    system_uses_dark_theme, windows_dwm_accent_color_rgb,
+    has_live_wallpaper_behind, is_desktop_clickable_at, is_desktop_monitor_occluded,
+    is_left_mouse_down, local_clock_hhmm, reposition_desktop_overlay_rect,
+    send_media_key_fallback, set_edit_mode, system_uses_dark_theme, windows_dwm_accent_color_rgb,
 };
 use musicrobo_render::backdrop::{StaticWallpaperCache, blur_and_saturate_backdrop};
 use musicrobo_render::palette::extract_palette;
@@ -276,10 +276,17 @@ fn main() {
         playback_clock: PlaybackClock::default(),
         last_prewarmed_lyrics_key: String::new(),
         wallpaper_cache: StaticWallpaperCache::new(),
-        last_backdrop_refresh: Instant::now() - Duration::from_secs(10),
+        last_backdrop_refresh: Instant::now() - Duration::from_secs(30),
         last_backdrop_rect: None,
         last_backdrop_hash: 0,
         backdrop_gen: 0,
+        backdrop_dirty: true,
+        backdrop_track_key: String::new(),
+        live_wallpaper_active: false,
+        last_live_probe: Instant::now() - Duration::from_secs(10),
+        last_vis_bands_q: [0u8; 64],
+        last_vis_rms_q: 0,
+        last_audio_motion_at: Instant::now() - Duration::from_secs(5),
         system_dark_theme: system_uses_dark_theme(),
         last_theme_check: Instant::now(),
         wallpaper_accent_rgb: windows_dwm_accent_color_rgb()
@@ -589,13 +596,20 @@ struct DaemonApp {
     last_backdrop_rect: Option<(i32, i32, u32, u32)>,
     last_backdrop_hash: u64,
     backdrop_gen: u64,
+    backdrop_dirty: bool,
+    backdrop_track_key: String,
+    live_wallpaper_active: bool,
+    last_live_probe: Instant,
+    last_vis_bands_q: [u8; 64],
+    last_vis_rms_q: u8,
+    last_audio_motion_at: Instant,
     system_dark_theme: bool,
     last_theme_check: Instant,
     wallpaper_accent_rgb: [f32; 3],
 }
 
 impl DaemonApp {
-    fn maybe_refresh_controls_backdrop(&mut self) {
+    fn maybe_refresh_controls_backdrop(&mut self, is_playing: bool, track_key: &str) {
         if self.is_occluded {
             return;
         }
@@ -605,9 +619,10 @@ impl DaemonApp {
             .iter()
             .find(|w| w.visible && w.kind == WidgetKind::PlaybackControls)
         else {
-            if self.last_backdrop_refresh.elapsed() < Duration::from_secs(2) {
+            if !self.backdrop_dirty {
                 return;
             }
+            self.backdrop_dirty = false;
             self.last_backdrop_refresh = Instant::now();
             if let Some(ref renderer) = self.renderer {
                 let (mon_w, mon_h) = self
@@ -660,13 +675,6 @@ impl DaemonApp {
             r.height().round().max(1.0) as u32,
         );
 
-        let rect_changed = self.last_backdrop_rect != Some(card_rect);
-        if !rect_changed && self.last_backdrop_refresh.elapsed() < Duration::from_millis(1500) {
-            return;
-        }
-        self.last_backdrop_rect = Some(card_rect);
-        self.last_backdrop_refresh = Instant::now();
-
         const DOWNSAMPLE: u32 = 4;
         const PAD_PX: i32 = 44; // divisible by DOWNSAMPLE -> 11 px cropped border
         const PAD_DS: u32 = (PAD_PX as u32) / DOWNSAMPLE;
@@ -685,6 +693,37 @@ impl DaemonApp {
             padded_local.2,
             padded_local.3,
         );
+
+        // Cheap window-tree probe (no PrintWindow) every 4 s detects starting or stopping
+        // live wallpapers (Wallpaper Engine / Lively / frame-rust) while Musicrobo is running.
+        if self.last_live_probe.elapsed() >= Duration::from_secs(4) {
+            self.last_live_probe = Instant::now();
+            let now_live = has_live_wallpaper_behind(overlay_hwnd, padded_screen);
+            if now_live != self.live_wallpaper_active {
+                self.live_wallpaper_active = now_live;
+                self.backdrop_dirty = true;
+            }
+        }
+
+        let rect_changed = self.last_backdrop_rect != Some(card_rect);
+        let force_refresh = self.backdrop_dirty || rect_changed;
+        let track_changed = !track_key.is_empty() && self.backdrop_track_key != track_key;
+
+        if !should_refresh_controls_backdrop(
+            self.is_occluded,
+            force_refresh,
+            self.live_wallpaper_active,
+            is_playing,
+            track_changed,
+            self.last_backdrop_refresh.elapsed(),
+        ) {
+            return;
+        }
+
+        self.backdrop_dirty = false;
+        self.last_backdrop_rect = Some(card_rect);
+        self.last_backdrop_refresh = Instant::now();
+        self.backdrop_track_key = track_key.to_string();
 
         enum ResolvedBackdrop {
             Blurred {
@@ -712,11 +751,16 @@ impl DaemonApp {
                     5.5,
                     1.5,
                 );
+                let mode = if cap.is_live {
+                    ControlsBackdropMode::LiveBlurred
+                } else {
+                    ControlsBackdropMode::StaticBlurred
+                };
                 ResolvedBackdrop::Blurred {
                     width: w,
                     height: h,
                     rgba,
-                    mode: ControlsBackdropMode::LiveBlurred,
+                    mode,
                 }
             }
             BackdropCaptureResult::LiveWallpaperUnreadable => {
@@ -887,6 +931,7 @@ impl DaemonApp {
         {
             renderer.resize(w, h);
         }
+        self.backdrop_dirty = true;
         self.sync_interact_target();
     }
 
@@ -1124,6 +1169,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     let prev_monitor = self.profile.target_monitor.clone();
                     self.profile = WidgetProfile::default_cosmic_clarity();
                     self.profile.target_monitor = prev_monitor;
+                    self.backdrop_dirty = true;
                     self.persist_profile();
                     self.sync_overlay_viewport(false);
                     self.sync_interact_target();
@@ -1133,6 +1179,15 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             .send(WorkerRequest::SetAudioSource(self.profile.audio_source.clone()));
                     }
                     if let Some(ref window) = self.window {
+                        window.request_redraw();
+                    }
+                }
+                TrayCommand::WallpaperChanged => {
+                    self.backdrop_dirty = true;
+                    if !self.is_occluded
+                        && let Some(ref window) = self.window
+                    {
+                        self.next_frame_at = Instant::now();
                         window.request_redraw();
                     }
                 }
@@ -1291,7 +1346,11 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     )
                 };
 
-                self.maybe_refresh_controls_backdrop();
+                let (is_playing_now, track_key_now) = session_opt
+                    .as_ref()
+                    .map(|s| (s.is_playing, s.track_key()))
+                    .unwrap_or((false, String::new()));
+                self.maybe_refresh_controls_backdrop(is_playing_now, &track_key_now);
 
                 if let Some(ref mut renderer) = self.renderer {
                     if let Some(art_opt) = pending_art {
@@ -1320,7 +1379,13 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                                 ("", "", "", false, 0, 0)
                             };
 
-                        if is_playing {
+                        let has_spinning_art = self.profile.widgets.iter().any(|w| {
+                            w.visible
+                                && w.kind == WidgetKind::Visualizer
+                                && w.style.show_album_art
+                                && w.style.spin_album_art
+                        });
+                        if is_playing && has_spinning_art {
                             self.spin_angle = (self.spin_angle + dt * 0.65) % std::f32::consts::TAU;
                         }
 
@@ -1434,23 +1499,80 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
             self.is_occluded = false;
         }
 
-        let (is_playing, is_silent) = self
+        let (is_playing, is_silent, bands, rms, session_opt, received_at, lyrics_track) = self
             .shared
             .lock()
             .map(|g| {
                 let playing = g.session.as_ref().is_some_and(|s| s.is_playing);
-                (playing, g.spectrum.is_silent)
+                (
+                    playing,
+                    g.spectrum.is_silent,
+                    g.spectrum.bands,
+                    g.spectrum.rms,
+                    g.session.clone(),
+                    g.session_received_at,
+                    g.lyrics_track.clone(),
+                )
             })
-            .unwrap_or((false, true));
+            .unwrap_or((false, true, [0.0; 64], 0.0, None, None, None));
 
-        let interval = if self.edit_mode {
-            Duration::from_millis(16)
-        } else if !is_silent || is_playing {
-            let fps = self.profile.max_fps.clamp(5, 60) as u64;
-            Duration::from_micros(1_000_000 / fps)
-        } else {
-            Duration::from_secs(1)
-        };
+        let vis_opt = self
+            .profile
+            .widgets
+            .iter()
+            .find(|w| w.visible && w.kind == WidgetKind::Visualizer);
+        let sensitivity = vis_opt.map(|w| w.style.sensitivity).unwrap_or(1.0);
+        let has_spinning_art = vis_opt
+            .is_some_and(|w| w.style.show_album_art && w.style.spin_album_art);
+
+        let mut max_delta: u8 = 0;
+        let mut next_bands_q = [0u8; 64];
+        for (dst, &b) in next_bands_q.iter_mut().zip(bands.iter()) {
+            let q = (((b * sensitivity).clamp(0.0, 1.25) / 1.25) * 255.0).round() as u8;
+            *dst = q;
+        }
+        for (prev, curr) in self.last_vis_bands_q.iter().zip(next_bands_q.iter()) {
+            max_delta = max_delta.max(curr.abs_diff(*prev));
+        }
+        let rms_q = (rms.clamp(0.0, 1.0) * 255.0).round() as u8;
+        max_delta = max_delta.max(rms_q.abs_diff(self.last_vis_rms_q));
+        if !is_silent && max_delta >= 2 {
+            self.last_audio_motion_at = Instant::now();
+        }
+        if max_delta >= 1 {
+            self.last_vis_bands_q = next_bands_q;
+            self.last_vis_rms_q = rms_q;
+        }
+
+        let has_real_audio_motion =
+            !is_silent && self.last_audio_motion_at.elapsed() < Duration::from_millis(400);
+        let lyrics_opt = self
+            .profile
+            .widgets
+            .iter()
+            .find(|w| w.visible && w.kind == WidgetKind::KineticLyrics);
+        let has_active_lyrics = is_playing
+            && lyrics_opt.is_some()
+            && lyrics_track.as_ref().is_some_and(|track| {
+                session_opt.as_ref().is_some_and(|s| {
+                    let offset = lyrics_opt.map(|w| w.style.lyrics_offset_ms).unwrap_or(0);
+                    let pos_ms = self.playback_clock.sample(s, received_at) + offset;
+                    track
+                        .lines
+                        .iter()
+                        .any(|line| pos_ms >= line.start_ms - 100 && pos_ms <= line.end_ms + 300)
+                })
+            });
+
+        let interval = compute_frame_interval(
+            self.edit_mode,
+            self.profile.max_fps,
+            is_playing,
+            is_silent,
+            has_real_audio_motion,
+            has_active_lyrics,
+            has_spinning_art,
+        );
 
         let now = Instant::now();
         if now >= self.next_frame_at {
@@ -1594,5 +1716,149 @@ fn launch_studio_app(select_monitor: bool) {
     }
     if let Err(e) = Command::new("musicrobo-studio.exe").args(args).spawn() {
         eprintln!("Failed to launch musicrobo-studio.exe: {e}");
+    }
+}
+
+fn should_refresh_controls_backdrop(
+    is_occluded: bool,
+    force_refresh: bool,
+    live_wallpaper_active: bool,
+    is_playing: bool,
+    track_changed: bool,
+    elapsed: Duration,
+) -> bool {
+    if is_occluded {
+        return false;
+    }
+    if force_refresh {
+        return true;
+    }
+    if !live_wallpaper_active || !is_playing {
+        return false;
+    }
+    (track_changed && elapsed >= Duration::from_millis(1500)) || elapsed >= Duration::from_secs(15)
+}
+
+fn compute_frame_interval(
+    edit_mode: bool,
+    max_fps: u32,
+    is_playing: bool,
+    is_silent: bool,
+    has_real_audio_motion: bool,
+    has_active_lyrics: bool,
+    has_spinning_art: bool,
+) -> Duration {
+    if edit_mode {
+        Duration::from_millis(16)
+    } else if has_real_audio_motion || has_active_lyrics {
+        let fps = max_fps.clamp(5, 60) as u64;
+        Duration::from_micros(1_000_000 / fps)
+    } else if is_playing && has_spinning_art {
+        let fps = max_fps.clamp(5, 15) as u64;
+        Duration::from_micros(1_000_000 / fps)
+    } else if is_playing || !is_silent {
+        let fps = max_fps.clamp(5, 10) as u64;
+        Duration::from_micros(1_000_000 / fps)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_frame_interval, should_refresh_controls_backdrop};
+    use std::time::Duration;
+
+    #[test]
+    fn backdrop_refresh_gating_handles_static_live_paused_and_occluded() {
+        // Occluded always skips even when dirty or rect changed.
+        assert!(!should_refresh_controls_backdrop(
+            true,
+            true,
+            true,
+            true,
+            true,
+            Duration::from_secs(60)
+        ));
+        // Static steady skips periodic polling entirely.
+        assert!(!should_refresh_controls_backdrop(
+            false,
+            false,
+            false,
+            true,
+            true,
+            Duration::from_secs(120)
+        ));
+        // Static paused still refreshes once on card move or wallpaper change.
+        assert!(should_refresh_controls_backdrop(
+            false,
+            true,
+            false,
+            false,
+            false,
+            Duration::from_millis(50)
+        ));
+        // Live wallpaper paused skips periodic refresh.
+        assert!(!should_refresh_controls_backdrop(
+            false,
+            false,
+            true,
+            false,
+            true,
+            Duration::from_secs(60)
+        ));
+        // Live wallpaper playing refreshes on track change (debounced) or after 15 s.
+        assert!(!should_refresh_controls_backdrop(
+            false,
+            false,
+            true,
+            true,
+            false,
+            Duration::from_secs(10)
+        ));
+        assert!(should_refresh_controls_backdrop(
+            false,
+            false,
+            true,
+            true,
+            true,
+            Duration::from_secs(2)
+        ));
+        assert!(should_refresh_controls_backdrop(
+            false,
+            false,
+            true,
+            true,
+            false,
+            Duration::from_secs(15)
+        ));
+    }
+
+    #[test]
+    fn compute_frame_interval_adapts_to_motion_lyrics_and_silence() {
+        assert_eq!(
+            compute_frame_interval(true, 30, false, true, false, false, false),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            compute_frame_interval(false, 30, true, false, true, false, false),
+            Duration::from_micros(1_000_000 / 30)
+        );
+        assert_eq!(
+            compute_frame_interval(false, 30, true, true, false, true, false),
+            Duration::from_micros(1_000_000 / 30)
+        );
+        assert_eq!(
+            compute_frame_interval(false, 30, true, true, false, false, true),
+            Duration::from_micros(1_000_000 / 15)
+        );
+        assert_eq!(
+            compute_frame_interval(false, 30, true, true, false, false, false),
+            Duration::from_micros(1_000_000 / 10)
+        );
+        assert_eq!(
+            compute_frame_interval(false, 30, false, true, false, false, false),
+            Duration::from_secs(1)
+        );
     }
 }
