@@ -400,6 +400,8 @@ pub struct WidgetProfile {
     pub audio_source: AudioSourcePreference,
     #[serde(default)]
     pub lyrics_provider: LyricsProviderMode,
+    #[serde(default)]
+    pub onboarding_completed: bool,
     pub widgets: Vec<WidgetConfig>,
 }
 
@@ -567,6 +569,7 @@ impl WidgetProfile {
             render_scale: default_render_scale(),
             audio_source: AudioSourcePreference::AutoActiveSmtc,
             lyrics_provider: LyricsProviderMode::Auto,
+            onboarding_completed: false,
             widgets: vec![
                 WidgetConfig {
                     id: "vis-main".to_string(),
@@ -1524,5 +1527,25 @@ mod tests {
         assert_eq!(json, "\"curve\"");
         let parsed: BarShape = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, BarShape::Curve);
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_to_false_and_roundtrips() {
+        let default_profile = WidgetProfile::default_cosmic_clarity();
+        assert!(!default_profile.onboarding_completed);
+
+        let legacy_json = r#"{
+            "version": 1,
+            "profile_name": "Legacy",
+            "widgets": []
+        }"#;
+        let legacy: WidgetProfile = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.onboarding_completed);
+
+        let mut completed = default_profile;
+        completed.onboarding_completed = true;
+        let json = serde_json::to_string(&completed).unwrap();
+        let decoded: WidgetProfile = serde_json::from_str(&json).unwrap();
+        assert!(decoded.onboarding_completed);
     }
 }

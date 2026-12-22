@@ -10,7 +10,8 @@ use musicrobo_core::{
 use musicrobo_lyrics::default_lyrics_cache_dir;
 use musicrobo_media::query_smtc_sessions;
 use musicrobo_platform::{
-    enumerate_display_monitors, is_process_running, list_running_process_names,
+    enumerate_display_monitors, is_process_running, is_run_on_startup_enabled,
+    list_running_process_names, set_run_on_startup,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -120,6 +121,9 @@ fn apply_preset(name: String) -> Result<WidgetProfile, String> {
         preset.audio_source = prev.audio_source;
         preset.target_monitor = prev.target_monitor;
         preset.lyrics_provider = prev.lyrics_provider;
+        preset.max_fps = prev.max_fps;
+        preset.render_scale = prev.render_scale;
+        preset.onboarding_completed = prev.onboarding_completed;
     }
     save_profile(&path, &preset)?;
     Ok(preset)
@@ -145,6 +149,42 @@ fn list_monitors() -> Result<Vec<DisplayMonitorItem>, String> {
 #[tauri::command]
 fn is_monitor_picker_launch() -> bool {
     std::env::args().any(|a| a == "--select-monitor")
+}
+
+#[tauri::command]
+fn is_onboarding_launch() -> bool {
+    std::env::args().any(|a| a == "--onboarding")
+}
+
+#[tauri::command]
+fn get_run_on_startup() -> bool {
+    is_run_on_startup_enabled()
+}
+
+#[tauri::command]
+fn set_run_on_startup_cmd(enabled: bool) -> Result<bool, String> {
+    let daemon_path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("musicrobo-daemon.exe")));
+    if enabled {
+        match &daemon_path {
+            Some(path) if path.exists() => {}
+            Some(path) => {
+                return Err(format!(
+                    "Cannot enable Run on startup: '{}' was not found.",
+                    path.display()
+                ));
+            }
+            None => {
+                return Err(
+                    "Cannot enable Run on startup: failed to locate Musicrobo directory."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    set_run_on_startup(enabled, daemon_path.as_deref())?;
+    Ok(is_run_on_startup_enabled())
 }
 
 #[tauri::command]
@@ -220,6 +260,9 @@ fn load_user_preset_cmd(name: String) -> Result<WidgetProfile, String> {
         loaded.audio_source = prev.audio_source;
         loaded.target_monitor = prev.target_monitor;
         loaded.lyrics_provider = prev.lyrics_provider;
+        loaded.max_fps = prev.max_fps;
+        loaded.render_scale = prev.render_scale;
+        loaded.onboarding_completed = prev.onboarding_completed;
     }
     save_profile(&profile_path, &loaded)?;
     Ok(loaded)
@@ -270,6 +313,9 @@ fn main() {
             list_audio_sources,
             list_monitors,
             is_monitor_picker_launch,
+            is_onboarding_launch,
+            get_run_on_startup,
+            set_run_on_startup_cmd,
             clear_lyrics_cache,
             validate_style_script_cmd,
             analyze_svg_gpu_impact,

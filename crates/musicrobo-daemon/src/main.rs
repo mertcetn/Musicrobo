@@ -1228,7 +1228,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         );
 
         let monitors = enumerate_display_monitors().unwrap_or_default();
-        let needs_monitor_prompt = self.profile.target_monitor.is_none() && monitors.len() > 1;
+        let needs_onboarding = !self.profile.onboarding_completed;
         if self.profile.target_monitor.is_none() && monitors.len() == 1 {
             self.profile.target_monitor = Some(monitors[0].id.clone());
             self.persist_profile();
@@ -1251,15 +1251,15 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
         self.sync_overlay_viewport(false);
         self.sync_interact_target();
 
-        if needs_monitor_prompt && self.duration_secs == 0 {
-            launch_studio_app(true);
+        if needs_onboarding && self.duration_secs == 0 {
+            launch_studio_app(Some("--onboarding"));
         }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DaemonEvent) {
         match event {
             DaemonEvent::Tray(cmd) => match cmd {
-                TrayCommand::OpenStudio => launch_studio_app(false),
+                TrayCommand::OpenStudio => launch_studio_app(None),
                 TrayCommand::ToggleEditMode => self.toggle_edit_mode(None),
                 TrayCommand::ExitEditMode => self.toggle_edit_mode(Some(false)),
                 TrayCommand::PlayPause => {
@@ -1281,8 +1281,10 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     }
                     let prev_source = self.profile.audio_source.clone();
                     let prev_monitor = self.profile.target_monitor.clone();
+                    let prev_onboarding = self.profile.onboarding_completed;
                     self.profile = WidgetProfile::default_cosmic_clarity();
                     self.profile.target_monitor = prev_monitor;
+                    self.profile.onboarding_completed = prev_onboarding;
                     self.backdrop_dirty = true;
                     self.persist_profile();
                     self.sync_overlay_viewport(false);
@@ -1832,7 +1834,7 @@ fn friendly_source_name(app_id: &str) -> String {
     }
 }
 
-fn launch_studio_app(select_monitor: bool) {
+fn launch_studio_app(extra_arg: Option<&str>) {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -1841,18 +1843,14 @@ fn launch_studio_app(select_monitor: bool) {
     }
     candidates.push(PathBuf::from("musicrobo-studio.exe"));
 
-    let args: &[&str] = if select_monitor {
-        &["--select-monitor"]
-    } else {
-        &[]
-    };
+    let args: Vec<&str> = extra_arg.into_iter().collect();
 
     for candidate in candidates {
-        if candidate.exists() && Command::new(&candidate).args(args).spawn().is_ok() {
+        if candidate.exists() && Command::new(&candidate).args(&args).spawn().is_ok() {
             return;
         }
     }
-    if let Err(e) = Command::new("musicrobo-studio.exe").args(args).spawn() {
+    if let Err(e) = Command::new("musicrobo-studio.exe").args(&args).spawn() {
         eprintln!("Failed to launch musicrobo-studio.exe: {e}");
     }
 }

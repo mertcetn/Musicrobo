@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetColorizationColor, DwmGetWindowAttribute,
@@ -15,7 +17,10 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -1622,6 +1627,89 @@ pub fn windows_dwm_accent_color_rgb() -> Option<[f32; 3]> {
     let g = ((color >> 8) & 0xFF) as f32 / 255.0;
     let b = (color & 0xFF) as f32 / 255.0;
     Some([r, g, b])
+}
+
+/// Returns `true` when the `"Musicrobo"` value exists under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn is_run_on_startup_enabled() -> bool {
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            w!("Musicrobo"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && size > 2
+}
+
+/// Adds or removes the `"Musicrobo"` autorun entry under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn set_run_on_startup(enabled: bool, daemon_exe: Option<&std::path::Path>) -> Result<(), String> {
+    let mut hkey = HKEY::default();
+    let open_status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if open_status.is_err() {
+        return Err(format!(
+            "Failed to open Windows Run registry key (WIN32_ERROR {})",
+            open_status.0
+        ));
+    }
+
+    let result = if enabled {
+        match daemon_exe {
+            Some(exe) => {
+                let quoted = format!("\"{}\"", exe.display());
+                let bytes: Vec<u8> = quoted
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                let status = unsafe {
+                    RegSetValueExW(hkey, w!("Musicrobo"), Some(0), REG_SZ, Some(&bytes))
+                };
+                if status.is_ok() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Failed to write Musicrobo startup registry value (WIN32_ERROR {})",
+                        status.0
+                    ))
+                }
+            }
+            None => Err("Cannot enable Run on startup: musicrobo-daemon.exe path not provided".to_string()),
+        }
+    } else {
+        let status = unsafe { RegDeleteValueW(hkey, w!("Musicrobo")) };
+        if status.is_ok() || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!(
+                "Failed to remove Musicrobo startup registry value (WIN32_ERROR {})",
+                status.0
+            ))
+        }
+    };
+
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    result
 }
 
 /// Hardware media key fallback when SMTC `Try*Async` rejects a browser or desktop player.

@@ -25,6 +25,7 @@ import {
 } from './types';
 import { HexColorPicker } from './components/HexColorPicker';
 import { MonitorPicker } from './components/MonitorPicker';
+import { OnboardingWizard } from './components/OnboardingWizard';
 import { ShapeStudioCanvas } from './components/ShapeStudioCanvas';
 import { StyleScriptEditor } from './components/StyleScriptEditor';
 import {
@@ -82,6 +83,8 @@ export const App: React.FC = () => {
   const [profile, setProfile] = useState<WidgetProfile | null>(null);
   const [monitors, setMonitors] = useState<DisplayMonitorItem[]>([]);
   const [showMonitorModal, setShowMonitorModal] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [runOnStartup, setRunOnStartup] = useState(false);
   const [audioSources, setAudioSources] = useState<AudioSourcesPayload>({
     smtc_sessions: [],
     running_processes: [],
@@ -105,6 +108,8 @@ export const App: React.FC = () => {
         sources,
         detectedMonitors,
         isPickerLaunch,
+        isOnboardingLaunch,
+        startupEnabled,
         savedPresets,
         syncState,
       ] = await Promise.all([
@@ -112,6 +117,8 @@ export const App: React.FC = () => {
         invoke<AudioSourcesPayload>('list_audio_sources'),
         invoke<DisplayMonitorItem[]>('list_monitors'),
         invoke<boolean>('is_monitor_picker_launch'),
+        invoke<boolean>('is_onboarding_launch').catch(() => false),
+        invoke<boolean>('get_run_on_startup').catch(() => false),
         invoke<UserPresetMeta[]>('list_user_presets_cmd').catch(() => [] as UserPresetMeta[]),
         invoke<RuntimeSyncState>('get_runtime_sync_state').catch(
           (): RuntimeSyncState => ({ edit_mode: false, profile_mtime_ms: 0 }),
@@ -120,10 +127,15 @@ export const App: React.FC = () => {
       setProfile(loadedProfile);
       setAudioSources(sources);
       setMonitors(detectedMonitors);
+      setRunOnStartup(startupEnabled);
       setUserPresets(savedPresets);
       setEditModeActive(syncState.edit_mode);
       lastProfileMtimeRef.current = syncState.profile_mtime_ms;
-      if (isPickerLaunch || (!loadedProfile.target_monitor && detectedMonitors.length > 1)) {
+      const shouldOnboard = isOnboardingLaunch || !loadedProfile.onboarding_completed;
+      if (shouldOnboard) {
+        setShowOnboarding(true);
+        setShowMonitorModal(false);
+      } else if (isPickerLaunch) {
         setShowMonitorModal(true);
       }
       setErrorText(null);
@@ -356,6 +368,42 @@ export const App: React.FC = () => {
       setErrorText(String(err));
     }
   };
+
+  const handleToggleRunOnStartup = useCallback(async (enabled: boolean) => {
+    try {
+      const actual = await invoke<boolean>('set_run_on_startup_cmd', { enabled });
+      setRunOnStartup(actual);
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  }, []);
+
+  const handleCompleteOnboarding = useCallback(
+    async (overrides?: {
+      target_monitor?: string | null;
+      max_fps?: number;
+      render_scale?: number;
+    }) => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (!profile) {
+        setShowOnboarding(false);
+        return;
+      }
+      const next: WidgetProfile = {
+        ...profile,
+        ...(overrides ?? {}),
+        onboarding_completed: true,
+      };
+      setProfile(next);
+      await persistProfile(next);
+      setShowOnboarding(false);
+    },
+    [persistProfile, profile],
+  );
 
   const handleToggleFavoritePreset = async (name: string) => {
     try {
@@ -1174,6 +1222,20 @@ export const App: React.FC = () => {
                           />
                         </label>
                       )}
+                      <hr className="card-divider" />
+                      <label className="toggle-switch full">
+                        <span>Run on Windows startup</span>
+                        <span className="toggle-switch-control">
+                          <input
+                            type="checkbox"
+                            checked={runOnStartup}
+                            onChange={(e) => void handleToggleRunOnStartup(e.target.checked)}
+                          />
+                          <span className="toggle-track">
+                            <span className="toggle-thumb" />
+                          </span>
+                        </span>
+                      </label>
                       <div className="shortcut-note">
                         <span>Drag or resize overlay widgets</span>
                         <span className="kbd-combo">
@@ -2076,7 +2138,33 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      {showMonitorModal && profile && (
+      {showOnboarding && profile && (
+        <OnboardingWizard
+          profile={profile}
+          monitors={monitors}
+          presets={userPresets}
+          runOnStartup={runOnStartup}
+          onRefreshMonitors={() => {
+            void invoke<DisplayMonitorItem[]>('list_monitors')
+              .then(setMonitors)
+              .catch((err) => setErrorText(String(err)));
+          }}
+          onSelectMonitor={(monitorId) =>
+            updateProfile((prev) => ({ ...prev, target_monitor: monitorId }), true)
+          }
+          onChangeFps={(fps) =>
+            updateProfile((prev) => ({ ...prev, max_fps: fps }), true)
+          }
+          onChangeRenderScale={(scale) =>
+            updateProfile((prev) => ({ ...prev, render_scale: scale }), true)
+          }
+          onApplyPreset={handleLoadUserPreset}
+          onToggleRunOnStartup={handleToggleRunOnStartup}
+          onComplete={handleCompleteOnboarding}
+        />
+      )}
+
+      {showMonitorModal && !showOnboarding && profile && (
         <div className="modal-backdrop" role="dialog" aria-modal="true">
           <div className="modal-card">
             <div className="card-header">

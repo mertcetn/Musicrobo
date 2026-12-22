@@ -12,3 +12,16 @@ pub use windows_impl::*;
 pub fn is_process_running(_pid: u32) -> bool {
     false
 }
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_run_on_startup_enabled() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_run_on_startup(
+    _enabled: bool,
+    _daemon_exe: Option<&std::path::Path>,
+) -> Result<(), String> {
+    Err("Run on startup is only supported on Windows".to_string())
+}

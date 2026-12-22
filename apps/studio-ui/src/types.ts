@@ -264,6 +264,7 @@ export interface WidgetProfile {
   render_scale?: number;
   audio_source: AudioSourcePreference;
   lyrics_provider?: LyricsProviderMode;
+  onboarding_completed?: boolean;
   widgets: WidgetConfig[];
 }
 
