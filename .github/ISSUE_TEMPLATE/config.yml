@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/mertcetn/Musicrobo/security/advisories/new
+    about: Please report security vulnerabilities privately rather than in a public issue.
+  - name: Documentation & Style Script Wiki
+    url: https://github.com/mertcetn/Musicrobo/blob/master/docs/wiki/Home.md
+    about: Check the Style Script reference, SVG guide, and setup documentation before opening a question.

@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report a crash, rendering glitch, lyrics mismatch, or unexpected behavior.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug in **Musicrobo**.
+        For security vulnerabilities, please use [private security advisories](https://github.com/mertcetn/Musicrobo/security/advisories/new) instead.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise summary of what went wrong.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Visualizer
+        - Kinetic Lyrics
+        - Playback Controls
+        - Clock
+        - Studio UI
+        - Desktop Layering / Multi-Monitor
+        - Performance / GPU
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Describe the exact steps needed to reproduce the issue.
+      placeholder: |
+        1. Start musicrobo-daemon
+        2. Open ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include relevant system and setup details.
+      placeholder: |
+        - Windows version/build:
+        - GPU:
+        - Monitor count / resolution:
+        - Live wallpaper app (if any):
+        - Musicrobo version / commit:
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Screenshots, or Style Script
+      description: Paste any console output, Style Script snippet, SVG input, or attach screenshots.
+    validations:
+      required: false
