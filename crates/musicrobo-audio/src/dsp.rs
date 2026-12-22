@@ -107,8 +107,8 @@ impl SpectrumAnalyzer {
         let scale = 2.0 / FFT_SIZE as f32;
         for (band_idx, &(bin_start, bin_end)) in self.band_ranges.iter().enumerate() {
             let mut max_mag = 0.0f32;
-            for bin in bin_start..=bin_end.min(self.scratch_out.len() - 1) {
-                let c = self.scratch_out[bin];
+            let end = bin_end.min(self.scratch_out.len().saturating_sub(1));
+            for &c in self.scratch_out.get(bin_start..=end).into_iter().flatten() {
                 let mag = (c.re * c.re + c.im * c.im).sqrt() * scale;
                 if mag > max_mag {
                     max_mag = mag;
