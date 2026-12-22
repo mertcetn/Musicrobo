@@ -91,11 +91,11 @@ Musicrobo renders **behind your desktop icons and above your wallpaper**, so you
 # 1. Build the Studio UI frontend
 npm --prefix apps/studio-ui run build
 
-# 2. Build the desktop daemon and Studio console
-cargo build --bin musicrobo-daemon --bin musicrobo-studio
+# 2. Build the unified Musicrobo executable
+cargo build --bin musicrobo
 
-# 3. Launch Musicrobo
-.\target\debug\musicrobo-daemon.exe
+# 3. Launch Musicrobo (double-click again while running to open Studio)
+.\target\debug\musicrobo.exe
 ```
 
 Right-click the **Musicrobo** icon in the Windows system tray and select **Open Musicrobo Studio...** to customize widgets, presets, and Style Scripts.

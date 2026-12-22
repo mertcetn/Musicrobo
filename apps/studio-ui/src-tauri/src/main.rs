@@ -163,27 +163,11 @@ fn get_run_on_startup() -> bool {
 
 #[tauri::command]
 fn set_run_on_startup_cmd(enabled: bool) -> Result<bool, String> {
-    let daemon_path = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("musicrobo-daemon.exe")));
-    if enabled {
-        match &daemon_path {
-            Some(path) if path.exists() => {}
-            Some(path) => {
-                return Err(format!(
-                    "Cannot enable Run on startup: '{}' was not found.",
-                    path.display()
-                ));
-            }
-            None => {
-                return Err(
-                    "Cannot enable Run on startup: failed to locate Musicrobo directory."
-                        .to_string(),
-                );
-            }
-        }
+    let exe_path = std::env::current_exe().ok();
+    if enabled && exe_path.is_none() {
+        return Err("Cannot enable Run on startup: failed to locate musicrobo.exe.".to_string());
     }
-    set_run_on_startup(enabled, daemon_path.as_deref())?;
+    set_run_on_startup(enabled, exe_path.as_deref())?;
     Ok(is_run_on_startup_enabled())
 }
 
@@ -298,7 +282,21 @@ fn toggle_user_preset_favorite_cmd(name: String) -> Result<Vec<UserPresetMeta>, 
     toggle_user_preset_favorite(&dir, &name)
 }
 
-fn main() {
+fn should_launch_studio(args: &[String], daemon_running: bool) -> bool {
+    let explicit_studio = args
+        .iter()
+        .any(|a| a == "--studio" || a == "--onboarding" || a == "--select-monitor");
+    if explicit_studio {
+        return true;
+    }
+    let explicit_daemon = args.iter().any(|a| a == "--daemon" || a == "--duration");
+    if explicit_daemon {
+        return false;
+    }
+    daemon_running
+}
+
+fn run_studio() {
     tauri::Builder::default()
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -334,4 +332,35 @@ fn main() {
                 std::process::exit(0);
             }
         });
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let state = load_daemon_state(&default_daemon_state_path());
+    let daemon_running = state.daemon_pid != 0 && is_process_running(state.daemon_pid);
+    if should_launch_studio(&args, daemon_running) {
+        run_studio();
+    } else {
+        musicrobo_daemon::run_daemon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_launch_studio;
+
+    #[test]
+    fn launch_mode_dispatches_daemon_and_studio_cleanly() {
+        assert!(!should_launch_studio(&[], false));
+        assert!(should_launch_studio(&[], true));
+        assert!(should_launch_studio(&["--studio".to_string()], false));
+        assert!(should_launch_studio(
+            &["--studio".to_string(), "--onboarding".to_string()],
+            false
+        ));
+        assert!(!should_launch_studio(
+            &["--duration".to_string(), "3".to_string()],
+            true
+        ));
+    }
 }

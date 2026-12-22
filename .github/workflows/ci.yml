@@ -53,4 +53,4 @@ jobs:
         run: cargo test --workspace
 
       - name: Build binaries
-        run: cargo build --bin musicrobo-daemon --bin musicrobo-studio
+        run: cargo build --bin musicrobo

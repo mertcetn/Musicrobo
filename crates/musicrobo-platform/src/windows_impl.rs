@@ -1112,7 +1112,9 @@ pub fn close_windows_for_process_name(process_name: &str) -> u32 {
     let Ok(all_procs) = snapshot_all_processes() else {
         return 0;
     };
-    let matching_pids = exact_matching_pids(&all_procs, process_name);
+    let mut matching_pids = exact_matching_pids(&all_procs, process_name);
+    let self_pid = std::process::id();
+    matching_pids.retain(|&pid| pid != self_pid);
     if matching_pids.is_empty() {
         return 0;
     }

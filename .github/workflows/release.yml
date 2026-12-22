@@ -53,7 +53,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release binaries
-        run: cargo build --release --bin musicrobo-daemon --bin musicrobo-studio
+        run: cargo build --release --bin musicrobo
 
       - name: Compute release metadata
         id: meta
@@ -83,8 +83,7 @@ jobs:
           $bundleDir = "dist/musicrobo-windows-x64"
           $archiveName = "${{ steps.meta.outputs.archive_name }}"
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-          Copy-Item "target/release/musicrobo-daemon.exe" -Destination $bundleDir
-          Copy-Item "target/release/musicrobo-studio.exe" -Destination $bundleDir
+          Copy-Item "target/release/musicrobo.exe" -Destination $bundleDir
           Copy-Item "README.md" -Destination $bundleDir
           Copy-Item "LICENSE-MIT" -Destination $bundleDir
           Copy-Item "LICENSE-APACHE" -Destination $bundleDir
