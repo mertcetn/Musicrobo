@@ -298,6 +298,129 @@ export const BUILTIN_SHAPES: { mode: ShapeMode; label: string; hint: string }[] 
   { mode: 'custom_svg', label: 'Custom SVG', hint: 'Spline or vector file' },
 ];
 
+export const BUILTIN_SVG_TEMPLATES: Record<ShapeMode, CustomShapeDef> = {
+  radial_circle: {
+    name: 'Radial Circle',
+    svg_path_or_doc: `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">\n  <circle cx="50" cy="50" r="40" fill="none" stroke="white" stroke-width="1.5" />\n</svg>`,
+    control_points: [],
+    closed: true,
+    show_contour: true,
+    scale: 0.56,
+    contour_thickness: 1.0,
+    rotation_deg: 0,
+    aspect_mode: 'fit',
+    pulse_strength: 1.0,
+    preserve_svg_colors: false,
+    max_contours: 128,
+    show_svg_artwork: false,
+  },
+  linear_wave: {
+    name: 'Linear Wave',
+    svg_path_or_doc: `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20" viewBox="0 0 100 20">\n  <line x1="4" y1="10" x2="96" y2="10" fill="none" stroke="white" stroke-width="1.5" />\n</svg>`,
+    control_points: [],
+    closed: false,
+    show_contour: true,
+    scale: 1.1,
+    contour_thickness: 1.0,
+    rotation_deg: 0,
+    aspect_mode: 'stretch',
+    pulse_strength: 1.0,
+    preserve_svg_colors: false,
+    max_contours: 128,
+    show_svg_artwork: false,
+  },
+  star_polygon: {
+    name: 'Star',
+    svg_path_or_doc: `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">\n  <polygon points="50,6 62,36 95,38 69,58 78,90 50,71 22,90 31,58 5,38 38,36" fill="none" stroke="white" stroke-width="1.5" />\n</svg>`,
+    control_points: [],
+    closed: true,
+    show_contour: true,
+    scale: 0.9,
+    contour_thickness: 1.0,
+    rotation_deg: 0,
+    aspect_mode: 'fit',
+    pulse_strength: 1.0,
+    preserve_svg_colors: false,
+    max_contours: 128,
+    show_svg_artwork: false,
+  },
+  heart: {
+    name: 'Heart',
+    svg_path_or_doc: `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">\n  <path d="M 50 86 C 22 66 8 46 8 29 C 8 15 19 6 32 6 C 41 6 47 11 50 18 C 53 11 59 6 68 6 C 81 6 92 15 92 29 C 92 46 78 66 50 86 Z" fill="none" stroke="white" stroke-width="1.5" />\n</svg>`,
+    control_points: [],
+    closed: true,
+    show_contour: true,
+    scale: 0.85,
+    contour_thickness: 1.0,
+    rotation_deg: 0,
+    aspect_mode: 'fit',
+    pulse_strength: 1.0,
+    preserve_svg_colors: false,
+    max_contours: 128,
+    show_svg_artwork: false,
+  },
+  hexagon: {
+    name: 'Hexagon',
+    svg_path_or_doc: `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">\n  <polygon points="50,8 86,29 86,71 50,92 14,71 14,29" fill="none" stroke="white" stroke-width="1.5" />\n</svg>`,
+    control_points: [],
+    closed: true,
+    show_contour: true,
+    scale: 0.85,
+    contour_thickness: 1.0,
+    rotation_deg: 0,
+    aspect_mode: 'fit',
+    pulse_strength: 1.0,
+    preserve_svg_colors: false,
+    max_contours: 128,
+    show_svg_artwork: false,
+  },
+  custom_svg: {
+    name: 'Custom Wave',
+    svg_path_or_doc:
+      'M 0.12 0.52 C 0.28 0.20, 0.44 0.80, 0.50 0.50 C 0.56 0.20, 0.72 0.80, 0.88 0.48',
+    control_points: [
+      [0.12, 0.52],
+      [0.31, 0.3],
+      [0.5, 0.5],
+      [0.69, 0.7],
+      [0.88, 0.48],
+    ],
+    closed: false,
+    show_contour: true,
+    scale: 1.0,
+    contour_thickness: 1.0,
+    rotation_deg: 0,
+    aspect_mode: 'fit',
+    pulse_strength: 1.0,
+    preserve_svg_colors: true,
+    max_contours: 128,
+    show_svg_artwork: true,
+  },
+};
+
+export function detectActiveShapeTemplate(
+  shapeMode: ShapeMode,
+  customShape: CustomShapeDef,
+): ShapeMode {
+  if (shapeMode !== 'custom_svg') {
+    return shapeMode;
+  }
+  const normalized = customShape.svg_path_or_doc.trim();
+  const templateModes: ShapeMode[] = [
+    'radial_circle',
+    'linear_wave',
+    'star_polygon',
+    'heart',
+    'hexagon',
+  ];
+  for (const mode of templateModes) {
+    if (normalized === BUILTIN_SVG_TEMPLATES[mode].svg_path_or_doc.trim()) {
+      return mode;
+    }
+  }
+  return 'custom_svg';
+}
+
 export function rgbToHex([r, g, b]: [number, number, number]): string {
   const toByte = (v: number) =>
     Math.round(Math.max(0, Math.min(1, v)) * 255)

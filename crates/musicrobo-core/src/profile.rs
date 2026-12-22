@@ -148,6 +148,90 @@ pub struct CustomShapeDef {
     pub show_svg_artwork: bool,
 }
 
+impl CustomShapeDef {
+    /// Returns an editable `<svg>` template corresponding to one of the built-in Shape Studio shapes.
+    pub fn svg_template(mode: ShapeMode) -> Self {
+        match mode {
+            ShapeMode::RadialCircle => Self {
+                name: "Radial Circle".to_string(),
+                svg_path_or_doc: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">\n  <circle cx=\"50\" cy=\"50\" r=\"40\" fill=\"none\" stroke=\"white\" stroke-width=\"1.5\" />\n</svg>".to_string(),
+                control_points: Vec::new(),
+                closed: true,
+                show_contour: true,
+                scale: 0.56,
+                contour_thickness: 1.0,
+                rotation_deg: 0.0,
+                aspect_mode: ShapeAspectMode::Fit,
+                pulse_strength: 1.0,
+                preserve_svg_colors: false,
+                max_contours: default_max_contours(),
+                show_svg_artwork: false,
+            },
+            ShapeMode::LinearWave => Self {
+                name: "Linear Wave".to_string(),
+                svg_path_or_doc: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"20\" viewBox=\"0 0 100 20\">\n  <line x1=\"4\" y1=\"10\" x2=\"96\" y2=\"10\" fill=\"none\" stroke=\"white\" stroke-width=\"1.5\" />\n</svg>".to_string(),
+                control_points: Vec::new(),
+                closed: false,
+                show_contour: true,
+                scale: 1.1,
+                contour_thickness: 1.0,
+                rotation_deg: 0.0,
+                aspect_mode: ShapeAspectMode::Stretch,
+                pulse_strength: 1.0,
+                preserve_svg_colors: false,
+                max_contours: default_max_contours(),
+                show_svg_artwork: false,
+            },
+            ShapeMode::StarPolygon => Self {
+                name: "Star".to_string(),
+                svg_path_or_doc: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">\n  <polygon points=\"50,6 62,36 95,38 69,58 78,90 50,71 22,90 31,58 5,38 38,36\" fill=\"none\" stroke=\"white\" stroke-width=\"1.5\" />\n</svg>".to_string(),
+                control_points: Vec::new(),
+                closed: true,
+                show_contour: true,
+                scale: 0.9,
+                contour_thickness: 1.0,
+                rotation_deg: 0.0,
+                aspect_mode: ShapeAspectMode::Fit,
+                pulse_strength: 1.0,
+                preserve_svg_colors: false,
+                max_contours: default_max_contours(),
+                show_svg_artwork: false,
+            },
+            ShapeMode::Heart => Self {
+                name: "Heart".to_string(),
+                svg_path_or_doc: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">\n  <path d=\"M 50 86 C 22 66 8 46 8 29 C 8 15 19 6 32 6 C 41 6 47 11 50 18 C 53 11 59 6 68 6 C 81 6 92 15 92 29 C 92 46 78 66 50 86 Z\" fill=\"none\" stroke=\"white\" stroke-width=\"1.5\" />\n</svg>".to_string(),
+                control_points: Vec::new(),
+                closed: true,
+                show_contour: true,
+                scale: 0.85,
+                contour_thickness: 1.0,
+                rotation_deg: 0.0,
+                aspect_mode: ShapeAspectMode::Fit,
+                pulse_strength: 1.0,
+                preserve_svg_colors: false,
+                max_contours: default_max_contours(),
+                show_svg_artwork: false,
+            },
+            ShapeMode::Hexagon => Self {
+                name: "Hexagon".to_string(),
+                svg_path_or_doc: "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" viewBox=\"0 0 100 100\">\n  <polygon points=\"50,8 86,29 86,71 50,92 14,71 14,29\" fill=\"none\" stroke=\"white\" stroke-width=\"1.5\" />\n</svg>".to_string(),
+                control_points: Vec::new(),
+                closed: true,
+                show_contour: true,
+                scale: 0.85,
+                contour_thickness: 1.0,
+                rotation_deg: 0.0,
+                aspect_mode: ShapeAspectMode::Fit,
+                pulse_strength: 1.0,
+                preserve_svg_colors: false,
+                max_contours: default_max_contours(),
+                show_svg_artwork: false,
+            },
+            ShapeMode::CustomSvg => Self::default(),
+        }
+    }
+}
+
 impl Default for CustomShapeDef {
     fn default() -> Self {
         Self {
@@ -343,7 +427,8 @@ impl WidgetProfile {
                         width: 0.56,
                         height: 0.24,
                     };
-                    vis.style.shape_mode = ShapeMode::LinearWave;
+                    vis.style.shape_mode = ShapeMode::CustomSvg;
+                    vis.style.custom_shape = CustomShapeDef::svg_template(ShapeMode::LinearWave);
                     vis.style.bar_direction = BarDirection::Mirror;
                     vis.style.bar_width = 1.05;
                     vis.style.palette_mode = PaletteMode::Custom;
@@ -495,6 +580,8 @@ impl WidgetProfile {
                     z_index: 1,
                     visible: true,
                     style: WidgetStyle {
+                        shape_mode: ShapeMode::CustomSvg,
+                        custom_shape: CustomShapeDef::svg_template(ShapeMode::RadialCircle),
                         bar_style_script: "color = album_primary\ntip-color = album_secondary\nglow = 0.75\nglow-color = album_secondary".to_string(),
                         ..WidgetStyle::default()
                     },
@@ -673,11 +760,56 @@ fn resolve_preset_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 const DEFAULTS_SEEDED_MARKER: &str = ".defaults-seeded";
+const DEFAULTS_SEED_VERSION: &str = "2";
 
-/// Seeds the built-in presets (`Cosmic Clarity`, `Minimal Wave`) as ordinary preset JSON files
-/// once per presets directory so users can freely edit, rename, or delete them afterward.
+fn is_untouched_v1_default(profile: &WidgetProfile) -> bool {
+    let vis_legacy = profile
+        .widgets
+        .iter()
+        .find(|w| w.kind == WidgetKind::Visualizer)
+        .is_some_and(|w| {
+            w.style.shape_mode != ShapeMode::CustomSvg
+                && w.style.bar_style_script.trim().is_empty()
+        });
+    let clock_empty = profile
+        .widgets
+        .iter()
+        .find(|w| w.kind == WidgetKind::ClockInfo)
+        .is_none_or(|w| w.style.clock_style_script.trim().is_empty());
+    let lyrics_empty = profile
+        .widgets
+        .iter()
+        .find(|w| w.kind == WidgetKind::KineticLyrics)
+        .is_none_or(|w| w.style.lyrics_style_script.trim().is_empty());
+    vis_legacy && clock_empty && lyrics_empty
+}
+
+/// Seeds the built-in presets (`Cosmic Clarity`, `Minimal Wave`, `Clock Circle`) as ordinary
+/// preset JSON files once per presets directory so users can freely edit, rename, or delete them.
+/// When upgrading from seed v1, untouched unscripted `Cosmic Clarity` and `Minimal Wave` files
+/// still present on disk are upgraded once to the SVG + Style Script format.
 pub fn ensure_default_presets(dir: &Path) -> Result<(), String> {
-    if dir.join(DEFAULTS_SEEDED_MARKER).exists() {
+    let marker = dir.join(DEFAULTS_SEEDED_MARKER);
+    if marker.exists() {
+        let ver = fs::read_to_string(&marker).unwrap_or_default();
+        if ver.trim() == DEFAULTS_SEED_VERSION {
+            return Ok(());
+        }
+        for name in ["Cosmic Clarity", "Minimal Wave"] {
+            if let Ok(stem) = sanitize_preset_stem(name) {
+                let target = dir.join(format!("{stem}.json"));
+                if target.exists()
+                    && let Ok(raw) = fs::read_to_string(&target)
+                    && let Ok(existing) = serde_json::from_str::<WidgetProfile>(&raw)
+                    && is_untouched_v1_default(&existing)
+                    && let Some(upgraded) = WidgetProfile::preset_by_name(name)
+                {
+                    let _ = save_user_preset(dir, name, &upgraded)?;
+                }
+            }
+        }
+        fs::write(&marker, DEFAULTS_SEED_VERSION)
+            .map_err(|e| format!("Failed to write defaults marker in '{}': {e}", dir.display()))?;
         return Ok(());
     }
     fs::create_dir_all(dir)
@@ -692,7 +824,7 @@ pub fn ensure_default_presets(dir: &Path) -> Result<(), String> {
             }
         }
     }
-    fs::write(dir.join(DEFAULTS_SEEDED_MARKER), b"1")
+    fs::write(&marker, DEFAULTS_SEED_VERSION)
         .map_err(|e| format!("Failed to write defaults marker in '{}': {e}", dir.display()))?;
     Ok(())
 }
@@ -706,7 +838,7 @@ pub fn restore_default_presets(dir: &Path) -> Result<Vec<UserPresetMeta>, String
             let _ = save_user_preset(dir, name, &preset)?;
         }
     }
-    fs::write(dir.join(DEFAULTS_SEEDED_MARKER), b"1")
+    fs::write(dir.join(DEFAULTS_SEEDED_MARKER), DEFAULTS_SEED_VERSION)
         .map_err(|e| format!("Failed to write defaults marker in '{}': {e}", dir.display()))?;
     list_user_presets(dir)
 }
@@ -1274,11 +1406,69 @@ mod tests {
                 );
             }
 
+            assert_eq!(vis.style.shape_mode, ShapeMode::CustomSvg);
+            assert!(
+                vis.style.custom_shape.svg_path_or_doc.trim_start().starts_with("<svg"),
+                "{name} should use an <svg> template in custom_shape"
+            );
+
             if name == "Minimal Wave" {
-                assert_eq!(vis.style.shape_mode, ShapeMode::LinearWave);
                 assert_eq!(vis.style.bar_direction, BarDirection::Mirror);
+                assert_eq!(vis.style.custom_shape.aspect_mode, ShapeAspectMode::Stretch);
             }
         }
+    }
+
+    #[test]
+    fn legacy_v1_unscripted_defaults_auto_upgrade_once_preserving_deletions_and_edits() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "musicrobo-v2-upgrade-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Simulate untouched v1 Cosmic Clarity with favorite=true.
+        let mut legacy_cc = WidgetProfile::default_cosmic_clarity();
+        legacy_cc.favorite = true;
+        legacy_cc.widgets[0].style.shape_mode = ShapeMode::RadialCircle;
+        legacy_cc.widgets[0].style.bar_style_script.clear();
+        legacy_cc.widgets[2].style.clock_style_script.clear();
+        legacy_cc.widgets[3].style.lyrics_style_script.clear();
+        save_user_preset(&temp_dir, "Cosmic Clarity", &legacy_cc).unwrap();
+
+        // Simulate user-edited v1 Minimal Wave (has a custom script, so must NOT be overwritten).
+        let mut edited_mw = WidgetProfile::preset_by_name("Minimal Wave").unwrap();
+        edited_mw.widgets[0].style.shape_mode = ShapeMode::LinearWave;
+        edited_mw.widgets[0].style.bar_style_script = "color = #ff0088".to_string();
+        edited_mw.widgets[2].style.clock_style_script.clear();
+        edited_mw.widgets[3].style.lyrics_style_script.clear();
+        save_user_preset(&temp_dir, "Minimal Wave", &edited_mw).unwrap();
+
+        // Clock Circle omitted (deleted by user), must NOT be re-created on upgrade.
+        fs::write(temp_dir.join(DEFAULTS_SEEDED_MARKER), "1").unwrap();
+
+        let listed = list_user_presets(&temp_dir).unwrap();
+        let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Cosmic Clarity", "Minimal Wave"]);
+        assert!(listed[0].favorite);
+
+        let upgraded_cc = load_user_preset(&temp_dir, "Cosmic Clarity").unwrap();
+        assert_eq!(upgraded_cc.widgets[0].style.shape_mode, ShapeMode::CustomSvg);
+        assert!(upgraded_cc.favorite);
+        assert!(!upgraded_cc.widgets[0].style.bar_style_script.is_empty());
+
+        let kept_mw = load_user_preset(&temp_dir, "Minimal Wave").unwrap();
+        assert_eq!(kept_mw.widgets[0].style.bar_style_script, "color = #ff0088");
+        assert_eq!(kept_mw.widgets[0].style.shape_mode, ShapeMode::LinearWave);
+
+        assert_eq!(
+            fs::read_to_string(temp_dir.join(DEFAULTS_SEEDED_MARKER))
+                .unwrap()
+                .trim(),
+            DEFAULTS_SEED_VERSION
+        );
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

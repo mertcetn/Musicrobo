@@ -461,10 +461,20 @@ fn compute_norm_affine(
             let s = (target_half_extent * 2.0) / max_dim;
             (s, s)
         }
-        ShapeAspectMode::Stretch => (
-            (target_half_extent * 2.0) / w.max(1e-5),
-            (target_half_extent * 2.0) / h.max(1e-5),
-        ),
+        ShapeAspectMode::Stretch => {
+            if h <= 1e-3 {
+                let s = (target_half_extent * 2.0) / w.max(1e-5);
+                (s, s)
+            } else if w <= 1e-3 {
+                let s = (target_half_extent * 2.0) / h.max(1e-5);
+                (s, s)
+            } else {
+                (
+                    (target_half_extent * 2.0) / w,
+                    (target_half_extent * 2.0) / h,
+                )
+            }
+        }
     };
     let center_scale =
         kurbo::Affine::scale_non_uniform(sx, sy) * kurbo::Affine::translate((-cx, -cy));
@@ -997,5 +1007,35 @@ mod tests {
         let total: usize = multi.sample_subpaths.iter().map(|(_, c, _)| *c).sum();
         assert_eq!(total, multi.samples.len());
         assert!(multi.sample_subpaths.iter().all(|(_, _, closed)| *closed));
+    }
+
+    #[test]
+    fn builtin_svg_templates_sample_with_unit_normals_and_linear_wave_spans_wide() {
+        for mode in [
+            ShapeMode::RadialCircle,
+            ShapeMode::LinearWave,
+            ShapeMode::StarPolygon,
+            ShapeMode::Heart,
+            ShapeMode::Hexagon,
+        ] {
+            let tpl = CustomShapeDef::svg_template(mode);
+            let set = ShapeSampleSet::from_style(ShapeMode::CustomSvg, &tpl, 64, 0.42)
+                .unwrap_or_else(|e| panic!("template for {mode:?} failed to parse: {e}"));
+            assert_eq!(set.samples.len(), 64, "expected 64 samples for {mode:?}");
+            for s in &set.samples {
+                let len = (s[2] * s[2] + s[3] * s[3]).sqrt();
+                assert!((len - 1.0).abs() < 1e-2, "non-unit normal for {mode:?}: {s:?}");
+            }
+            if mode == ShapeMode::LinearWave {
+                let min_x = set.samples.iter().map(|s| s[0]).fold(f32::INFINITY, f32::min);
+                let max_x = set.samples.iter().map(|s| s[0]).fold(f32::NEG_INFINITY, f32::max);
+                assert!((min_x + 0.88).abs() < 0.02, "min_x={min_x}");
+                assert!((max_x - 0.88).abs() < 0.02, "max_x={max_x}");
+                for s in &set.samples {
+                    assert!(s[1].abs() < 0.02, "expected flat y=0, got {}", s[1]);
+                    assert!((s[3] + 1.0).abs() < 0.02, "expected upward normal ny=-1, got {}", s[3]);
+                }
+            }
+        }
     }
 }

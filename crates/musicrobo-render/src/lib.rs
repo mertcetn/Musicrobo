@@ -9,8 +9,8 @@ use bytemuck::{Pod, Zeroable};
 use msdf::{MSDF_ATLAS_SIZE, MSDF_RANGE_PX, MsdfAtlas, TextShapeOptions};
 use musicrobo_core::{
     BarDirection, BarShape, ControlsAccentMode, ControlsThemeMode, CustomShapeDef, EvalContext,
-    EvaluatedStyle, LyricsRevealMode, PaletteMode, ParsedStyleScript, PixelRect, ShapeMode,
-    SnapGuides, WidgetConfig, WidgetKind, WidgetProfile, compute_widget_surface_rect,
+    EvaluatedStyle, LyricsRevealMode, PaletteMode, ParsedStyleScript, PixelRect, ShapeAspectMode,
+    ShapeMode, SnapGuides, WidgetConfig, WidgetKind, WidgetProfile, compute_widget_surface_rect,
     evaluate_script, parse_style_script,
 };
 use musicrobo_lyrics::planner::{
@@ -4182,8 +4182,11 @@ impl VisualizerSceneRenderer {
             .expect("cached_shape populated above")
             .sample_set;
 
+        let is_wide_stretch = sample_set.is_linear_wave
+            || (vis.style.shape_mode == ShapeMode::CustomSvg
+                && vis.style.custom_shape.aspect_mode == ShapeAspectMode::Stretch);
         let half_min = (r.width().min(r.height()) * 0.5).max(40.0 * ui_scale);
-        let scale = if sample_set.is_linear_wave {
+        let scale = if is_wide_stretch {
             [
                 (r.width() * 0.5).max(80.0 * ui_scale),
                 (r.height() * 0.5).max(40.0 * ui_scale),
@@ -4192,7 +4195,7 @@ impl VisualizerSceneRenderer {
             [half_min, half_min]
         };
 
-        let show_center_art = vis.style.show_album_art && !sample_set.is_linear_wave;
+        let show_center_art = vis.style.show_album_art && !is_wide_stretch;
         let pulse_strength = vis.style.custom_shape.pulse_strength.clamp(0.0, 3.0);
 
         let bass: f32 = bands[..8].iter().sum::<f32>() / 8.0;
@@ -4324,7 +4327,7 @@ impl VisualizerSceneRenderer {
                     .unwrap_or(1.0)
                     .clamp(0.05, 4.0);
                 let energy = (freq * vis.style.sensitivity).clamp(0.0, 1.25);
-                let base_len = if sample_set.is_linear_wave {
+                let base_len = if is_wide_stretch {
                     0.03 + energy * 0.58
                 } else {
                     0.025 + energy * 0.36
@@ -4501,7 +4504,10 @@ impl VisualizerSceneRenderer {
 
         // 3. Optional center album art medallion.
         if show_center_art {
-            let art_radius = if vis.style.shape_mode == ShapeMode::RadialCircle {
+            let art_radius = if matches!(
+                vis.style.shape_mode,
+                ShapeMode::RadialCircle | ShapeMode::CustomSvg
+            ) {
                 (vis.style.inner_radius_ratio - 0.03).clamp(0.14, 0.58)
             } else {
                 0.25

@@ -7,6 +7,7 @@ import {
   BAR_DIRECTION_OPTIONS,
   BAR_SHAPE_OPTIONS,
   BUILTIN_SHAPES,
+  BUILTIN_SVG_TEMPLATES,
   ControlsAccentMode,
   ControlsThemeMode,
   DisplayMonitorItem,
@@ -19,6 +20,7 @@ import {
   WidgetConfig,
   WidgetKind,
   WidgetProfile,
+  detectActiveShapeTemplate,
   rgbToHex,
 } from './types';
 import { HexColorPicker } from './components/HexColorPicker';
@@ -408,11 +410,9 @@ export const App: React.FC = () => {
 
   const primaryHex = visWidget ? rgbToHex(visWidget.style.primary_color) : '#3dd6f5';
   const secondaryHex = visWidget ? rgbToHex(visWidget.style.secondary_color) : '#c7faeb';
-  const isCustomSvgActive = visWidget?.style.shape_mode === 'custom_svg';
-  const activeShapeLabel =
-    BUILTIN_SHAPES.find((s) => s.mode === visWidget?.style.shape_mode)?.label ??
-    visWidget?.style.shape_mode ??
-    '';
+  const activeShapeTemplate = visWidget
+    ? detectActiveShapeTemplate(visWidget.style.shape_mode, visWidget.style.custom_shape)
+    : 'radial_circle';
   const controlsAccent = controlsWidget?.style.controls_accent_color ?? [
     22 / 255,
     66 / 255,
@@ -1432,12 +1432,12 @@ export const App: React.FC = () => {
                     <div className="card-header">
                       <div>
                         <h2>Visualizer geometry</h2>
-                        <p>Select a parametric base shape or switch to custom SVG</p>
+                        <p>Choose a built-in SVG template or sculpt a custom Bezier / SVG path</p>
                       </div>
                     </div>
                     <div className="shape-mode-grid">
                       {BUILTIN_SHAPES.map((item) => {
-                        const active = visWidget.style.shape_mode === item.mode;
+                        const active = activeShapeTemplate === item.mode;
                         return (
                           <button
                             key={item.mode}
@@ -1446,10 +1446,53 @@ export const App: React.FC = () => {
                             onClick={() =>
                               updateWidget(
                                 'visualizer',
-                                (w) => ({
-                                  ...w,
-                                  style: { ...w.style, shape_mode: item.mode as ShapeMode },
-                                }),
+                                (w) => {
+                                  if (item.mode === 'custom_svg') {
+                                    const currentTemplate = detectActiveShapeTemplate(
+                                      w.style.shape_mode,
+                                      w.style.custom_shape,
+                                    );
+                                    const nextCustom =
+                                      currentTemplate === 'custom_svg'
+                                        ? w.style.custom_shape
+                                        : { ...BUILTIN_SVG_TEMPLATES.custom_svg };
+                                    return {
+                                      ...w,
+                                      style: {
+                                        ...w.style,
+                                        shape_mode: 'custom_svg' as ShapeMode,
+                                        custom_shape: nextCustom,
+                                      },
+                                    };
+                                  }
+                                  const tpl = BUILTIN_SVG_TEMPLATES[item.mode];
+                                  return {
+                                    ...w,
+                                    style: {
+                                      ...w.style,
+                                      shape_mode: 'custom_svg' as ShapeMode,
+                                      bar_direction:
+                                        item.mode === 'linear_wave'
+                                          ? 'mirror'
+                                          : item.mode === 'radial_circle'
+                                            ? 'outward'
+                                            : w.style.bar_direction,
+                                      show_album_art:
+                                        item.mode === 'linear_wave'
+                                          ? false
+                                          : w.style.show_album_art,
+                                      custom_shape: {
+                                        ...tpl,
+                                        contour_thickness:
+                                          w.style.custom_shape.contour_thickness ?? 1.0,
+                                        rotation_deg: w.style.custom_shape.rotation_deg ?? 0,
+                                        pulse_strength:
+                                          w.style.custom_shape.pulse_strength ?? 1.0,
+                                        max_contours: w.style.custom_shape.max_contours ?? 128,
+                                      },
+                                    },
+                                  };
+                                },
                                 true,
                               )
                             }
@@ -1471,60 +1514,24 @@ export const App: React.FC = () => {
                         <h2>Bezier &amp; SVG bench</h2>
                         <p>Drag spline handles or drop an .svg vector file onto the grid</p>
                       </div>
-                      {isCustomSvgActive ? (
-                        <span className="bench-active-pill">
-                          <CheckIcon />
-                          <span>Active</span>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          onClick={() =>
-                            updateWidget(
-                              'visualizer',
-                              (w) => ({
-                                ...w,
-                                style: { ...w.style, shape_mode: 'custom_svg' },
-                              }),
-                              true,
-                            )
-                          }
-                        >
-                          <CheckIcon />
-                          <span>Switch to custom shape</span>
-                        </button>
-                      )}
                     </div>
 
-                    {!isCustomSvgActive && (
-                      <div className="bench-inactive-banner" role="note">
-                        Bezier &amp; SVG bench is inactive while <strong>{activeShapeLabel}</strong> is
-                        selected. Changes here only apply in <strong>Custom SVG</strong> mode.
-                      </div>
-                    )}
-
-                    <div
-                      className={isCustomSvgActive ? undefined : 'bench-inactive-wrap'}
-                      aria-disabled={!isCustomSvgActive}
-                    >
-                      <ShapeStudioCanvas
-                        customShape={visWidget.style.custom_shape}
-                        primaryHex={primaryHex}
-                        secondaryHex={secondaryHex}
-                        onError={(msg) => setErrorText(msg)}
-                        onChange={(nextCustom) =>
-                          updateWidget('visualizer', (w) => ({
-                            ...w,
-                            style: {
-                              ...w.style,
-                              shape_mode: 'custom_svg',
-                              custom_shape: nextCustom,
-                            },
-                          }))
-                        }
-                      />
-                    </div>
+                    <ShapeStudioCanvas
+                      customShape={visWidget.style.custom_shape}
+                      primaryHex={primaryHex}
+                      secondaryHex={secondaryHex}
+                      onError={(msg) => setErrorText(msg)}
+                      onChange={(nextCustom) =>
+                        updateWidget('visualizer', (w) => ({
+                          ...w,
+                          style: {
+                            ...w.style,
+                            shape_mode: 'custom_svg',
+                            custom_shape: nextCustom,
+                          },
+                        }))
+                      }
+                    />
 
                     {visWidget.style.shape_mode === 'custom_svg' && svgReport && (
                       <div className={`svg-impact-banner ${svgReport.tier}`}>
