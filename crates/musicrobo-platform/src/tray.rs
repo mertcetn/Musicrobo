@@ -9,14 +9,31 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_SETDESKWALLPAPER,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSMICON, SM_CYSMICON,
+    SPI_SETDESKWALLPAPER, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::w;
+
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray_icon.png");
+
+fn load_tray_icon() -> (HICON, bool) {
+    unsafe {
+        let cx = GetSystemMetrics(SM_CXSMICON).clamp(16, 64);
+        let cy = GetSystemMetrics(SM_CYSMICON).clamp(16, 64);
+        if let Ok(hicon) =
+            CreateIconFromResourceEx(TRAY_ICON_PNG, true, 0x0003_0000, cx, cy, LR_DEFAULTCOLOR)
+            && !hicon.0.is_null()
+        {
+            return (hicon, true);
+        }
+        (LoadIconW(None, IDI_APPLICATION).unwrap_or_default(), false)
+    }
+}
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
@@ -145,7 +162,7 @@ fn tray_thread_main(
             state_ptr as isize,
         );
 
-        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let (icon, owns_icon) = load_tray_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -179,6 +196,9 @@ fn tray_thread_main(
 
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EDIT_MODE_ID);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        if owns_icon {
+            let _ = DestroyIcon(icon);
+        }
         drop(Box::from_raw(state_ptr));
     }
 }
@@ -284,5 +304,20 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DestroyIcon, load_tray_icon};
+
+    #[test]
+    fn tray_icon_png_decodes_to_valid_hicon() {
+        let (icon, owns_icon) = load_tray_icon();
+        assert!(owns_icon, "expected embedded PNG tray icon to decode via CreateIconFromResourceEx");
+        assert!(!icon.0.is_null());
+        unsafe {
+            let _ = DestroyIcon(icon);
+        }
     }
 }

@@ -30,6 +30,7 @@ import {
   CheckIcon,
   CodeIcon,
   LockIcon,
+  MusicroboLogo,
   PencilIcon,
   PlusIcon,
   PresetSpecimen,
@@ -413,11 +414,7 @@ export const App: React.FC = () => {
     <div className="studio-shell">
       <aside className="studio-sidebar">
         <div className="brand-block">
-          <div className="brand-mark" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </div>
+          <MusicroboLogo className="brand-mark-svg" />
           <div>
             <h1>Musicrobo Studio</h1>
             <p>Desktop overlay console</p>

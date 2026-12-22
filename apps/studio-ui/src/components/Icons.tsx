@@ -17,6 +17,26 @@ const baseProps: React.SVGProps<SVGSVGElement> = {
   'aria-hidden': true,
 };
 
+export const MusicroboLogo: React.FC<IconProps> = ({ className }) => (
+  <svg
+    xmlns="http://www.w3.org/2000/svg"
+    viewBox="0 0 512 512"
+    width={32}
+    height={32}
+    className={className}
+    aria-hidden="true"
+  >
+    <rect width="512" height="512" rx="112" fill="#16161D" />
+    <g stroke="#7C6CFF" strokeWidth="48" strokeLinecap="round">
+      <path d="M112 136V376" />
+      <path d="M184 192V264" />
+      <path d="M256 248V320" />
+      <path d="M328 192V264" />
+      <path d="M400 136V376" />
+    </g>
+  </svg>
+);
+
 export const SlidersIcon: React.FC<IconProps> = ({ className }) => (
   <svg {...baseProps} className={className}>
     <line x1="4" y1="21" x2="4" y2="14" />

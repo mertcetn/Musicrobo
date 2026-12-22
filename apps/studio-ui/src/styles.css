@@ -111,37 +111,12 @@ textarea {
   color: var(--text-muted);
 }
 
-.brand-mark {
+.brand-mark-svg {
   width: 32px;
   height: 32px;
   flex-shrink: 0;
+  display: block;
   border-radius: 8px;
-  background: var(--bg-card);
-  border: 1px solid var(--hairline);
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  gap: 3px;
-  padding-bottom: 8px;
-}
-
-.brand-mark span {
-  width: 2px;
-  border-radius: 1px;
-  background: var(--text-primary);
-}
-
-.brand-mark span:nth-child(1) {
-  height: 8px;
-  background: var(--text-muted);
-}
-.brand-mark span:nth-child(2) {
-  height: 14px;
-  background: var(--accent);
-}
-.brand-mark span:nth-child(3) {
-  height: 10px;
-  background: var(--text-primary);
 }
 
 .nav-section-label {
