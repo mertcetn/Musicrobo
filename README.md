@@ -5,7 +5,7 @@
 <h1 align="center">Musicrobo</h1>
 
 <p align="center">
-  A lightweight desktop music visualizer, kinetic lyrics display, playback controller, and clock overlay rendered directly behind your Windows desktop icons.
+  A lightweight, <strong>highly customizable</strong> desktop music visualizer, kinetic lyrics display, playback controller, and clock overlay rendered directly behind your Windows desktop icons.
 </p>
 
 <p align="center">
@@ -24,12 +24,36 @@
 | Feature | Description |
 | --- | --- |
 | **Desktop-Layered Widgets** | Renders behind desktop icons and above static or live wallpapers with multi-monitor targeting and interactive **Edit Mode** (`Ctrl+Shift+E`) snapping to a grid, center axes, and other widgets. |
-| **Audio-Reactive Visualizer** | Tracks audio per player app (auto-following active media, system output, or a pinned process) with built-in shapes, custom Bezier paths, and SVG import. Includes 6 bar styles (`Capsule`, `Sharp`, `Dots`, `Needle`, `Ribbon`, and smooth `Curve`), `Outward` / `Inward` / `Mirror` growth, and per-bar Style Scripts. |
-| **Kinetic Lyrics** | Fetches word-synced lyrics from [`lrcmux.dev`](https://lrcmux.dev) with automatic [`LRCLIB`](https://lrclib.net) fallback, local caching, crisp scalable text, hollow/border outlines, shadows, glow, gradients, BiDi/CJK support, and per-word or per-character Style Scripts. |
+| **Audio-Reactive Visualizer** | Tracks audio per player app (auto-following active media, system output, or a pinned process) with SVG-based built-in templates, custom Bezier paths, and `.svg` import. Includes 6 bar styles (`Capsule`, `Sharp`, `Dots`, `Needle`, `Ribbon`, and smooth `Curve`), `Outward` / `Inward` / `Mirror` growth, and per-bar Style Scripts. |
+| **Kinetic Lyrics** | Fetches word-synced lyrics from [`lrcmux.dev`](https://lrcmux.dev) and [`LRCLIB`](https://lrclib.net) with selectable provider mode (`Auto`, `LrcMux`, or `LRCLIB`), local caching, crisp scalable text, hollow/border outlines, shadows, glow, gradients, BiDi/CJK support, and per-word or per-character Style Scripts. |
 | **Frosted-Glass Playback Controls** | Responsive media card that automatically compacts into a single-row pill when resized smaller. Supports `System`, `Light`, and `Dark` themes, custom HEX or wallpaper-matched accent color, `#RRGGBBAA` background tint/alpha, and blurred wallpaper backdrop. |
 | **Customizable Clock** | Local `HH:MM` clock widget with adjustable size and full Style Script customization (hollow outlines, gradients, glow, borders, audio reactivity, and per-character styling). |
 | **On-Demand Studio Console** | Separate control center for presets, favorites, live syntax-checked Style Scripts, color pickers, SVG GPU-impact warnings, monitor selection, and audio source settings. Closes completely when idle for zero background memory overhead. |
 | **Low-GPU Design** | Per-widget surfaces with frame-skipping for visually unchanged frames, motion-aware FPS capping (`5–60` FPS), resolution scaling (`50%` / `75%` / `100%`), automatic pause when covered by a fullscreen or maximized window, and event-driven static wallpaper captures. |
+
+---
+
+## Highly Customizable
+
+Almost every visual detail in Musicrobo can be tailored without touching source code:
+
+- **Style Script Engine:** Write rule-based scripts for lyrics, clock, and visualizer bars with conditional logic (`if` / `else`), colors (`#hex`, `rgb`, `hsl`, `rainbow()`, `palette()`, `album_primary`, `album_secondary`, `wallpaper-primary`, `reverse()`), hollow outlines, glow, shadows, gradients, rotations, and animations.
+- **Unified SVG & Bezier Shape Studio:** Built-in shapes (`Radial circle`, `Linear wave`, `Star`, `Heart`, `Hexagon`) use editable `<svg>` templates—sculpt Bezier paths directly, tweak thickness/rotation/scale/aspect, or drop in your own `.svg` files with live GPU-impact warnings.
+- **Interactive Desktop Edit Mode:** Drag, resize, and snap widgets directly on your desktop with grid guides and `Ctrl+Z` undo.
+- **Presets & Favorites:** Save, rename, favorite, and switch complete desktop setups in one click; built-in presets (`Cosmic Clarity`, `Minimal Wave`, `Clock Circle`) use the exact same customization system as your own.
+- **Theme & Glass Controls:** Choose `System`, `Light`, or `Dark` themes, custom HEX or wallpaper-matched accents, and `#RRGGBBAA` background tint/opacity.
+
+<p align="center">
+  <img src="docs/assets/showcase2.png" alt="Musicrobo interactive Edit Mode with grid snapping and Minimal Wave visualizer" width="900" />
+  <br />
+  <sub><em>Interactive Edit Mode with grid snapping, Minimal Wave visualizer, kinetic lyrics, clock, and frosted-glass playback controls.</em></sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/showcase3.png" alt="Musicrobo Studio Style Scripts editor with live syntax validation" width="900" />
+  <br />
+  <sub><em>Musicrobo Studio Style Scripts editor with live syntax validation, quick examples, and built-in reference.</em></sub>
+</p>
 
 ---
 
@@ -82,7 +106,8 @@ Right-click the **Musicrobo** icon in the Windows system tray and select **Open 
 
 | Shortcut / Action | Effect |
 | --- | --- |
-| `Ctrl+Shift+E` | Toggle **Edit Mode** (drag, resize, and snap widgets) |
+| `Ctrl+Shift+E` (or double-click tray icon) | Toggle **Edit Mode** (drag, resize, and snap widgets) |
+| `Ctrl+Z` (in Edit Mode) | Undo the last widget move, resize, or adjustment |
 | `Esc` (in Edit Mode) | Exit Edit Mode and lock widgets behind desktop icons |
 | `[` / `]` or `Left` / `Right` (in Edit Mode) | Adjust lyrics timing offset in 100 ms steps |
 | Mouse wheel (in Edit Mode) | Adjust visualizer sensitivity |
