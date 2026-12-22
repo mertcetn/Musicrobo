@@ -2,7 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
 };
@@ -18,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
-use windows::core::w;
+use windows::core::{BOOL, PCSTR, w};
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray_icon.png");
 
@@ -48,7 +50,6 @@ const CMD_TOGGLE_EDIT: usize = 2001;
 const CMD_PLAY_PAUSE: usize = 2002;
 const CMD_NEXT_TRACK: usize = 2003;
 const CMD_PREV_TRACK: usize = 2004;
-const CMD_RESET_LAYOUT: usize = 2005;
 const CMD_EXIT: usize = 2006;
 const CMD_OPEN_STUDIO: usize = 2007;
 const CMD_UPDATE: usize = 2008;
@@ -63,7 +64,6 @@ pub enum TrayCommand {
     PlayPause,
     NextTrack,
     PreviousTrack,
-    ResetLayout,
     WallpaperChanged,
     Exit,
 }
@@ -204,6 +204,8 @@ fn tray_thread_main(
             state_ptr as isize,
         );
 
+        enable_dark_tray_menus(hwnd);
+
         let (icon, owns_icon) = load_tray_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -314,7 +316,6 @@ unsafe extern "system" fn tray_wnd_proc(
                     CMD_PLAY_PAUSE => Some(TrayCommand::PlayPause),
                     CMD_NEXT_TRACK => Some(TrayCommand::NextTrack),
                     CMD_PREV_TRACK => Some(TrayCommand::PreviousTrack),
-                    CMD_RESET_LAYOUT => Some(TrayCommand::ResetLayout),
                     CMD_EXIT => Some(TrayCommand::Exit),
                     _ => None,
                 };
@@ -340,6 +341,42 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe fn enable_dark_tray_menus(hwnd: HWND) {
+    // Undocumented uxtheme.dll ordinals for native Win32 dark context menus on Windows 10/11.
+    // Keep uxtheme.dll loaded for the lifetime of the process.
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type AllowDarkModeForWindowFn = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
+    type FlushMenuThemesFn = unsafe extern "system" fn();
+
+    unsafe {
+        let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
+            return;
+        };
+        if let Some(proc_fn) = GetProcAddress(uxtheme, PCSTR(135usize as *const u8)) {
+            let set_preferred_app_mode = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                SetPreferredAppModeFn,
+            >(proc_fn);
+            let _ = set_preferred_app_mode(2); // ForceDark
+        }
+        if let Some(proc_fn) = GetProcAddress(uxtheme, PCSTR(133usize as *const u8)) {
+            let allow_dark_mode_for_window = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                AllowDarkModeForWindowFn,
+            >(proc_fn);
+            let _ = allow_dark_mode_for_window(hwnd, BOOL(1));
+        }
+        if let Some(proc_fn) = GetProcAddress(uxtheme, PCSTR(136usize as *const u8)) {
+            let flush_menu_themes =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FlushMenuThemesFn>(
+                    proc_fn,
+                );
+            flush_menu_themes();
+        }
     }
 }
 
@@ -373,7 +410,6 @@ unsafe fn show_context_menu(hwnd: HWND, update_available: bool) {
         let _ = AppendMenuW(menu, MF_STRING, CMD_NEXT_TRACK, w!("Next Track"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_PREV_TRACK, w!("Previous Track"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, w!("Reset Default Layout"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit Musicrobo"));
 
         let mut pt = POINT::default();

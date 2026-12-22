@@ -581,8 +581,9 @@ struct CachedShape {
 
 #[cfg(target_os = "windows")]
 struct DCompVisualState {
+    hwnd_raw: isize,
     device: windows::Win32::Graphics::DirectComposition::IDCompositionDevice,
-    _target: windows::Win32::Graphics::DirectComposition::IDCompositionTarget,
+    _target: Option<windows::Win32::Graphics::DirectComposition::IDCompositionTarget>,
     root_visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
     edit_visual: windows::Win32::Graphics::DirectComposition::IDCompositionVisual,
     edit_scale: windows::Win32::Graphics::DirectComposition::IDCompositionScaleTransform,
@@ -664,8 +665,9 @@ impl DCompVisualState {
                 .map_err(|e| format!("AddVisual (edit) failed: {e}"))?;
 
             Ok(Self {
+                hwnd_raw: hwnd.0 as isize,
                 device,
-                _target: target,
+                _target: Some(target),
                 root_visual,
                 edit_visual,
                 edit_scale,
@@ -740,6 +742,28 @@ impl DCompVisualState {
 
     fn invalidate_tree(&mut self) {
         self.attached_widget_ids.clear();
+    }
+
+    fn rebind_target(&mut self) -> Result<(), String> {
+        use windows::Win32::Foundation::HWND;
+
+        let hwnd = HWND(self.hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            // Release the previous target first so CreateTargetForHwnd does not fail with
+            // DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED after SetParent changes.
+            self._target = None;
+            let target = self
+                .device
+                .CreateTargetForHwnd(hwnd, true)
+                .map_err(|e| format!("CreateTargetForHwnd (rebind) failed: {e}"))?;
+            target
+                .SetRoot(&self.root_visual)
+                .map_err(|e| format!("SetRoot (rebind) failed: {e}"))?;
+            self._target = Some(target);
+            self.attached_widget_ids.clear();
+            let _ = self.device.Commit();
+        }
+        Ok(())
     }
 
     fn commit(&self) {
@@ -1612,6 +1636,15 @@ impl VisualizerSceneRenderer {
         }
 
         self.write_screen_uniforms(sw as f32, sh as f32);
+    }
+
+    /// Rebinds the DirectComposition HWND target after reparenting the overlay window
+    /// (for example when entering or exiting Edit Mode).
+    pub fn rebind_dcomp_target(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Err(e) = self.dcomp.rebind_target() {
+            musicrobo_core::log_warn("render", &format!("DComp target rebind failed: {e}"));
+        }
     }
 
     fn write_screen_uniforms(&self, width: f32, height: f32) {

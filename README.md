@@ -118,7 +118,7 @@ Right-click the **Musicrobo** icon in the Windows system tray and select **Open 
 | `Esc` (in Edit Mode) | Exit Edit Mode and lock widgets behind desktop icons |
 | `[` / `]` or `Left` / `Right` (in Edit Mode) | Adjust lyrics timing offset in 100 ms steps |
 | Mouse wheel (in Edit Mode) | Adjust visualizer sensitivity |
-| System tray icon | Open Studio, toggle Edit Mode, Play/Pause, Next/Previous track, Reset Layout, Exit |
+| System tray icon | Open Studio, toggle Edit Mode, Play/Pause, Next/Previous track, Exit |
 
 ---
 

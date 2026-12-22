@@ -385,6 +385,12 @@ export const App: React.FC = () => {
     try {
       const list = await invoke<UserPresetMeta[]>('restore_default_presets_cmd');
       setUserPresets(list);
+      const defaultNames = new Set(['Cosmic Clarity', 'Minimal Wave', 'Clock Circle']);
+      const targetPreset =
+        profile?.profile_name && defaultNames.has(profile.profile_name)
+          ? profile.profile_name
+          : 'Cosmic Clarity';
+      await handleLoadUserPreset(targetPreset);
       setErrorText(null);
     } catch (err) {
       setErrorText(String(err));

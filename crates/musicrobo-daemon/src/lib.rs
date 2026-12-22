@@ -1016,8 +1016,11 @@ impl DaemonApp {
                 daemon_pid: self.self_pid,
             },
         );
-        if let Some(ref att) = self.attachment {
-            let _ = set_edit_mode(att, next);
+        if let Some(ref att) = self.attachment
+            && set_edit_mode(att, next).is_ok()
+            && let Some(ref mut renderer) = self.renderer
+        {
+            renderer.rebind_dcomp_target();
         }
         self.sync_overlay_viewport(false);
         self.sync_interact_target();
@@ -1327,32 +1330,6 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     let _ = self
                         .cmd_tx
                         .send(WorkerRequest::Command(MediaCommand::Previous));
-                }
-                TrayCommand::ResetLayout => {
-                    if self.edit_mode {
-                        self.edit_undo.push(self.profile.clone());
-                    }
-                    let prev_source = self.profile.audio_source.clone();
-                    let prev_provider = self.profile.lyrics_provider;
-                    let prev_monitor = self.profile.target_monitor.clone();
-                    let prev_fps = self.profile.max_fps;
-                    let prev_scale = self.profile.render_scale;
-                    let prev_onboarding = self.profile.onboarding_completed;
-                    self.profile = WidgetProfile::default_cosmic_clarity();
-                    self.profile.audio_source = prev_source;
-                    self.profile.lyrics_provider = prev_provider;
-                    self.profile.target_monitor = prev_monitor;
-                    self.profile.max_fps = prev_fps;
-                    self.profile.render_scale = prev_scale;
-                    self.profile.onboarding_completed = prev_onboarding;
-                    self.backdrop_dirty = true;
-                    self.persist_profile();
-                    self.sync_overlay_viewport(false);
-                    self.sync_interact_target();
-                    self.next_frame_at = Instant::now();
-                    if let Some(ref window) = self.window {
-                        window.request_redraw();
-                    }
                 }
                 TrayCommand::WallpaperChanged => {
                     self.backdrop_dirty = true;

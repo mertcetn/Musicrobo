@@ -470,13 +470,30 @@ pub fn reposition_desktop_overlay_rect(
 ) -> Result<(u32, u32), String> {
     let monitor = resolve_target_monitor(target_monitor)?;
     let overlay = isize_to_hwnd(attachment.overlay_hwnd);
+    if edit_mode {
+        let (rx, ry, rw, rh) = sub_rect.unwrap_or((0, 0, monitor.width, monitor.height));
+        let w = rw.max(1);
+        let h = rh.max(1);
+        unsafe {
+            SetWindowPos(
+                overlay,
+                Some(HWND_TOP),
+                monitor.x + rx,
+                monitor.y + ry,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            )
+            .map_err(|e| format!("SetWindowPos(edit overlay) failed: {e}"))?;
+        }
+        attachment.monitor_id = monitor.id;
+        attachment.monitor_rect = (monitor.x, monitor.y, monitor.width, monitor.height);
+        return Ok((w, h));
+    }
+
     let parent = isize_to_hwnd(attachment.parent_hwnd);
     let insert_after = if attachment.is_raised_desktop {
-        if edit_mode {
-            Some(HWND_TOP)
-        } else {
-            attachment.shelldll_defview.map(isize_to_hwnd)
-        }
+        attachment.shelldll_defview.map(isize_to_hwnd)
     } else {
         None
     };
@@ -987,7 +1004,6 @@ fn normalize_app_id(app_id: &str) -> String {
 /// and `Ctrl+Z` reach the overlay even when activated from the system tray icon.
 pub fn focus_edit_overlay(attachment: &DesktopAttachment) {
     let overlay = isize_to_hwnd(attachment.overlay_hwnd);
-    let progman = isize_to_hwnd(attachment.progman_hwnd);
     unsafe {
         let cur_tid = GetCurrentThreadId();
         let fg_hwnd = GetForegroundWindow();
@@ -996,21 +1012,30 @@ pub fn focus_edit_overlay(attachment: &DesktopAttachment) {
         } else {
             0
         };
-        let progman_tid = GetWindowThreadProcessId(progman, None);
-
         let attached_fg =
             fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attached_progman = progman_tid != 0
-            && progman_tid != cur_tid
-            && progman_tid != fg_tid
-            && AttachThreadInput(cur_tid, progman_tid, true).as_bool();
 
-        let _ = SetForegroundWindow(progman);
-        let _ = SetFocus(Some(overlay));
+        let is_top_level = GetAncestor(overlay, GA_PARENT)
+            != isize_to_hwnd(attachment.parent_hwnd);
+        if is_top_level {
+            let _ = SetForegroundWindow(overlay);
+            let _ = SetFocus(Some(overlay));
+        } else {
+            let progman = isize_to_hwnd(attachment.progman_hwnd);
+            let progman_tid = GetWindowThreadProcessId(progman, None);
+            let attached_progman = progman_tid != 0
+                && progman_tid != cur_tid
+                && progman_tid != fg_tid
+                && AttachThreadInput(cur_tid, progman_tid, true).as_bool();
 
-        if attached_progman {
-            let _ = AttachThreadInput(cur_tid, progman_tid, false);
+            let _ = SetForegroundWindow(progman);
+            let _ = SetFocus(Some(overlay));
+
+            if attached_progman {
+                let _ = AttachThreadInput(cur_tid, progman_tid, false);
+            }
         }
+
         if attached_fg {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
@@ -1019,48 +1044,81 @@ pub fn focus_edit_overlay(attachment: &DesktopAttachment) {
 
 /// Toggles Edit Mode on an attached desktop overlay.
 ///
-/// When enabled, removes `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` and temporarily lifts the
-/// overlay above `SHELLDLL_DefView` so mouse drag/resize/button events reach the window.
-/// When disabled, restores click-through flags and returns behind desktop icons.
+/// When enabled, detaches the overlay from `Progman`/`WorkerW` into a top-level `WS_POPUP`
+/// DirectComposition window so third-party live wallpapers remain visible and undisturbed
+/// behind desktop icons while mouse/keyboard input reaches the overlay.
+/// When disabled, restores child styles, click-through flags, and re-attaches behind
+/// desktop icons.
 pub fn set_edit_mode(attachment: &DesktopAttachment, enabled: bool) -> Result<(), String> {
     let overlay = isize_to_hwnd(attachment.overlay_hwnd);
+    let (mx, my, mw, mh) = attachment.monitor_rect;
     unsafe {
-        let mut ex_style = get_ex_style(overlay);
-        ex_style |= WS_EX_TOOLWINDOW.0;
         if enabled {
-            ex_style &= !(WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0);
-        } else {
-            ex_style |= WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
-        }
-        SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex_style as isize);
+            // Detach to top-level WS_POPUP so Progman / SHELLDLL_DefView / live wallpapers
+            // keep their existing composition untouched during Edit Mode.
+            let _ = SetParent(overlay, None);
 
-        if attachment.is_raised_desktop {
-            let insert_after = if enabled {
-                Some(HWND_TOP)
-            } else {
-                attachment.shelldll_defview.map(isize_to_hwnd)
-            };
-            let flags = if enabled {
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
-            } else {
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED
-            };
-            SetWindowPos(overlay, insert_after, 0, 0, 0, 0, flags)
-                .map_err(|e| format!("SetWindowPos(edit_mode={enabled}) failed: {e}"))?;
-            if enabled {
-                focus_edit_overlay(attachment);
-            }
-        } else {
+            let mut style = GetWindowLongPtrW(overlay, GWL_STYLE) as u32;
+            style &= !(WS_CHILD.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0);
+            style |= WS_POPUP.0;
+            SetWindowLongPtrW(overlay, GWL_STYLE, style as isize);
+
+            let mut ex_style = get_ex_style(overlay);
+            ex_style |= WS_EX_TOOLWINDOW.0;
+            ex_style &= !(WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0);
+            SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex_style as isize);
+
             SetWindowPos(
                 overlay,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                Some(HWND_TOP),
+                mx,
+                my,
+                mw.max(1) as i32,
+                mh.max(1) as i32,
+                SWP_SHOWWINDOW | SWP_FRAMECHANGED,
             )
-            .map_err(|e| format!("SetWindowPos(edit_mode={enabled}) failed: {e}"))?;
+            .map_err(|e| format!("SetWindowPos(edit_mode=true) failed: {e}"))?;
+
+            focus_edit_overlay(attachment);
+        } else {
+            let mut style = GetWindowLongPtrW(overlay, GWL_STYLE) as u32;
+            style &= !WS_POPUP.0;
+            style |= WS_CHILD.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0;
+            SetWindowLongPtrW(overlay, GWL_STYLE, style as isize);
+
+            let mut ex_style = get_ex_style(overlay);
+            ex_style |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0;
+            SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex_style as isize);
+
+            let parent = isize_to_hwnd(attachment.parent_hwnd);
+            SetParent(overlay, Some(parent))
+                .map_err(|e| format!("SetParent(overlay, desktop parent) failed: {e}"))?;
+
+            let mut parent_rect = RECT::default();
+            let _ = GetWindowRect(parent, &mut parent_rect);
+            let mut origin = POINT { x: 0, y: 0 };
+            let parent_origin = if ClientToScreen(parent, &mut origin).as_bool() {
+                (origin.x, origin.y)
+            } else {
+                (parent_rect.left, parent_rect.top)
+            };
+            let local_x = mx - parent_origin.0;
+            let local_y = my - parent_origin.1;
+            let insert_after = if attachment.is_raised_desktop {
+                attachment.shelldll_defview.map(isize_to_hwnd)
+            } else {
+                Some(HWND_TOP)
+            };
+            SetWindowPos(
+                overlay,
+                insert_after,
+                local_x,
+                local_y,
+                mw.max(1) as i32,
+                mh.max(1) as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            )
+            .map_err(|e| format!("SetWindowPos(edit_mode=false) failed: {e}"))?;
         }
     }
     Ok(())
