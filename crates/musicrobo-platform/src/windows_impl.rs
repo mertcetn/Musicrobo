@@ -23,8 +23,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -44,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
     WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -699,6 +700,65 @@ pub fn apply_click_through_topmost_test(window: &Window) -> Result<(), String> {
         .map_err(|e| format!("SetWindowPos failed: {e}"))?;
     }
     Ok(())
+}
+
+fn is_desktop_foreground_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MusicroboTrayWindowClass"
+    )
+}
+
+fn is_musicrobo_exe_name(exe_name: &str) -> bool {
+    let base = exe_name.rsplit(['\\', '/']).next().unwrap_or(exe_name);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "musicrobo.exe" | "musicrobo-studio.exe"
+    )
+}
+
+fn process_exe_name_for_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || size == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        Some(base.to_ascii_lowercase())
+    }
+}
+
+/// Returns `true` when foreground focus is on the Windows desktop/taskbar or on Musicrobo itself.
+pub fn is_desktop_or_musicrobo_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return true;
+        }
+        if is_desktop_foreground_class(&get_class_name(fg)) {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == std::process::id() {
+            return true;
+        }
+        process_exe_name_for_pid(pid).is_some_and(|exe| is_musicrobo_exe_name(&exe))
+    }
 }
 
 /// Returns `true` if a non-desktop foreground window covers the entire target monitor area
@@ -1844,7 +1904,31 @@ pub fn send_media_key_fallback(key: MediaKeyFallback) {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_matching_pids, normalize_app_id, rank_matching_processes};
+    use super::{
+        exact_matching_pids, is_desktop_foreground_class, is_musicrobo_exe_name, normalize_app_id,
+        rank_matching_processes,
+    };
+
+    #[test]
+    fn detects_desktop_and_musicrobo_foreground_targets() {
+        for cls in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "MusicroboTrayWindowClass",
+        ] {
+            assert!(is_desktop_foreground_class(cls), "expected desktop class {cls}");
+        }
+        assert!(!is_desktop_foreground_class("Chrome_WidgetWin_1"));
+        assert!(!is_desktop_foreground_class("Notepad"));
+
+        assert!(is_musicrobo_exe_name("musicrobo.exe"));
+        assert!(is_musicrobo_exe_name(r"C:\Apps\Musicrobo\Musicrobo.exe"));
+        assert!(is_musicrobo_exe_name("musicrobo-studio.exe"));
+        assert!(!is_musicrobo_exe_name("code.exe"));
+        assert!(!is_musicrobo_exe_name("musicrobo-helper.exe"));
+    }
 
     #[test]
     fn normalizes_win32_and_aumid_names() {

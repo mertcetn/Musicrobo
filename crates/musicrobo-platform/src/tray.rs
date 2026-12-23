@@ -1,9 +1,13 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::UI::Accessibility::{
+    HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
@@ -13,12 +17,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSMICON, SM_CYSMICON,
-    SPI_SETDESKWALLPAPER, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
+    GetCursorPos, GetMessageW, GetSystemMetrics, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR,
+    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SM_CXSMICON, SM_CYSMICON, SPI_SETDESKWALLPAPER, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW,
+    WS_OVERLAPPED,
 };
 use windows::core::{BOOL, PCSTR, w};
 
@@ -42,6 +47,8 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
 const WM_TRAY_SET_EDIT_HOTKEY: u32 = WM_APP + 3;
 const WM_TRAY_SET_UPDATE: u32 = WM_APP + 4;
+const WM_TRAY_SYNC_HOTKEY: u32 = WM_APP + 5;
+const WM_TRAY_SET_DESKTOP_VISIBLE: u32 = WM_APP + 6;
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_EDIT_MODE_ID: i32 = 1001;
 const HOTKEY_EXIT_EDIT_ID: i32 = 1002;
@@ -77,6 +84,56 @@ pub struct TrayHandle {
 struct TrayThreadState {
     on_command: Box<dyn Fn(TrayCommand) + Send>,
     update_available: AtomicBool,
+    edit_mode_active: AtomicBool,
+    desktop_visible: AtomicBool,
+    hotkey_registered: AtomicBool,
+}
+
+thread_local! {
+    static TRAY_HWND_TLS: Cell<isize> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn foreground_event_hook(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    let raw = TRAY_HWND_TLS.with(Cell::get);
+    if raw != 0 {
+        unsafe {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            let _ = PostMessageW(Some(hwnd), WM_TRAY_SYNC_HOTKEY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe fn sync_edit_hotkey(hwnd: HWND, state: &TrayThreadState) {
+    let edit_active = state.edit_mode_active.load(Ordering::Relaxed);
+    let desktop_visible = state.desktop_visible.load(Ordering::Relaxed);
+    let want = edit_active
+        || (desktop_visible && crate::windows_impl::is_desktop_or_musicrobo_foreground());
+    let is_reg = state.hotkey_registered.load(Ordering::Relaxed);
+    unsafe {
+        if want && !is_reg {
+            if RegisterHotKey(
+                Some(hwnd),
+                HOTKEY_EDIT_MODE_ID,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                0x45, // 'E'
+            )
+            .is_ok()
+            {
+                state.hotkey_registered.store(true, Ordering::Relaxed);
+            }
+        } else if !want && is_reg {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EDIT_MODE_ID);
+            state.hotkey_registered.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 impl TrayHandle {
@@ -131,6 +188,22 @@ impl TrayHandle {
             }
         }
     }
+
+    /// Reports whether desktop widgets are currently unobstructed so `Ctrl+Shift+E` stays
+    /// unregistered when a fullscreen or maximizing app covers the monitor.
+    pub fn set_desktop_visible(&self, visible: bool) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let hwnd = HWND(self.hwnd_raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_TRAY_SET_DESKTOP_VISIBLE,
+                    WPARAM(usize::from(visible)),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
 impl Drop for TrayHandle {
@@ -173,6 +246,9 @@ fn tray_thread_main(
         let state_ptr = Box::into_raw(Box::new(TrayThreadState {
             on_command,
             update_available: AtomicBool::new(false),
+            edit_mode_active: AtomicBool::new(false),
+            desktop_visible: AtomicBool::new(true),
+            hotkey_registered: AtomicBool::new(false),
         }));
 
         let hwnd = match CreateWindowExW(
@@ -222,13 +298,19 @@ fn tray_thread_main(
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
-        // Global hotkey: Ctrl + Shift + E
-        let _ = RegisterHotKey(
-            Some(hwnd),
-            HOTKEY_EDIT_MODE_ID,
-            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-            0x45, // 'E'
+        TRAY_HWND_TLS.with(|c| c.set(hwnd.0 as isize));
+        let fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_event_hook),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
         );
+
+        // Dynamically register Ctrl+Shift+E only when desktop or Musicrobo is focused.
+        sync_edit_hotkey(hwnd, &*state_ptr);
 
         let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
@@ -238,6 +320,10 @@ fn tray_thread_main(
             DispatchMessageW(&msg);
         }
 
+        if !fg_hook.is_invalid() {
+            let _ = UnhookWinEvent(fg_hook);
+        }
+        TRAY_HWND_TLS.with(|c| c.set(0));
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EDIT_MODE_ID);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EXIT_EDIT_ID);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -266,7 +352,14 @@ unsafe extern "system" fn tray_wnd_proc(
             if !state_ptr.is_null() {
                 let state = unsafe { &*state_ptr };
                 match wparam.0 as i32 {
-                    HOTKEY_EDIT_MODE_ID => (state.on_command)(TrayCommand::ToggleEditMode),
+                    HOTKEY_EDIT_MODE_ID => {
+                        let allowed = state.edit_mode_active.load(Ordering::Relaxed)
+                            || (state.desktop_visible.load(Ordering::Relaxed)
+                                && crate::windows_impl::is_desktop_or_musicrobo_foreground());
+                        if allowed {
+                            (state.on_command)(TrayCommand::ToggleEditMode);
+                        }
+                    }
                     HOTKEY_EXIT_EDIT_ID => (state.on_command)(TrayCommand::ExitEditMode),
                     _ => {}
                 }
@@ -274,10 +367,33 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TRAY_SET_EDIT_HOTKEY => {
-            if wparam.0 != 0 {
+            let enabled = wparam.0 != 0;
+            if enabled {
                 let _ = unsafe { RegisterHotKey(Some(hwnd), HOTKEY_EXIT_EDIT_ID, MOD_NOREPEAT, 0x1B) };
             } else {
                 let _ = unsafe { UnregisterHotKey(Some(hwnd), HOTKEY_EXIT_EDIT_ID) };
+            }
+            if !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                state.edit_mode_active.store(enabled, Ordering::Relaxed);
+                unsafe { sync_edit_hotkey(hwnd, state) };
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_SET_DESKTOP_VISIBLE => {
+            if !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                state
+                    .desktop_visible
+                    .store(wparam.0 != 0, Ordering::Relaxed);
+                unsafe { sync_edit_hotkey(hwnd, state) };
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_SYNC_HOTKEY => {
+            if !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                unsafe { sync_edit_hotkey(hwnd, state) };
             }
             LRESULT(0)
         }

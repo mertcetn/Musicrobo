@@ -463,6 +463,13 @@ fn controls_layout_scaled(rect: PixelRect, scale: f32) -> ControlsLayout {
     }
 }
 
+/// Computes the normalized seek ratio (`0.0..=1.0`) for horizontal cursor coordinate `px`
+/// relative to the `PlaybackControls` progress bar (clamped past either end for dragging).
+pub fn seek_ratio_for_x(rect: PixelRect, px: f32) -> f32 {
+    let layout = controls_layout(rect);
+    ((px - layout.progress_bar.left) / layout.progress_bar.width().max(1.0)).clamp(0.0, 1.0)
+}
+
 /// Hit-tests interactive transport controls inside a `PlaybackControls` widget.
 pub fn hit_test_controls(rect: PixelRect, px: f32, py: f32) -> Option<(ControlButton, f32)> {
     let layout = controls_layout(rect);
@@ -6213,6 +6220,33 @@ mod tests {
             layout.progress_bar.center_y(),
         );
         assert!(matches!(seek_hit, Some((ControlButton::SeekBar, r)) if (r - 0.5).abs() < 0.02));
+    }
+
+    #[test]
+    fn seek_ratio_for_x_clamps_beyond_bar_edges_for_regular_and_compact() {
+        use super::seek_ratio_for_x;
+
+        let regular = PixelRect {
+            left: 100.0,
+            top: 800.0,
+            right: 676.0,
+            bottom: 930.0,
+        };
+        let reg_layout = controls_layout(regular);
+        assert_eq!(seek_ratio_for_x(regular, reg_layout.progress_bar.left - 120.0), 0.0);
+        assert!((seek_ratio_for_x(regular, reg_layout.progress_bar.center_x()) - 0.5).abs() < 0.02);
+        assert_eq!(seek_ratio_for_x(regular, reg_layout.progress_bar.right + 120.0), 1.0);
+
+        let compact = PixelRect {
+            left: 40.0,
+            top: 40.0,
+            right: 320.0,
+            bottom: 104.0,
+        };
+        let cmp_layout = controls_layout(compact);
+        assert_eq!(seek_ratio_for_x(compact, cmp_layout.progress_bar.left - 80.0), 0.0);
+        assert!((seek_ratio_for_x(compact, cmp_layout.progress_bar.center_x()) - 0.5).abs() < 0.02);
+        assert_eq!(seek_ratio_for_x(compact, cmp_layout.progress_bar.right + 80.0), 1.0);
     }
 
     #[test]

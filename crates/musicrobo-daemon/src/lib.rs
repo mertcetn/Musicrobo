@@ -29,7 +29,7 @@ use musicrobo_render::backdrop::{StaticWallpaperCache, blur_and_saturate_backdro
 use musicrobo_render::palette::extract_palette;
 use musicrobo_render::{
     ControlButton, ControlsBackdropMode, SceneRenderState, VisualizerSceneRenderer,
-    hit_test_controls,
+    hit_test_controls, seek_ratio_for_x,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -52,6 +52,10 @@ enum DaemonEvent {
     Tray(TrayCommand),
     MediaUpdated,
     DesktopControlHover(Option<ControlButton>),
+    DesktopSeekPreview {
+        preview_ms: Option<i64>,
+        committed_ms: Option<i64>,
+    },
     UpdateChecked(UpdateInfo),
 }
 
@@ -149,6 +153,83 @@ impl PlaybackClock {
             session.duration_ms,
             session.is_playing,
         )
+    }
+
+    fn reanchor(&mut self, pos_ms: i64) {
+        self.anchor_pos_ms = pos_ms.max(0);
+        self.anchor_instant = Instant::now();
+    }
+}
+
+const SCRUB_MIN_INTERVAL: Duration = Duration::from_millis(140);
+const SCRUB_MIN_DELTA_MS: i64 = 250;
+
+#[derive(Default)]
+struct SeekScrubTracker {
+    active: bool,
+    last_preview_ms: i64,
+    last_sent_ms: Option<i64>,
+    last_sent_at: Option<Instant>,
+}
+
+impl SeekScrubTracker {
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn last_preview_ms(&self) -> i64 {
+        self.last_preview_ms
+    }
+
+    fn begin(&mut self, target_ms: i64, now: Instant) -> i64 {
+        self.active = true;
+        self.last_preview_ms = target_ms;
+        self.last_sent_ms = Some(target_ms);
+        self.last_sent_at = Some(now);
+        target_ms
+    }
+
+    fn update(&mut self, target_ms: i64, now: Instant) -> (bool, Option<i64>) {
+        if !self.active {
+            return (false, None);
+        }
+        let preview_changed = target_ms != self.last_preview_ms;
+        self.last_preview_ms = target_ms;
+
+        let due = self
+            .last_sent_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= SCRUB_MIN_INTERVAL);
+        let far_enough = self
+            .last_sent_ms
+            .is_none_or(|sent| (target_ms - sent).abs() >= SCRUB_MIN_DELTA_MS);
+        let send_opt = if due && far_enough {
+            self.last_sent_ms = Some(target_ms);
+            self.last_sent_at = Some(now);
+            Some(target_ms)
+        } else {
+            None
+        };
+        (preview_changed, send_opt)
+    }
+
+    fn finish(&mut self, final_ms: i64) -> Option<i64> {
+        if !self.active {
+            return None;
+        }
+        let last_sent = self.last_sent_ms;
+        self.cancel();
+        if last_sent != Some(final_ms) {
+            Some(final_ms)
+        } else {
+            None
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.active = false;
+        self.last_preview_ms = 0;
+        self.last_sent_ms = None;
+        self.last_sent_at = None;
     }
 }
 
@@ -317,6 +398,9 @@ pub fn run_daemon() {
         selected_widget: None,
         hovered_control: None,
         active_drag: None,
+        edit_scrub: SeekScrubTracker::default(),
+        seek_preview_ms: None,
+        seek_commit_hold: None,
         snap_guides: SnapGuides::default(),
         cursor_pos: (0.0, 0.0),
         spin_angle: 0.0,
@@ -499,6 +583,7 @@ fn media_audio_worker(
     let mut last_smtc_poll = Instant::now() - Duration::from_secs(1);
     let mut prev_left_down = false;
     let mut last_hover: Option<ControlButton> = None;
+    let mut seek_scrub = SeekScrubTracker::default();
 
     // Start with default render loopback until an active SMTC process or preference binds.
     if let Ok(handle) = AudioCaptureHandle::start(CaptureSource::SystemDefaultRender) {
@@ -551,7 +636,73 @@ fn media_audio_worker(
         let target = interact.lock().map(|g| g.clone()).unwrap_or_default();
         let left_down = is_left_mouse_down();
         let mut next_hover: Option<ControlButton> = None;
-        if target.active
+        if seek_scrub.is_active() {
+            if target.active
+                && target.overlay_hwnd != 0
+                && target.surface_size.0 > 0
+                && target.surface_size.1 > 0
+                && let Some(bounds) = target.controls_bounds
+                && let Some((sx, _sy)) = cursor_screen_pos()
+            {
+                let px = (sx - target.monitor_origin.0) as f32;
+                let rect = PixelRect::from_normalized(
+                    bounds,
+                    target.surface_size.0 as f32,
+                    target.surface_size.1 as f32,
+                );
+                let (active_app, dur_ms) = shared
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.session
+                            .as_ref()
+                            .map(|s| (Some(s.app_id.clone()), s.duration_ms))
+                    })
+                    .unwrap_or((None, 0));
+                if left_down && dur_ms > 0 {
+                    next_hover = Some(ControlButton::SeekBar);
+                    let target_ms = (dur_ms as f32 * seek_ratio_for_x(rect, px)).round() as i64;
+                    let (preview_changed, send_opt) = seek_scrub.update(target_ms, Instant::now());
+                    if preview_changed {
+                        let _ = proxy.send_event(DaemonEvent::DesktopSeekPreview {
+                            preview_ms: Some(target_ms),
+                            committed_ms: None,
+                        });
+                    }
+                    if let Some(send_ms) = send_opt {
+                        dispatch_media_command(
+                            active_app.as_deref(),
+                            MediaCommand::SeekMs(send_ms),
+                        );
+                    }
+                } else {
+                    let final_ms = if dur_ms > 0 {
+                        (dur_ms as f32 * seek_ratio_for_x(rect, px)).round() as i64
+                    } else {
+                        seek_scrub.last_preview_ms()
+                    };
+                    if let Some(commit_ms) = seek_scrub.finish(final_ms)
+                        && dur_ms > 0
+                    {
+                        dispatch_media_command(
+                            active_app.as_deref(),
+                            MediaCommand::SeekMs(commit_ms),
+                        );
+                    }
+                    last_smtc_poll = Instant::now() - Duration::from_secs(1);
+                    let _ = proxy.send_event(DaemonEvent::DesktopSeekPreview {
+                        preview_ms: None,
+                        committed_ms: (dur_ms > 0).then_some(final_ms),
+                    });
+                }
+            } else if !left_down || !target.active {
+                seek_scrub.cancel();
+                let _ = proxy.send_event(DaemonEvent::DesktopSeekPreview {
+                    preview_ms: None,
+                    committed_ms: None,
+                });
+            }
+        } else if target.active
             && target.overlay_hwnd != 0
             && target.surface_size.0 > 0
             && target.surface_size.1 > 0
@@ -580,18 +731,35 @@ fn media_audio_worker(
                                 .map(|s| (Some(s.app_id.clone()), s.duration_ms))
                         })
                         .unwrap_or((None, 0));
-                    let cmd_opt = match btn {
-                        ControlButton::Previous => Some(MediaCommand::Previous),
-                        ControlButton::PlayPause => Some(MediaCommand::TogglePlayPause),
-                        ControlButton::Next => Some(MediaCommand::Next),
-                        ControlButton::SeekBar if dur_ms > 0 => {
-                            Some(MediaCommand::SeekMs((dur_ms as f32 * seek_ratio).round() as i64))
+                    match btn {
+                        ControlButton::Previous => {
+                            dispatch_media_command(active_app.as_deref(), MediaCommand::Previous);
+                            last_smtc_poll = Instant::now() - Duration::from_secs(1);
                         }
-                        ControlButton::SeekBar => None,
-                    };
-                    if let Some(cmd) = cmd_opt {
-                        dispatch_media_command(active_app.as_deref(), cmd);
-                        last_smtc_poll = Instant::now() - Duration::from_secs(1);
+                        ControlButton::PlayPause => {
+                            dispatch_media_command(
+                                active_app.as_deref(),
+                                MediaCommand::TogglePlayPause,
+                            );
+                            last_smtc_poll = Instant::now() - Duration::from_secs(1);
+                        }
+                        ControlButton::Next => {
+                            dispatch_media_command(active_app.as_deref(), MediaCommand::Next);
+                            last_smtc_poll = Instant::now() - Duration::from_secs(1);
+                        }
+                        ControlButton::SeekBar if dur_ms > 0 => {
+                            let target_ms = (dur_ms as f32 * seek_ratio).round() as i64;
+                            let send_ms = seek_scrub.begin(target_ms, Instant::now());
+                            dispatch_media_command(
+                                active_app.as_deref(),
+                                MediaCommand::SeekMs(send_ms),
+                            );
+                            let _ = proxy.send_event(DaemonEvent::DesktopSeekPreview {
+                                preview_ms: Some(target_ms),
+                                committed_ms: None,
+                            });
+                        }
+                        ControlButton::SeekBar => {}
                     }
                 }
             }
@@ -692,6 +860,9 @@ struct DaemonApp {
     selected_widget: Option<usize>,
     hovered_control: Option<ControlButton>,
     active_drag: Option<ActiveDrag>,
+    edit_scrub: SeekScrubTracker,
+    seek_preview_ms: Option<i64>,
+    seek_commit_hold: Option<(i64, Instant)>,
     snap_guides: SnapGuides,
     cursor_pos: (f32, f32),
     spin_angle: f32,
@@ -1001,12 +1172,15 @@ impl DaemonApp {
         }
         self.edit_mode = next;
         self.active_drag = None;
+        self.edit_scrub.cancel();
+        self.seek_preview_ms = None;
         self.snap_guides = SnapGuides::default();
         self.tray.set_edit_mode_active(next);
         if !next {
             self.edit_undo.clear();
             self.selected_widget = None;
             self.hovered_control = None;
+            self.tray.set_desktop_visible(!self.is_occluded);
             self.persist_profile();
         }
         let _ = save_daemon_state(
@@ -1162,9 +1336,15 @@ impl DaemonApp {
                             .unwrap_or(0);
                         if dur > 0 {
                             let target_ms = (dur as f32 * seek_ratio).round() as i64;
+                            let send_ms = self.edit_scrub.begin(target_ms, Instant::now());
+                            self.seek_preview_ms = Some(target_ms);
+                            self.hovered_control = Some(ControlButton::SeekBar);
                             let _ = self
                                 .cmd_tx
-                                .send(WorkerRequest::Command(MediaCommand::SeekMs(target_ms)));
+                                .send(WorkerRequest::Command(MediaCommand::SeekMs(send_ms)));
+                            if let Some(ref window) = self.window {
+                                window.request_redraw();
+                            }
                         }
                     }
                 }
@@ -1191,6 +1371,38 @@ impl DaemonApp {
             return;
         };
         let (sw, sh) = renderer.surface_size();
+
+        if self.edit_scrub.is_active() {
+            if let Some(w) = self
+                .profile
+                .widgets
+                .iter()
+                .find(|w| w.visible && w.kind == WidgetKind::PlaybackControls)
+            {
+                let rect = PixelRect::from_normalized(w.bounds, sw, sh);
+                let dur = self
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.session.as_ref().map(|sess| sess.duration_ms))
+                    .unwrap_or(0);
+                if dur > 0 {
+                    let target_ms = (dur as f32 * seek_ratio_for_x(rect, px)).round() as i64;
+                    self.seek_preview_ms = Some(target_ms);
+                    self.hovered_control = Some(ControlButton::SeekBar);
+                    let (_changed, send_opt) = self.edit_scrub.update(target_ms, Instant::now());
+                    if let Some(send_ms) = send_opt {
+                        let _ = self
+                            .cmd_tx
+                            .send(WorkerRequest::Command(MediaCommand::SeekMs(send_ms)));
+                    }
+                    if let Some(ref window) = self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
 
         if let Some(ref drag) = self.active_drag {
             let dx = px - drag.start_cursor.0;
@@ -1381,6 +1593,22 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     }
                 }
             }
+            DaemonEvent::DesktopSeekPreview {
+                preview_ms,
+                committed_ms,
+            } => {
+                if !self.edit_mode {
+                    self.seek_preview_ms = preview_ms;
+                    if let Some(ms) = committed_ms {
+                        self.playback_clock.reanchor(ms);
+                        self.seek_commit_hold = Some((ms, Instant::now()));
+                    }
+                    if let Some(ref window) = self.window {
+                        self.next_frame_at = Instant::now();
+                        window.request_redraw();
+                    }
+                }
+            }
         }
     }
 
@@ -1430,6 +1658,44 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 button: MouseButton::Left,
                 ..
             } if self.edit_mode => {
+                if self.edit_scrub.is_active() {
+                    let dur = self
+                        .shared
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.session.as_ref().map(|sess| sess.duration_ms))
+                        .unwrap_or(0);
+                    let final_ms = if dur > 0
+                        && let Some(ref renderer) = self.renderer
+                        && let Some(w) = self
+                            .profile
+                            .widgets
+                            .iter()
+                            .find(|w| w.visible && w.kind == WidgetKind::PlaybackControls)
+                    {
+                        let (sw, sh) = renderer.surface_size();
+                        let rect = PixelRect::from_normalized(w.bounds, sw, sh);
+                        (dur as f32 * seek_ratio_for_x(rect, self.cursor_pos.0)).round() as i64
+                    } else {
+                        self.edit_scrub.last_preview_ms()
+                    };
+                    if let Some(commit_ms) = self.edit_scrub.finish(final_ms)
+                        && dur > 0
+                    {
+                        let _ = self
+                            .cmd_tx
+                            .send(WorkerRequest::Command(MediaCommand::SeekMs(commit_ms)));
+                    }
+                    self.seek_preview_ms = None;
+                    if dur > 0 {
+                        self.playback_clock.reanchor(final_ms);
+                        self.seek_commit_hold = Some((final_ms, Instant::now()));
+                    }
+                    if let Some(ref window) = self.window {
+                        window.request_redraw();
+                    }
+                    return;
+                }
                 if let Some(drag) = self.active_drag.take() {
                     if self.profile != drag.before_profile {
                         self.edit_undo.push(drag.before_profile);
@@ -1539,18 +1805,42 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                     }
 
                     if !self.is_occluded {
+                        if !track_key_now.is_empty()
+                            && track_key_now != self.playback_clock.track_key
+                        {
+                            self.seek_commit_hold = None;
+                        }
                         let (title, artist, source_id, is_playing, pos_ms, dur_ms) =
                             if let Some(ref s) = session_opt {
                                 let live_pos = self.playback_clock.sample(s, received_at);
+                                let effective_pos = if s.duration_ms > 0 {
+                                    if let Some(preview) = self.seek_preview_ms {
+                                        preview.clamp(0, s.duration_ms)
+                                    } else if let Some((held_ms, held_at)) = self.seek_commit_hold {
+                                        if held_at.elapsed() < Duration::from_millis(400)
+                                            && (live_pos - held_ms).abs() > 1200
+                                        {
+                                            held_ms.clamp(0, s.duration_ms)
+                                        } else {
+                                            self.seek_commit_hold = None;
+                                            live_pos
+                                        }
+                                    } else {
+                                        live_pos
+                                    }
+                                } else {
+                                    live_pos
+                                };
                                 (
                                     s.title.as_str(),
                                     s.artist.as_str(),
                                     s.app_id.as_str(),
                                     s.is_playing,
-                                    live_pos,
+                                    effective_pos,
                                     s.duration_ms,
                                 )
                             } else {
+                                self.seek_commit_hold = None;
                                 ("", "", "", false, 0, 0)
                             };
 
@@ -1601,7 +1891,11 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                             spin_angle: self.spin_angle,
                             edit_mode: self.edit_mode,
                             selected_widget: self.selected_widget,
-                            hovered_control: self.hovered_control,
+                            hovered_control: if self.seek_preview_ms.is_some() {
+                                Some(ControlButton::SeekBar)
+                            } else {
+                                self.hovered_control
+                            },
                             snap_guides: self.snap_guides,
                             lyrics_track: lyrics_track.as_deref(),
                             monitor_size: (mon_w, mon_h),
@@ -1659,6 +1953,7 @@ impl ApplicationHandler<DaemonEvent> for DaemonApp {
                 );
                 self.last_fullscreen_check = Instant::now();
                 if was_occluded != self.is_occluded {
+                    self.tray.set_desktop_visible(!self.is_occluded);
                     self.sync_interact_target();
                 }
             }
@@ -2104,5 +2399,43 @@ mod tests {
         stack.clear();
         assert_eq!(stack.len(), 0);
         assert_eq!(stack.pop(), None);
+    }
+
+    #[test]
+    fn seek_scrub_tracker_throttles_drag_and_commits_release() {
+        use super::{SCRUB_MIN_DELTA_MS, SCRUB_MIN_INTERVAL, SeekScrubTracker};
+        use std::time::{Duration, Instant};
+
+        let mut scrub = SeekScrubTracker::default();
+        assert!(!scrub.is_active());
+
+        let t0 = Instant::now();
+        assert_eq!(scrub.begin(10_000, t0), 10_000);
+        assert!(scrub.is_active());
+
+        // Rapid move inside throttle window updates preview without sending a seek.
+        let (preview_changed, send_opt) = scrub.update(12_000, t0 + Duration::from_millis(50));
+        assert!(preview_changed);
+        assert_eq!(send_opt, None);
+
+        // Move after interval with tiny delta (< SCRUB_MIN_DELTA_MS) still skips seek.
+        let t1 = t0 + SCRUB_MIN_INTERVAL + Duration::from_millis(10);
+        let (preview_changed, send_opt) = scrub.update(10_000 + SCRUB_MIN_DELTA_MS - 1, t1);
+        assert!(preview_changed);
+        assert_eq!(send_opt, None);
+
+        // Move after interval with large delta sends live seek.
+        let (preview_changed, send_opt) = scrub.update(15_000, t1);
+        assert!(preview_changed);
+        assert_eq!(send_opt, Some(15_000));
+
+        // Release at a different timestamp commits the exact drop position.
+        assert_eq!(scrub.finish(15_120), Some(15_120));
+        assert!(!scrub.is_active());
+
+        // Releasing at the exact last-sent timestamp avoids a duplicate seek.
+        scrub.begin(20_000, t1);
+        assert_eq!(scrub.finish(20_000), None);
+        assert!(!scrub.is_active());
     }
 }
