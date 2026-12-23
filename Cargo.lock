@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "musicrobo-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "realfft",
  "windows 0.101.0",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "musicrobo-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "musicrobo-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "musicrobo-audio",
  "musicrobo-core",
@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "musicrobo-lyrics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "musicrobo-core",
  "roxmltree",
@@ -2766,14 +2766,14 @@ dependencies = [
 
 [[package]]
 name = "musicrobo-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "musicrobo-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows 0.101.0",
  "winit",
@@ -2781,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "musicrobo-poc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "musicrobo-audio",
  "musicrobo-core",
@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "musicrobo-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "musicrobo-studio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "musicrobo-core",
  "musicrobo-daemon",

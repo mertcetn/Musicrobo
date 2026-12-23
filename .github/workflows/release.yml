@@ -127,10 +127,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.meta.outputs.tag }}" `
-            "dist/${{ steps.meta.outputs.installer_name }}" `
-            "dist/${{ steps.meta.outputs.portable_name }}" `
-            "dist/SHA256SUMS.txt" `
-            --target "${{ github.sha }}" `
-            --title "Musicrobo ${{ steps.meta.outputs.tag }}" `
-            --generate-notes
+          $notesFile = "docs/releases/v${{ steps.meta.outputs.version }}.md"
+          if (Test-Path $notesFile) {
+            gh release create "${{ steps.meta.outputs.tag }}" `
+              "dist/${{ steps.meta.outputs.installer_name }}" `
+              "dist/${{ steps.meta.outputs.portable_name }}" `
+              "dist/SHA256SUMS.txt" `
+              --target "${{ github.sha }}" `
+              --title "Musicrobo ${{ steps.meta.outputs.tag }}" `
+              --notes-file "$notesFile"
+          } else {
+            gh release create "${{ steps.meta.outputs.tag }}" `
+              "dist/${{ steps.meta.outputs.installer_name }}" `
+              "dist/${{ steps.meta.outputs.portable_name }}" `
+              "dist/SHA256SUMS.txt" `
+              --target "${{ github.sha }}" `
+              --title "Musicrobo ${{ steps.meta.outputs.tag }}" `
+              --generate-notes
+          }
